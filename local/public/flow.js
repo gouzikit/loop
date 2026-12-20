@@ -2224,7 +2224,7 @@ function fwKeepIn() {
   // 回环里 #page-lp 打开时浮窗被 CSS 藏起（display: none），量出来全是 0，不能当成跑到左上角外面去拉回 (4, 4)
   const el = $('#fw'); if (!el || el.hidden || !el.getClientRects().length) return;
   const r = el.getBoundingClientRect();
-  const x = Math.min(Math.max(4, r.left), innerWidth - r.width - 4), y = Math.min(Math.max(fwTop(), r.top), innerHeight - r.height - 4);
+  const x = Math.max(4, Math.min(r.left, innerWidth - r.width - 4)), y = Math.max(fwTop(), Math.min(r.top, innerHeight - r.height - 4)); // 比屏幕还大时宁可压住右下，也要让顶栏（拖动条、关闭）露在屏内
   if (Math.abs(x - r.left) > 1 || Math.abs(y - r.top) > 1) { el.style.left = x + 'px'; el.style.top = y + 'px'; el.style.right = 'auto'; el.style.bottom = 'auto'; if (store.get('fwPos', null)) store.set('fwPos', [Math.round(x), Math.round(y)]); }
 }
 function fwDrag() {
@@ -2239,7 +2239,7 @@ function fwDrag() {
   });
   el.addEventListener('pointermove', (e) => {
     if (!d) return;
-    const x = Math.min(Math.max(4, e.clientX - d.dx), innerWidth - el.offsetWidth - 4), y = Math.min(Math.max(fwTop(), e.clientY - d.dy), innerHeight - el.offsetHeight - 4);
+    const x = Math.max(4, Math.min(e.clientX - d.dx, innerWidth - el.offsetWidth - 4)), y = Math.max(fwTop(), Math.min(e.clientY - d.dy, innerHeight - el.offsetHeight - 4));
     el.style.left = x + 'px'; el.style.top = y + 'px'; el.style.right = 'auto'; el.style.bottom = 'auto';
   });
   el.addEventListener('pointerup', () => { if (!d) return; d = null; store.set('fwPos', [parseInt(el.style.left, 10), parseInt(el.style.top, 10)]); });

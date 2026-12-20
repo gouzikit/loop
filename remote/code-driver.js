@@ -22,6 +22,10 @@ const { isPrivatePath } = require('./actions.js');
 const { accountHome } = require('./node-proto.js');
 const { agyEnv, executable: accountCliExecutable } = require('./platform/account-cli.js');
 const { open: openAcp, connect: connectAcp } = require('./acp-client.js');
+const acpElicitation = require('./acp-elicitation.js');
+const agySwarm = require('./agy-swarm.js');
+// 主流里这些工具调用说明在跑蜂群（agy 1.6.1 内置技能 native_swarm）
+const SWARM_TOOLS = new Set(['swarm', 'read_board', 'post_message', 'swarm_wait']);
 const { open: openCodex } = require('./code-codex.js');
 const picker = require('./flow-chat-pick.js');
 const { redactStyle } = require('./flow-private-output.js');
@@ -184,6 +188,7 @@ function stepExtras(kind, input, redact = (x) => x) {
     return { range: { from: Math.max(from, 1), ...(to && { to }) } };
   }
   if (kind === 'run' && (input.run_in_background === true || input.background === true)) return { background: true };
+  if (kind === 'other' && typeof input.reply === 'string' && input.reply.trim()) return { detail: redact(input.reply.trim()).slice(0, 1500) };
   return {};
 }
 
@@ -1903,7 +1908,7 @@ function createCodeDriver({
       executor, cwd, slot = 'default', pick = '', effort = '', permMode, permCap, promptText, images = [],
       run, allowFreshOnMissing = false, onPid, onSid, onModel, onInit, onActivity, onText,
       onSys, onStepStart, onStepEnd, onTodos, onContext, onAllowSession, hasAllowKey,
-      requestApproval, onContextLost,
+      requestApproval, requestQuestion, onContextLost,
     } = ctx;
     if (run.stopped) return { ok: false, failed: false, cost: 0, tok: null, errText: '' };
     const { bin, reason } = resolveBinInfo(executor);
@@ -1914,6 +1919,7 @@ function createCodeDriver({
     let curModel = ctx.model || '';
     let curInit = ctx.init || null;
     let contextLost = false;
+    let swarmTimer = null, swarmClose = () => {};
     const connectAbort = new AbortController();
     run.abortConnect = connectAbort;
     run.abortForSaveError = (err) => {
@@ -1932,6 +1938,13 @@ function createCodeDriver({
       if (buffer.trim()) onText?.(buffer.trim(), curModel);
       buffer = '';
     };
+    // 反重力给会话起的标题（session_info_update，第一条消息后约 1 秒到）：放进会话信息，换不换会话名由会话层定
+    const applyInfoTitle = (title) => {
+      const t = redact(String(title || '').replace(/\s+/g, ' ').trim()).slice(0, 80);
+      if (!t || t === curInit?.title) return;
+      curInit = { ...(curInit || { tools: [], mcpServers: [], skills: [], cwd, model: curModel, executor, at: now() }), title: t };
+      onInit?.(curInit);
+    };
     const openOpts = {
       command: acpCommandOf(bin),
       args: capsOf(executor).acp.command,
@@ -1939,6 +1952,8 @@ function createCodeDriver({
       env,
       spawn,
       permissionTimeout: 0,
+      // 有提问卡可用才声明表单提问（反重力 ask_question 走 elicitation/create）；没声明时它在对话里用文字问
+      elicitation: typeof requestQuestion === 'function',
       ...(acpTimeout !== undefined && { timeout: acpTimeout }),
       ...(acpMaxTimeout !== undefined && { maxTimeout: acpMaxTimeout }),
       redact,
@@ -1951,6 +1966,8 @@ function createCodeDriver({
               commands: acpCommandList(u.availableCommands),
             };
             onInit?.(curInit);
+          } else if (u?.sessionUpdate === 'session_info_update' && typeof u.title === 'string') {
+            applyInfoTitle(u.title);
           } else if (u?.sessionUpdate === 'plan' && Array.isArray(u.entries)) {
             const todos = u.entries.map((entry, idx) => ({
               id: String(entry?.id || (idx + 1)),
@@ -2066,6 +2083,9 @@ function createCodeDriver({
           at: now(),
         };
       }
+      // 账号档位（反重力 1.6 在 session/new、resume 结果的 _meta.antigravity.tier 里给，如 Google AI Ultra）：放进会话信息里显示
+      const tierName = sess?._meta?.antigravity?.tier?.name;
+      if (typeof tierName === 'string' && tierName.trim()) curInit = { ...curInit, tier: redact(tierName.trim()).slice(0, 60) };
       onInit?.(curInit);
       run.sessionId = sid;
 
@@ -2073,6 +2093,91 @@ function createCodeDriver({
         ? '【计划模式】请先只读调研并给出清晰的实现计划，不要修改任何文件或执行写命令。\n\n' + promptText
         : promptText;
       const turnImages = loadTurnImages(images);
+      // 蜂群（/swarm）：工人的动静不走 ACP 主流，只落在协调者会话目录里（agy-swarm.js）。
+      // 见到蜂群工具调用起每 3 秒读一次：「蜂群」父步骤 → 每个工人一步（名字 · 任务）→ 工人的留言挂在它底下，点开看全文；留言带 [done] 就收工人那一步
+      const swarmId = 'agy-swarm:' + String(sid).slice(0, 40);
+      const swarmOpen = new Set(), swarmShown = new Set(), swarmIdx = new Map();
+      let swarmReader = null, swarmPosts = 0;
+      // 工人 / 子代理自己的一次工具调用（从它的 transcript 读，读到时已经做完）：起止一起报，挂在它那一步底下
+      const innerToolStep = (id, parent, tc, who) => {
+        const file = extractFilePath(tc.args);
+        // 实录里是反重力所在机器的路径（多半是 Windows 盘符路径）：win32 版两种斜杠都认，VPS 上跑也能缩成文件名
+        const what = file ? path.win32.basename(String(file)) : String(tc.args.CommandLine || tc.args.command || '').replace(/\s+/g, ' ').slice(0, 120);
+        onStepStart?.({ id, toolName: tc.name, input: { ...tc.args, ...(file && { path: file }) }, title: redact(tc.name + (what ? ' ' + what : '')).slice(0, 200), parent, status: 'running' });
+        onStepEnd?.(id, 'done', {});
+        onActivity?.('tool', (who + ' ' + tc.name + (what ? ' ' + what : '')).slice(0, 60));
+      };
+      // 子代理（/teamwork、/boost 的 invoke_subagent）：「子代理 · 角色」一步，它的工具调用挂在底下；子代理再派的挂在它底下
+      const subIds = new Map(); // 子会话号 → 步骤 id
+      let subReader = null;
+      const subPoll = () => {
+        if (!subReader || run.stopped) return;
+        try {
+          const got = subReader.read();
+          if (!got.agents.length && !got.tools.length) return;
+          flushText();
+          for (const a of got.agents) {
+            const id = 'agy-sub:' + String(sid).slice(0, 40) + ':' + subIds.size;
+            const parent = subIds.get(a.parent);
+            subIds.set(a.conv, id);
+            swarmOpen.add(id);
+            onStepStart?.({ id, toolName: 'Agent', input: {}, title: redact('子代理 · ' + (a.role || a.typeName || a.conv.slice(-6))).slice(0, 200), ...(parent && { parent }), status: 'running' });
+          }
+          for (const tc of got.tools) {
+            const parent = subIds.get(tc.conv);
+            if (parent) innerToolStep(parent + ':' + tc.key, parent, tc, '子代理');
+          }
+        } catch { /* 读不到就当没动静 */ }
+      };
+      const swarmPoll = () => {
+        if (!swarmReader || run.stopped) return;
+        try {
+          const got = swarmReader.read();
+          if (!got.title && !got.workers.length && !got.posts.length && !got.tools.length) return;
+          flushText();
+          if (!swarmOpen.has(swarmId)) {
+            swarmOpen.add(swarmId);
+            onStepStart?.({ id: swarmId, toolName: 'Agent', input: {}, title: redact('蜂群' + (swarmReader.title ? ' · ' + swarmReader.title : '')).slice(0, 200), status: 'running' });
+          }
+          const wid = (name) => swarmId + ':w:' + name;
+          // 协调者先加工人、过几秒才写 plan.json（12-20 实测约 5 秒）：有了任务再出这一步，免得标题只有名字；
+          // 任务一直没写的，等它第一条留言或第一步工具调用时出
+          const showWorker = (name, task) => {
+            if (swarmShown.has(name)) return;
+            swarmShown.add(name);
+            swarmOpen.add(wid(name));
+            onStepStart?.({ id: wid(name), toolName: 'Agent', input: {}, title: redact(name + (task ? ' · ' + task : '')).slice(0, 200), parent: swarmId, status: 'running' });
+          };
+          for (const w of got.workers) if (w.task) showWorker(w.name, w.task);
+          // 工人自己的工具调用（读写文件、跑命令）：从它的 transcript 读，读到时已经做完，起止一起报
+          for (const tc of got.tools) {
+            showWorker(tc.agent, swarmReader.task(tc.agent));
+            if (!swarmIdx.has(tc.agent)) swarmIdx.set(tc.agent, swarmIdx.size);
+            innerToolStep(swarmId + ':t' + swarmIdx.get(tc.agent) + ':' + tc.key, wid(tc.agent), tc, '蜂群：' + tc.agent);
+          }
+          for (const p of got.posts) {
+            showWorker(p.agent, swarmReader.task(p.agent));
+            const id = swarmId + ':p:' + (p.seq ?? 'n' + swarmPosts) + ':' + (++swarmPosts);
+            const snippet = redact(p.text.replace(/\s+/g, ' ')).slice(0, 80);
+            onStepStart?.({ id, toolName: 'agent_reply', input: { reply: p.text }, title: p.agent + '：' + snippet, parent: swarmShown.has(p.agent) ? wid(p.agent) : swarmId, status: 'running' });
+            onStepEnd?.(id, 'done', {});
+            onActivity?.('tool', ('蜂群：' + p.agent + ' ' + snippet).slice(0, 60));
+            if (p.done && swarmOpen.delete(wid(p.agent))) onStepEnd?.(wid(p.agent), 'done', {});
+          }
+        } catch { /* 读不到就当没动静 */ }
+      };
+      swarmClose = (status) => {
+        if (swarmTimer) { clearInterval(swarmTimer); swarmTimer = null; }
+        for (const id of [...swarmOpen].reverse()) onStepEnd?.(id, status, {});
+        swarmOpen.clear();
+      };
+      const teamPoll = () => { swarmPoll(); subPoll(); };
+      const swarmBegin = (sub) => {
+        const home = env.HOME || env.USERPROFILE || os.homedir();
+        if (sub) { if (!subReader) subReader = agySwarm.createSubagentReader({ home, sid }); }
+        else if (!swarmReader) swarmReader = agySwarm.createSwarmReader({ home, sid });
+        if (!swarmTimer) { swarmTimer = setInterval(teamPoll, 3000); swarmTimer.unref?.(); }
+      };
       const result = await client.prompt(sid, finalPrompt, {
         ...(turnImages.length && { images: turnImages.map((im) => ({ mimeType: im.mime, data: im.data })) }),
         onUpdate(u) {
@@ -2085,6 +2190,8 @@ function createCodeDriver({
               commands: acpCommandList(u.availableCommands),
               };
               onInit?.(curInit);
+            } else if (u.sessionUpdate === 'session_info_update' && typeof u.title === 'string') {
+              applyInfoTitle(u.title);
             } else if (u.sessionUpdate === 'plan' && Array.isArray(u.entries)) {
               const todos = u.entries.map((entry, idx) => ({
                 id: String(entry?.id || (idx + 1)),
@@ -2106,16 +2213,21 @@ function createCodeDriver({
               };
               if (Number.isSafeInteger(u.used)) patch.ctx = u.used;
               if (Number.isSafeInteger(u.size) && u.size > 0) patch.ctxMax = u.size;
-              const input = Number(u.inputTokens ?? u.input_tokens) || 0;
-              const cacheRead = Number(u.cachedReadTokens ?? u.cache_read_tokens ?? u.cached_read_tokens) || 0;
-              const output = Number(u.outputTokens ?? u.output_tokens) || 0;
-              const thinking = Number(u.thinkingTokens ?? u.thoughtTokens ?? u.thinking_tokens ?? u.thought_tokens) || 0;
+              // 反重力 1.6 把本轮累计用量放在 _meta.antigravity.turnUsage（握手声明 turnUsage），长轮（/teamwork）中途也会来
+              const tu = u._meta?.antigravity?.turnUsage;
+              const uu = tu && typeof tu === 'object' ? tu : u;
+              const input = Number(uu.inputTokens ?? uu.input_tokens) || 0;
+              const cacheRead = Number(uu.cachedReadTokens ?? uu.cache_read_tokens ?? uu.cached_read_tokens) || 0;
+              const output = Number(uu.outputTokens ?? uu.output_tokens) || 0;
+              const thinking = Number(uu.thinkingTokens ?? uu.thoughtTokens ?? uu.thinking_tokens ?? uu.thought_tokens) || 0;
               if (input || cacheRead || output || thinking) {
                 patch.ctxByType = { input, cacheRead, output, thinking };
               }
               onContext?.(patch);
             } else if (u.sessionUpdate === 'tool_call') {
               flushText();
+              if (SWARM_TOOLS.has(u.name)) swarmBegin(false);
+              else if (u.name === 'invoke_subagent') swarmBegin(true);
               const file = u.locations?.[0]?.path || extractFilePath(u.args || u.rawInput);
               onStepStart?.({
                 id: u.toolCallId,
@@ -2126,12 +2238,20 @@ function createCodeDriver({
               });
             } else if (u.sessionUpdate === 'tool_call_update' && ['completed', 'failed'].includes(u.status)) {
               onStepEnd?.(u.toolCallId, u.status === 'failed' ? 'error' : 'done', { output: toolOutputText(u.content ?? u.rawOutput) });
+              if (SWARM_TOOLS.has(u.name) || u.name === 'invoke_subagent') teamPoll();
             }
           } catch (err) {
             saveError = err;
             client.cancel(sid);
             client.close().catch(() => { /* 写盘失败终止进程 */ });
           }
+        },
+        async onElicitation(params) {
+          const form = acpElicitation.toForm(params);
+          if (!form || typeof requestQuestion !== 'function') return { action: 'decline' };
+          flushText(); // 提问之前说的话单独成段，别和回答之后的拼在一起
+          const outcome = await requestQuestion(form.questions);
+          return outcome?.cancelled ? { action: 'cancel' } : { action: 'accept', content: acpElicitation.toContent(form, outcome?.answers || {}) };
         },
         async onPermission(call, options) {
           const once = options.find(o => o.kind === 'allow_once');
@@ -2193,6 +2313,8 @@ function createCodeDriver({
         },
       });
       if (saveError) throw saveError;
+      teamPoll();
+      swarmClose('done');
       flushText();
       const ctxPatch = {
         ctxBreakdown: null,
@@ -2220,6 +2342,7 @@ function createCodeDriver({
       if (failed) onSys?.(errText, { err: true });
       return { ok: false, failed, cost: 0, tok, errText, ...(contextLost && { contextLost }) };
     } finally {
+      swarmClose(run.stopped ? 'done' : 'error');
       if (client) await client.close().catch(() => { /* 已关闭 */ });
     }
   }
@@ -2267,13 +2390,66 @@ function createCodeDriver({
       const initRes = await client.initialize();
       if (run.stopped) return { ok: false, failed: false, cost: 0, tok: null, errText: '' };
 
+      // 多代理（Codex multi_agent 默认开）：子代理是同一连接上的另一条线程，通知带它自己的 threadId，
+      // 它的 turn/completed 比主线程早到。只认主线程的回合结束、文字和用量；子代理的工具步骤收到「子代理」父步骤底下
+      let mainTid = '';
+      const subStepId = (t) => 'codex-agent:' + String(t).slice(0, 100);
+      const subStarted = new Set();
+      let subReplies = 0;
+      const startItemStep = (it, parent) => {
+        const toolName = it.type === 'mcpToolCall' || it.type === 'mcp_tool_call'
+          ? 'mcp__' + (it.server || 'mcp') + '__' + (it.tool || 'call')
+          : it.type;
+        onStepStart?.({
+          id: it.id,
+          toolName,
+          input: it.type === 'mcpToolCall' || it.type === 'mcp_tool_call'
+            ? (it.arguments && typeof it.arguments === 'object' ? it.arguments : {})
+            : { command: it.command, path: it.path || it.file },
+          title: it.command || it.path || it.tool || it.type,
+          ...(parent && { parent }),
+          status: 'running',
+        });
+      };
+      const endItemStep = (it) => onStepEnd?.(it.id, it.status === 'failed' || it.status === 'declined' ? 'error' : 'done', {
+        output: toolOutputText(it.aggregatedOutput ?? it.aggregated_output ?? it.result ?? it.error),
+      });
+      const subAgentStart = (agentTid, agentPath, model) => {
+        if (!agentTid || subStarted.has(agentTid)) return;
+        subStarted.add(agentTid);
+        flushBuf();
+        onStepStart?.({ id: subStepId(agentTid), toolName: 'Agent', input: {}, title: '子代理 ' + (agentPath || agentTid.slice(-6)) + (model ? ' · ' + model : ''), status: 'running' });
+      };
+      const subAgentEnd = (agentTid, bad) => {
+        if (!subStarted.delete(agentTid)) return;
+        onStepEnd?.(subStepId(agentTid), bad ? 'error' : 'done', {});
+      };
+      // 子代理线程上的通知：工具步骤挂到它的父步骤下；文字是写给主代理的、回合结束和用量都不算主线程的
+      const onSubThread = (method, params, agentTid) => {
+        const it = params?.item;
+        if (method === 'item/started' && it && ['commandExecution', 'command_execution', 'fileChange', 'file_change', 'mcpToolCall', 'mcp_tool_call', 'readFile'].includes(it.type)) {
+          onActivity?.('tool', '子代理在工作');
+          startItemStep(it, subStarted.has(agentTid) ? subStepId(agentTid) : '');
+        } else if (method === 'item/completed' && it?.id && ['commandExecution', 'command_execution', 'fileChange', 'file_change', 'mcpToolCall', 'mcp_tool_call', 'readFile'].includes(it.type)) {
+          endItemStep(it);
+        } else if (method === 'item/completed' && (it?.type === 'agentMessage' || it?.type === 'agent_message') && it.text && it.phase !== 'commentary' && subStarted.has(agentTid)) {
+          // 子代理写给主代理的回答：不进主对话，挂在它的父步骤下当一步，点开看（前 1500 字）
+          const id = subStepId(agentTid) + ':reply:' + (++subReplies);
+          onStepStart?.({ id, toolName: 'agent_reply', input: { reply: String(it.text) }, title: '子代理的回答', parent: subStepId(agentTid), status: 'running' });
+          onStepEnd?.(id, 'done', {});
+        }
+      };
+
       client.setHandlers({
         onExit(err) {
           turnDoneReject(err || Error('Codex app-server 进程退出'));
         },
         onNotification(method, params) {
           try {
+            const ntid = typeof params?.threadId === 'string' ? params.threadId : method === 'thread/started' && typeof params?.thread?.id === 'string' ? params.thread.id : '';
+            if (ntid && mainTid && ntid !== mainTid) { onSubThread(method, params, ntid); return; }
             if (method === 'thread/started' && params?.thread?.id) {
+              if (!mainTid) mainTid = String(params.thread.id);
               onSid?.(String(params.thread.id));
               if (params.thread.model) {
                 curModel = String(params.thread.model);
@@ -2312,28 +2488,26 @@ function createCodeDriver({
                 onActivity?.('thinking', '思考中');
               } else if (['commandExecution', 'command_execution', 'fileChange', 'file_change', 'mcpToolCall', 'mcp_tool_call', 'readFile'].includes(it.type)) {
                 flushBuf();
-                const toolName = it.type === 'mcpToolCall' || it.type === 'mcp_tool_call'
-                  ? 'mcp__' + (it.server || 'mcp') + '__' + (it.tool || 'call')
-                  : it.type;
-                onStepStart?.({
-                  id: it.id,
-                  toolName,
-                  input: it.type === 'mcpToolCall' || it.type === 'mcp_tool_call'
-                    ? (it.arguments && typeof it.arguments === 'object' ? it.arguments : {})
-                    : { command: it.command, path: it.path || it.file },
-                  title: it.command || it.path || it.tool || it.type,
-                  status: 'running',
-                });
+                startItemStep(it, '');
+              } else if (it.type === 'subAgentActivity' && typeof it.agentThreadId === 'string') {
+                if (it.kind === 'started') subAgentStart(it.agentThreadId, String(it.agentPath || ''), it.model ? String(it.model) : '');
+                else if (it.kind === 'completed' || it.kind === 'interrupted') subAgentEnd(it.agentThreadId, false);
+              } else if (it.type === 'collabAgentToolCall') {
+                onActivity?.('tool', it.tool === 'wait' ? '等子代理做完' : '调度子代理');
               }
             } else if (method === 'item/completed' && params?.item) {
               const it = params.item;
               if ((it.type === 'agentMessage' || it.type === 'agent_message') && it.text) {
                 textBuf = '';
                 onText?.(String(it.text).trim(), curModel);
-              } else if (it.id) {
-                onStepEnd?.(it.id, it.status === 'failed' || it.status === 'declined' ? 'error' : 'done', {
-                  output: toolOutputText(it.aggregatedOutput ?? it.aggregated_output ?? it.result ?? it.error),
-                });
+              } else if (it.type === 'collabAgentToolCall') {
+                if (it.tool === 'spawnAgent') for (const r of Array.isArray(it.receiverThreadIds) ? it.receiverThreadIds : []) if (typeof r === 'string') subAgentStart(r, '', it.model ? String(it.model) : '');
+                for (const [r, st] of Object.entries(it.agentsStates && typeof it.agentsStates === 'object' ? it.agentsStates : {})) {
+                  if (['completed', 'shutdown', 'interrupted'].includes(st?.status)) subAgentEnd(r, false);
+                  else if (['errored', 'notFound'].includes(st?.status)) subAgentEnd(r, true);
+                }
+              } else if (it.id && it.type !== 'subAgentActivity') {
+                endItemStep(it);
               }
             } else if (method === 'thread/tokenUsage/updated' && params?.tokenUsage) {
               const u = params.tokenUsage;
@@ -2481,6 +2655,7 @@ function createCodeDriver({
       const tid = resumeSid || threadRes?.thread?.id || threadRes?.threadId;
       if (typeof tid !== 'string' || !tid) throw fault(500, 'Codex 未返回有效线程号');
       onSid?.(tid);
+      mainTid = tid;
       if (threadRes?.thread?.model || threadRes?.model) {
         curModel = String(threadRes.thread?.model || threadRes.model);
         onModel?.(curModel);

@@ -1093,7 +1093,21 @@ const LPUX = (() => {
     { id: 'stop', title: '停止这一轮（Esc）', need: 'running' }, { id: 'new', title: '新会话（Ctrl+N）' },
     { id: 'feedback', title: '反馈问题', bug: true },
   ];
-  const CMD_SRC = { skill: 'Skill', plugin: '插件', mcp: 'MCP 提示词', file: '来自文件' };
+  const CMD_SRC = { skill: 'Skill', plugin: '插件', mcp: 'MCP 提示词', file: '来自文件', draft: '内置' };
+  // 走 ACP 的家（反重力）要会话开起来才报命令清单：之前先给内置命令的草稿（agy 1.6.1 实测有这些），
+  // 不然开新会话时 / 菜单里找不到 /swarm。会话一报清单就换成它自己报的
+  const DRAFT_CMDS = {
+    agy: [
+      ['swarm', '蜂群：几个代理并行做一件事，各开一个会话（预览功能，很费额度）'],
+      ['teamwork', '派一队代理自己推进大项目'],
+      ['boost', 'Boost 多代理编排，做复杂任务'],
+      ['goal', '一直做到目标完全达成'],
+      ['plan', '先仔细计划再动手'],
+      ['grill-me', '先追问我，把计划对齐'],
+      ['browser', '派浏览器代理做网页上的事'],
+      ['compact', '马上压缩对话，腾出上下文'],
+    ],
+  };
   // list：GET /flow/code/commands 的回包（会话开始前也有）；会话里报过的 init.commands 优先，老会话退回 init.skills
   function codeCmds(exec, caps, s, hasBug, list, withMemory = false) {
     const why = (a) => {
@@ -1111,7 +1125,9 @@ const LPUX = (() => {
     const init = s && s.init;
     const fromInit = init && Array.isArray(init.commands) ? init.commands : null;
     const L = list && (!s || list.executor === (s.executor || exec)) ? list : null;
-    const src = fromInit || (L && L.commands) || (init && Array.isArray(init.skills) ? init.skills : null) || [];
+    let src = fromInit || (L && L.commands) || (init && Array.isArray(init.skills) ? init.skills : null) || [];
+    const draft = !src.length && !init && Object.hasOwn(DRAFT_CMDS, (s && s.executor) || exec) ? DRAFT_CMDS[(s && s.executor) || exec] : null;
+    if (draft) src = draft.map(([name, desc]) => ({ name, desc, src: 'draft' }));
     const termSrc = (fromInit ? init.termCommands : L && L.termCommands) || [];
     const seen = new Set();
     const cli = src.filter((x) => x && x.name).map((x) => {

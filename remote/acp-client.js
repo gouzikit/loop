@@ -75,7 +75,7 @@ function configuredAgents(config, enabled) {
 
 function open({ command, args = [], cwd, env, spawn = cp.spawn, kill = platform.killTree, grace = 300,
   timeout = 30 * 60e3, idleTimeout = timeout, maxTimeout = 6 * 3600e3, permissionTimeout = 5000,
-  lineLimit = DEFAULT_LINE_LIMIT, onError, redact = redactStyle, onUpdate: sessionUpdate }) {
+  lineLimit = DEFAULT_LINE_LIMIT, onError, redact = redactStyle, onUpdate: sessionUpdate, elicitation = false }) {
   const started = Date.now();
   let child;
   const exe = command && typeof command === 'object' && typeof command.cmd === 'string' ? command.cmd : command;
@@ -177,6 +177,22 @@ function open({ command, args = [], cwd, env, spawn = cp.spawn, kill = platform.
     const outcome = options.filter(o => o.optionId === selected).length === 1 ? { outcome: 'selected', optionId: selected } : { outcome: 'cancelled' };
     send({ id, result: { outcome } });
   }
+  // 表单提问（elicitation/create，反重力 ask_question）：握手声明了 elicitation 才会来。等人回答期间同样暂停无响应计时；
+  // 本轮没有接提问的回调就回 decline，反重力会改成在对话里用文字问
+  async function elicit(id, params, turn) {
+    let result = { action: 'decline' };
+    turn?._pauseIdle?.();
+    try {
+      if (turn?.onElicitation && !turn.cancelled) {
+        const r = await turn.onElicitation(params);
+        if (r?.action === 'accept') result = { action: 'accept', content: r.content && typeof r.content === 'object' && !Array.isArray(r.content) ? r.content : {} };
+        else if (r?.action === 'cancel') result = { action: 'cancel' };
+      }
+    } catch { result = { action: 'cancel' }; }
+    finally { turn?._resumeIdle?.(); }
+    if (turn && (turn !== turns.get(params.sessionId) || turn.cancelled)) result = { action: 'cancel' };
+    send({ id, result });
+  }
   readBoundedLines(child.stdout, lineLimit, line => {
     let msg;
     try { msg = JSON.parse(line); } catch { discarded++; return; }
@@ -188,6 +204,7 @@ function open({ command, args = [], cwd, env, spawn = cp.spawn, kill = platform.
       else if (Object.hasOwn(msg, 'result')) req?.resolve(msg.result);
     } else if (id != null) {
       if (method === 'session/request_permission') void permission(id, params || {}, turns.get(params?.sessionId));
+      else if (method === 'elicitation/create' && elicitation) void elicit(id, params || {}, turns.get(params?.sessionId));
       else send({ id, error: { code: -32601, message: 'Method not found' } });
     } else if (method === 'session/update') {
       const turn = turns.get(params?.sessionId);
@@ -231,7 +248,7 @@ function open({ command, args = [], cwd, env, spawn = cp.spawn, kill = platform.
       const text = clipped ? tail.toString().replace(/^[^\n]*/, '[已打码]') : tail.toString();
       return redactStyle(redact(text));
     },
-    initialize: () => request('initialize', { protocolVersion: 1, clientCapabilities: { fs: { readTextFile: false, writeTextFile: false }, terminal: false } }),
+    initialize: () => request('initialize', { protocolVersion: 1, clientCapabilities: { fs: { readTextFile: false, writeTextFile: false }, terminal: false, ...(elicitation && { elicitation: { form: {} } }) } }),
     newSession: params => request('session/new', params),
     loadSession: params => request('session/load', params),
     resumeSession: params => request('session/resume', params),

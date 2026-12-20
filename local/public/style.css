@@ -165,6 +165,16 @@ button:focus-visible, .btn:focus-visible { outline: 2px solid var(--accent); out
 #page-desktop .sel { gap: 4px; }
 #page-desktop .status-dots { gap: 2px; margin-right: 2px; }
 #page-desktop .status-dots i { margin-right: 0; }
+/* 工作台、终端顶栏同理：手机宽度下 .page.fill 不横滚，右边的按钮会被直接切掉，换行显示 */
+@media (max-width: 760px) {
+  #page-wb > .bar, #term-tabs { flex-wrap: wrap; row-gap: 6px; }
+  #term-tabs .tablist { flex: 1 1 100%; max-width: 100%; }
+  #wb-root.sm-input { width: 140px; }
+  /* 下拉菜单（260~520px 宽）从按钮左边往右展开会冲出屏幕：改成贴着整条顶栏、左右各留 8px */
+  #term-tabs { position: relative; }
+  #term-tabs .menu-anchor { position: static; }
+  #term-tabs .menu { left: 8px; right: 8px; min-width: 0; max-width: none; }
+}
 .sel { display: flex; align-items: center; gap: 8px; font-size: 12.5px; color: var(--muted); }
 select, input { background: var(--panel2); color: var(--text); border: 1px solid var(--line-2); border-radius: 6px; padding: 4px 8px; min-height: 32px; font: inherit; }
 input:focus, select:focus { outline: 2px solid var(--focus); border-color: var(--accent); }
@@ -247,6 +257,8 @@ table.files { width: 100%; border-collapse: collapse; font-size: 13px; }
 .files .nm svg { width: 16px; height: 16px; flex: none; fill: currentColor; opacity: .75; }
 .files a { color: var(--link); text-decoration: none; font-size: 12.5px; }
 .files a:hover { text-decoration: underline; }
+/* 手机宽度：文件表四列比框宽，最右「下载」被 .drop 的 overflow:hidden 切掉；收窄内边距，还放不下就在框里横滚 */
+@media (max-width: 760px) { .drop { overflow-x: auto; } .files th, .files td { padding-left: 8px; padding-right: 8px; } }
 .uploads { margin-top: 12px; display: flex; flex-direction: column; gap: 8px; }
 .up { font-size: 12.5px; background: var(--panel); border: 1px solid var(--line); border-radius: 8px; padding: 8px 12px; }
 .up .track { height: 4px; background: var(--panel2); border-radius: 2px; margin-top: 8px; overflow: hidden; }
@@ -347,6 +359,11 @@ dialog .field.check input { width: auto; margin: 0; }
   .count { display: none; }
   #conn-text { display: none; }
   .page { padding: 16px; }
+}
+/* 手机触屏：左栏图标按钮只有 30px 高、普通按钮 32px，手指难点准；放大（只看主指针，免得带触屏的笔记本也变） */
+@media (max-width: 760px) and (pointer: coarse) {
+  .nav nav button { min-height: 44px; }
+  button.btn { min-height: 40px; }
 }
 
 #dk-qnow { color: var(--muted); font-size: 11.5px; margin-left: 8px; white-space: nowrap; }
@@ -451,7 +468,19 @@ pre.out { background: var(--bg); border: 1px solid var(--line); border-radius: 7
 .rl:first-child { border-top: 0; }
 .rl > span:last-child { overflow-wrap: anywhere; color: var(--text-2); }
 @media (max-width: 1100px) { .split { grid-template-columns: 1fr; } .chain { flex-wrap: wrap; } .ca { display: none; } }
-@media (max-width: 760px) { .nav-g { display: none; } .hero-act { align-items: stretch; } }
+@media (max-width: 760px) {
+  .nav-g { display: none; }
+  .hero-act { align-items: stretch; width: 100%; min-width: 0; } .hero-act .row { flex-wrap: wrap; }
+  /* 手机宽度卡片最小宽（250~380px）比内容区还宽，会整页横滚、切掉卡片右边：一律单列 */
+  .grid, .grid.two, .grid.four, .accounts { grid-template-columns: minmax(0, 1fr); }
+  .card .chk { white-space: normal; }
+  /* 排障步骤：名称 + 按钮一行，说明换到第二行占满，不再挤成一字一行 */
+  .steps > div { grid-template-columns: minmax(0, 1fr) auto; gap: 4px 12px; }
+  .steps > div > .btn { grid-column: 2; grid-row: 1; }
+  .steps > div > .small { grid-column: 1 / -1; }
+  .diag { grid-template-columns: 22px minmax(0, 1fr); }
+  .diag .d { grid-column: 2; }
+}
 
 /* 发行版：侧栏服务器切换 */
 .srv-sw { margin: -8px 0 12px; }
@@ -467,6 +496,8 @@ pre.out { background: var(--bg); border: 1px solid var(--line); border-radius: 7
 #srv-menu button .nm { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; display: flex; align-items: center; gap: 8px; }
 #srv-menu button.cur { background: color-mix(in srgb, var(--ov) 5%, transparent); }
 #srv-menu .sep { border-top: 1px solid var(--line); margin: 4px 0; }
+/* 手机宽度左栏只有 64px 且横向裁切，菜单跟着变成 40px 窄条：改成 fixed 留在按钮下方原位、往右展开（不受左栏裁切） */
+@media (max-width: 760px) { #srv-menu { position: fixed; top: auto; left: auto; width: min(260px, calc(100vw - 24px)); margin-top: 4px; } }
 
 .upd-pill { margin: auto 0 8px; padding: 8px 12px; border-radius: 8px; border: 1px solid var(--accent); background: color-mix(in srgb, var(--accent) 12%, transparent); color: var(--k-79c0ff); font-size: 12.5px; cursor: pointer; text-align: left; }
 .upd-pill:hover { background: color-mix(in srgb, var(--accent) 20%, transparent); }
@@ -508,6 +539,10 @@ pre.lg-out { max-height: calc(100vh - 290px); min-height: 240px; overflow: auto;
 .ai-tabs button { background: none; border: 0; border-bottom: 2px solid transparent; color: var(--muted); padding: 8px 20px; font-size: 14px; cursor: pointer; margin-bottom: -1px; }
 .ai-tabs button:hover { color: var(--text); }
 .ai-tabs button.on { color: var(--text); border-bottom-color: var(--accent); font-weight: 600; }
+@media (max-width: 760px) {
+  .ai-tabs { flex-wrap: wrap; } .ai-tabs button { padding: 8px 10px; white-space: nowrap; }
+  .ai-bar { flex-wrap: wrap; } .meter .lab { flex-wrap: wrap; row-gap: 0; } .meter .lab span:last-child { white-space: normal; }
+}
 .ai-bar { margin-bottom: 12px; }
 /* 网关标签（gateway.js）：VPS 版 AI 账号页和回环设置页共用 */
 .gw-sec { display: grid; gap: 12px; margin-bottom: 12px; }
@@ -912,7 +947,7 @@ pre.lg-out { max-height: calc(100vh - 290px); min-height: 240px; overflow: auto;
 .fw-tile.on i { background: var(--ok); } .fw-tile.warn i { background: var(--warn-text); } .fw-tile.wait i { background: var(--warn-text); box-shadow: 0 0 0 2px color-mix(in srgb, var(--warn) 35%, transparent); }
 .fw-tile.busy i { background: var(--link); animation: fcpulse 1s ease-in-out infinite; }
 .fw-tile.off, .fw-tile.manual { opacity: .55; }
-.fw.open { width: 320px; }
+.fw.open { width: min(320px, calc(100vw - 16px)); }
 .fw-body { max-height: min(70vh, 560px); overflow-y: auto; padding: 4px 12px 12px; user-select: text; }
 .fw-row { display: flex; gap: 12px; padding: 8px 0; border-bottom: 1px solid var(--line); }
 .fw-info { flex: 1; min-width: 0; }
@@ -962,7 +997,14 @@ pre.lg-out { max-height: calc(100vh - 290px); min-height: 240px; overflow: auto;
 .skin-tile small { color: var(--muted); }
 .skin-opt { display: flex; align-items: center; gap: 8px; margin-top: 12px; font-size: 12.5px; color: var(--text-2); cursor: pointer; }
 .skin-opt + .skin-opt { margin-top: 8px; }
-@media (max-width: 760px) { .skin-anchor { display: none; } }
+/* 手机宽度：左栏只剩图标，品牌名（b 自带 15px 字号）会竖排成一列把导航往下顶，藏掉；皮肤按钮放到图标下面，
+   面板改 fixed 留在按钮下方往右展开（左栏横向裁切，absolute 会被切掉） */
+@media (max-width: 760px) {
+  .brand { flex-wrap: wrap; justify-content: center; row-gap: 8px; padding: 2px 0 12px; }
+  .brand > div:not(.skin-anchor) { display: none; }
+  .skin-anchor { margin-left: 0; }
+  .skin-menu { position: fixed; top: auto; left: auto; width: min(300px, calc(100vw - 24px)); max-height: calc(100vh - 140px); overflow-y: auto; }
+}
 
 /* 长说明收成一行：点一下展开，鼠标停留看全文（skin.js 打的标记，皮肤面板里可关） */
 .hint-fold { display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 1; overflow: hidden; cursor: pointer; }
@@ -1069,7 +1111,19 @@ html.tb-max .tb-edges { display: none; }
 .ag-sug { display: flex; flex-direction: column; gap: 4px; padding: 12px 14px; border: 1px solid var(--line); border-radius: 10px; background: var(--panel); color: var(--text); cursor: pointer; text-align: left; }
 .ag-sug:hover { border-color: var(--line-2); background: var(--hover); }
 .ag-sug span { color: var(--muted); font-size: 12.5px; line-height: 1.5; display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; }
-@media (max-width: 900px) { .ag-side { width: 184px; } .ag-sugs { grid-template-columns: 1fr; } }
+@media (max-width: 900px) { .ag-side { width: 184px; overflow-y: auto; } .ag-sugs { grid-template-columns: 1fr; } } /* 横屏手机矮：底部「记录与用量 / 设置」不能被切掉，在栏里滚 */
+/* 手机竖屏：再加上 64px 的全局左栏，并排时内容区只剩一百来 px。改成上下叠，AI 左栏限高、在栏里滚
+   （600px 为界：横屏手机 / 小平板宽度够并排，上下叠反而只剩一条矮缝） */
+@media (max-width: 600px) {
+  .ag { flex-direction: column; }
+  .ag-side { width: auto; max-height: 38vh; overflow-y: auto; border-right: 0; border-bottom: 1px solid var(--line); }
+}
+@media (max-width: 760px) {
+  .ag-pad { padding-left: 16px; padding-right: 16px; }
+  /* 标题行放不下时整体换行，别把「AI 账号 / AI 工作流」挤成一字一行 */
+  .ag-ph { flex-wrap: wrap; gap: 4px 12px; padding: 8px 16px 0; }
+  .ag-ph .subtabs button { white-space: nowrap; }
+}
 /* 侧栏和内容区之间只留一条 1px 边线：窗口矮时侧栏收紧行距，再不够就在侧栏里滚（不显示滚动条，免得贴着边线多出一道） */
 .nav { overflow-y: auto; overflow-x: hidden; scrollbar-width: none; }
 .nav::-webkit-scrollbar { display: none; }
@@ -1193,6 +1247,7 @@ html.tb-max .tb-edges { display: none; }
 .fc-card .rt-lh { margin-bottom: 6px; }
 .rt-float { position: fixed; right: 24px; bottom: 140px; z-index: 46; width: 480px; height: 300px; min-width: 300px; min-height: 120px; max-width: calc(100vw - 16px); max-height: calc(100vh - 60px); resize: both; overflow: hidden; display: flex; flex-direction: column; background: var(--panel); border: 1px solid var(--line-2); border-radius: 12px; box-shadow: 0 12px 32px color-mix(in srgb, var(--black) 28%, transparent); }
 .rt-float[hidden] { display: none; }
+@media (max-width: 760px) { .rt-float { right: 8px; width: calc(100vw - 16px); min-width: 0; } } /* 默认 right:24px 配满宽会让左边出屏 */
 .rt-fh { display: flex; align-items: center; gap: 8px; padding: 6px 8px 6px 12px; border-bottom: 1px solid var(--line); cursor: move; user-select: none; touch-action: none; flex: none; }
 .rt-fb { flex: 1; min-height: 0; overflow: auto; padding: 8px; display: flex; flex-direction: column; gap: 8px; }
 .rt-fb .rt-lane { padding: 8px 10px; }
@@ -1213,8 +1268,9 @@ html.tb-max .tb-edges { display: none; }
 .am-t th, .am-t td { text-align: left; padding: 4px 6px; border-bottom: 1px solid var(--line); vertical-align: middle; }
 .am-t th { font-weight: 600; white-space: nowrap; }
 .am-t select { max-width: 100%; }
+@media (max-width: 760px) { #fl-am { overflow-x: auto; } }
 .am-sens .row { gap: 6px; margin-top: 4px; }
-.am-sens input { flex: 1; }
+.am-sens input { flex: 1; min-width: 0; }
 
 /* 工作流：验收命令推荐 */
 .fl-vsug { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; margin: -4px 0 8px; }
@@ -1449,6 +1505,8 @@ html[data-theme="dark"] { --tm-run: #e0926b; --tm-lead: #e8906f; --tm-bot: #2a28
 .tm-empty { padding: 16px; }
 @media (max-width: 1100px) { .tm-body { flex-direction: column; overflow: auto; } .tm-main { overflow: visible; } .tm-feed { flex: none; border-left: 0; border-top: 1px solid var(--line); } .tm-list { max-height: 420px; } .ag-view[data-v="team"].on { overflow: auto; } }
 @media (max-width: 700px) { .tm-stats { padding-left: 0; border-left: 0; } .tm-ctl { margin-left: 0; } .tm-axis { width: 100%; } }
+/* 手机宽度：顶部统计折行后占掉一大截，下面再套一层滚动只剩一条窄缝；改成整页一起滚 */
+@media (max-width: 760px) { .tm-body { flex: none; min-height: auto; overflow: visible; } }
 @media (prefers-reduced-motion: reduce) { .tm-l, .tm-fly, .tm-badge i { animation: none !important; } .tm-fly { offset-distance: 50%; } }
 /* 队伍视图身份色（AX 批 A3）：八个低饱和色位，暖纸 / 夜墨各一套；成员 → 色位由 team.js 存本机，元素上只挂 --idc。
  * 只用三处：名字胶囊极浅底色、通讯消息左侧细色条 + 发送者名字、在忙时头像细边框。不做整格彩底，不给头像染色 */

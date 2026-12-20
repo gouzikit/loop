@@ -9,7 +9,7 @@
     "barcode-scanner:default",
     {
       "identifier": "opener:allow-open-url",
-      "allow": [{ "url": "https://vps-bucket.oss-cn-beijing.aliyuncs.com/loop/android/*" }]
+      "allow": [{ "url": "https://dl.dogclass.cn/loop/android/*" }]
     }
   ]
 }

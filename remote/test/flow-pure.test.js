@@ -15,8 +15,11 @@ test('反重力模型列表：同一模型的几档强度合成一项，不带�
   const { agyModels, AGY_EFFORT } = require('../flow-model.js');
   assert.deepEqual(agyModels(['Fetching available models...', 'gemini-4-neon-high\tGemini 4 Neon (High)', 'gemini-4-neon-low\tGemini 4 Neon (Low)', 'gemini-pro-orchestrator\tOrchestrator (Carbon)']), [
     { id: 'gemini-4-neon', name: 'Gemini 4 Neon', desc: '', efforts: ['high', 'low'] },
-    { id: 'gemini-pro-orchestrator', name: 'Orchestrator (Carbon)', desc: '', efforts: ['low', 'medium', 'high', 'xhigh', 'max'] },
+    // 同一份列表里别的都带档位后缀，它不带：蜂群协调者没有档位可选（agy 1.6.1）
+    { id: 'gemini-pro-orchestrator', name: 'Orchestrator (Carbon)', desc: '', efforts: [] },
   ]);
+  // 整份都不带后缀（老版本，档位另外传）：照旧给全套
+  assert.deepEqual(agyModels(['gemini-3-pro\tGemini 3 Pro']), [{ id: 'gemini-3-pro', name: 'Gemini 3 Pro', desc: '', efforts: ['low', 'medium', 'high', 'xhigh', 'max'] }]);
   assert.ok(AGY_EFFORT.test('claude-opus-5-5-xhigh'));
 });
 

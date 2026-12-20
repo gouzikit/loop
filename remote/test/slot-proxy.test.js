@@ -137,10 +137,25 @@ test('ensureIsolatedBrowserProfile hardens DoH and WebRTC without clobbering exi
   const { userDataDir } = slotProxy.ensureIsolatedBrowserProfile(dir, 'claude', '2');
   const localState = JSON.parse(fs.readFileSync(path.join(userDataDir, 'Local State'), 'utf8'));
   const prefs = JSON.parse(fs.readFileSync(path.join(userDataDir, 'Default', 'Preferences'), 'utf8'));
-  assert.deepEqual(localState.dns_over_https, { mode: 'secure', templates: 'https://cloudflare-dns.com/dns-query' });
+  assert.deepEqual(localState.dns_over_https, { mode: 'secure', templates: 'https://chrome.cloudflare-dns.com/dns-query' });
   assert.equal(prefs.existing_cookie_key, 'keep-me');
   assert.equal(prefs.webrtc.ip_handling_policy, 'disable_non_proxied_udp');
   assert.equal(prefs.webrtc.multiple_routes_enabled, false);
+  assert.equal(prefs.net.network_prediction_options, 2);
+  assert.equal(prefs.dns_prefetching.enabled, false);
+  assert.equal(prefs.intl.accept_languages, 'en-US,en,zh-CN');
+
+  // Claude 账号 settings.json 隐私加固保留原有配置且不碰凭据文件
+  const acctDir = path.join(dir, 'claude-slot-test');
+  fs.mkdirSync(acctDir, { recursive: true });
+  fs.writeFileSync(path.join(acctDir, 'settings.json'), JSON.stringify({ env: { CUSTOM_FLAG: 'keep' }, theme: 'dark' }));
+  assert.equal(slotProxy.hardenClaudeAccountSettings(acctDir), true);
+  const hardened = JSON.parse(fs.readFileSync(path.join(acctDir, 'settings.json'), 'utf8'));
+  assert.equal(hardened.theme, 'dark');
+  assert.equal(hardened.env.CUSTOM_FLAG, 'keep');
+  assert.equal(hardened.env.DISABLE_TELEMETRY, '1');
+  assert.equal(hardened.env.DISABLE_ERROR_REPORTING, '1');
+  assert.equal(hardened.env.DISABLE_BUG_COMMAND, '1');
 
   assert.throws(() => slotProxy.ensureIsolatedBrowserProfile(dir, 'claude', '../evil'), /名称无效/);
 });
@@ -226,6 +241,9 @@ test('account-cli login injects slot proxy environment variables', async () => {
   assert.equal(captured.opts.env.HTTPS_PROXY, 'http://127.0.0.1:7901');
   assert.equal(captured.opts.env.ALL_PROXY, 'http://127.0.0.1:7901');
   assert.match(captured.opts.env.NO_PROXY, /127\.0\.0\.1/);
+  assert.equal(captured.opts.env.DISABLE_TELEMETRY, '1');
+  assert.equal(captured.opts.env.DISABLE_ERROR_REPORTING, '1');
+  assert.equal(captured.opts.env.DISABLE_BUG_COMMAND, '1');
 });
 
 test('node-executor Fail-Closed blocks execution when explicit slotProxy port is offline', async (t) => {

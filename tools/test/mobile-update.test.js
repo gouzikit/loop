@@ -12,6 +12,7 @@ const { publicKey, privateKey } = crypto.generateKeyPairSync('ed25519');
 const PUB = publicKey.export({ type: 'spki', format: 'pem' });
 const other = crypto.generateKeyPairSync('ed25519').privateKey;
 const FEED = feedInfo().base;
+const DL = feedInfo().download;
 const sha = (b) => crypto.createHash('sha256').update(b).digest('hex');
 const ab = (b) => b.buffer.slice(b.byteOffset, b.byteOffset + b.length);
 const quiet = () => {};
@@ -56,6 +57,7 @@ test('App 查更新的地址就是发布用的存储桶；版本号可以有第�
   const b = bucket();
   const { api } = app(b);
   assert.equal(api.FEED, FEED, 'App 查更新的地址要和发布用的存储桶一致');
+  assert.equal(api.DL, DL, 'App 认的安装包下载地址要和发布写进清单的一致');
   assert.equal(api.vcmp('1.2.20.1', '1.2.20'), 1);
   assert.equal(api.vcmp('1.2.21', '1.2.20.9'), 1);
   assert.equal(api.vcmp('1.2.20', '1.2.20.0'), 0);
@@ -188,7 +190,8 @@ test('发安装包：核证书、不许倒退；清单签名、下载地址在�
   const b = bucket();
   await assert.rejects(publishApk({ io: b.io, key: privateKey, pubkey: PUB, file, log: quiet }), /不是用回环正式证书签的/);
   const m = await publishApk({ io: b.io, key: privateKey, pubkey: PUB, file, cert: fp, now: 1, log: quiet });
-  assert.equal(m.url, FEED + 'android/loop-1.2.21.apk');
+  assert.equal(m.url, DL + 'android/loop-1.2.21.apk');
+  assert.ok(!DL.includes('aliyuncs.com'), '安装包不能走 OSS 默认域名下载（ApkDownloadForbidden）');
   assert.ok(b.objs.get('android/loop-1.2.21.apk').equals(fakeApk(cert)));
   assert.equal(b.puts[0][2]['x-oss-meta-sha256'], sha(fakeApk(cert)));
   await assert.rejects(publishApk({ io: b.io, key: privateKey, pubkey: PUB, file, cert: fp, log: quiet }), /--force/);
@@ -199,10 +202,13 @@ test('发安装包：核证书、不许倒退；清单签名、下载地址在�
 
   assert.equal((await app(b).api.checkApk()).version, '1.2.21');
   assert.equal(await app(b, { version: '1.2.21' }).api.checkApk(), null, '已经是这版');
-  // 下载地址不在发布桶的 android/ 下面：不提示（App 的打开网址权限也不放行）
+  // 下载地址不在下载域名的 android/ 下面：不提示（App 的打开网址权限也不放行）
   b.objs.set('android/latest.json', signed({ ...m, url: 'https://evil.example.com/loop.apk' }, privateKey, PUB));
   assert.equal(await app(b).api.checkApk(), null);
-  b.objs.set('android/latest.json', signed({ ...m, url: FEED + 'android/../x.apk' }, privateKey, PUB));
+  b.objs.set('android/latest.json', signed({ ...m, url: DL + 'android/../x.apk' }, privateKey, PUB));
+  assert.equal(await app(b).api.checkApk(), null);
+  // 老的 OSS 默认域名地址下载会被阿里云拒，也不认
+  b.objs.set('android/latest.json', signed({ ...m, url: FEED + 'android/loop-1.2.21.apk' }, privateKey, PUB));
   assert.equal(await app(b).api.checkApk(), null);
   // 拿界面清单冒充安装包清单
   b.objs.set('android/latest.json', signed({ ...m, kind: 'loop-mobile-shell' }, privateKey, PUB));
@@ -215,7 +221,7 @@ test('几处配置对得上：存储桶、CSP、打开网址的权限、Rust 用
   assert.ok(/connect-src [^;]*/.exec(conf.app.security.csp)[0].split(' ').includes(FEED), 'CSP 要放行 ' + FEED);
   const cap = JSON.parse(fs.readFileSync(path.join(ROOT, 'product/mobile/src-tauri/capabilities/mobile.json'), 'utf8'));
   const open = cap.permissions.find(p => p.identifier === 'opener:allow-open-url');
-  assert.deepEqual(open.allow, [{ url: FEED + 'android/*' }]);
+  assert.deepEqual(open.allow, [{ url: DL + 'android/*' }]);
   const lib = fs.readFileSync(path.join(ROOT, 'product/mobile/src-tauri/src/lib.rs'), 'utf8');
   const inc = /include_str!\("([^"]+)"\)/.exec(lib)[1];
   assert.equal(path.resolve(ROOT, 'product/mobile/src-tauri/src', inc), path.join(ROOT, 'product', 'update-pubkey.pem'));

@@ -1180,6 +1180,7 @@
       <dt>工作目录</dt><dd class="mono">${esc(it.cwd || s.cwd)}</dd>
       ${s.snapWhere ? `<dt>存底</dt><dd>${s.snapWhere === 'ext' ? '存在文件夹外面，文件夹里不放 .git（设置 › 高级 › 存底 能看占用）' : '用文件夹里的 .git'}</dd>` : ''}
       ${it.model ? `<dt>模型</dt><dd>${esc(UX.modelName(it.model))}</dd>` : ''}
+      ${it.tier ? `<dt>账号档位</dt><dd>${esc(it.tier)}</dd>` : ''}
       <dt>工具</dt><dd class="cm-tags">${list(it.tools, (x) => `<span class="cm-tag mono">${esc(x)}</span>`)}</dd>
       <dt>MCP</dt><dd class="cm-tags">${list(it.mcpServers, (x) => `<span class="cm-tag${x.ok === false ? ' bad' : ''}" title="${esc(x.status || '')}">${esc(x.name)}${x.ok === false ? ' · 连不上' : ''}</span>`)}</dd>
       <dt>Skills</dt><dd class="cm-tags">${list(it.skills, (x) => `<span class="cm-tag" title="${esc(x.desc || '')}">${esc(x.name)}</span>`)}</dd></dl></details>`;

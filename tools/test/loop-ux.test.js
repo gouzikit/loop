@@ -943,7 +943,13 @@ test('#97 Code 的 / 菜单（§6c）：回环动作按会话状态灰掉并写�
   assert.deepEqual(plain(P.term.map((a) => [a.slash, a.enabled])), [['doctor', false]], '已经在可用清单里的不重复列成终端专用');
   assert.match(P.term[0].why, /没有终端互切/);
   assert.equal(P.cliWhy, '');
-  assert.match(U.codeCmds('agy', null, null, true, { executor: 'agy', commands: [], termCommands: [], why: '反重力 在会话开始后才报命令清单' }).cliWhy, /会话开始后/);
+  // 反重力会话开始前不报清单：先拿内置命令草稿顶上（a56fcfd），会话起来以后就不再用草稿
+  const agyList = { executor: 'agy', commands: [], termCommands: [], why: '反重力 在会话开始后才报命令清单' };
+  const D = U.codeCmds('agy', null, null, true, agyList);
+  assert.equal(D.cliWhy, '');
+  assert.ok(D.cli.some((a) => a.slash === 'swarm' && a.src === 'draft'));
+  const D2 = U.codeCmds('agy', null, { executor: 'agy', msgs: [], init: {} }, true, agyList);
+  assert.equal(D2.cli.length, 0); assert.match(D2.cliWhy, /会话开始后/);
   // 会话里报过的 init.commands 优先于接口清单
   const S2 = U.codeCmds('claude', null, { msgs: [], terminal: true, init: { commands: [{ name: 'review', src: 'skill' }], termCommands: ['color'] } }, true, list);
   assert.deepEqual(plain(S2.cli.map((a) => a.slash)), ['review']);

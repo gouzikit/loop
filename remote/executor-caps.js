@@ -39,6 +39,8 @@ const defaults = {
     } },
   claude: { name: 'Claude Code', roles: ['worker', 'master'], claudeEvents: true, nodeAdapter: true, resume: session, readonly: 'agent-mode', output: 'stream-json',
     accounts: accounts('CLAUDE_CONFIG_DIR', platforms), credentialFiles: ['.credentials.json'],
+    privacyEnv: { DISABLE_TELEMETRY: '1', DISABLE_ERROR_REPORTING: '1', DISABLE_BUG_COMMAND: '1' },
+    settingsPrivacyFile: 'settings.json',
     tools: {
       order: 1,
       format: 'json',
@@ -61,6 +63,9 @@ const defaults = {
     credentialFiles: ['.local/share/opencode/auth.json'], providerCredentials: true, loginRequired: false, gateway: true },
   agy: { name: '反重力', roles: ['worker', 'master'], nodeAdapter: true, progress: 'agy-watch', acp: { command: ['acp'] },
     readonlyFileList: true, // 只读单靠 plan 模式拦命令、又没有列目录工具：附副本文件清单（remote/agy-readonly.js）
+    // 第三方模型（Claude / GPT）一组单独算 5 小时额度：这组用光时同账号的 Gemini 照样能用（12-20 实例见 flow-classify.js）。
+    // 组内模型认 models（报错文案的正则在 flow-classify.js GROUP_LIMIT_RE）；flow-model.js fallback 换组外模型，不冷却整个号
+    modelGroupLimit: { name: 'Claude / GPT', models: /claude|gpt|opus|sonnet/i, alt: 'Gemini' },
     accounts: accounts('profile-dir', ['win32']), // 新版反重力（1.5.x 起，新登录）写 -unified，老号还是不带后缀的；两个都认，取较新的（N1 ⑤ 干净账号走查实测）
     credentialFiles: ['.gemini/antigravity-cli/antigravity-oauth-token', '.gemini/antigravity-cli/antigravity-oauth-token-unified'],
     tools: {

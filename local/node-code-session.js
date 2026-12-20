@@ -13,6 +13,7 @@ const path = require('node:path');
 
 const configFile = require('./node-config.js');
 const { assertProxyReady } = require('./slot-proxy.js');
+const { capsOf } = require('../remote/executor-caps.js');
 const platform = require('../remote/platform/index.js');
 const proto = require('../remote/node-proto.js');
 const { codeAction } = require('../remote/window-proof.js');
@@ -121,7 +122,8 @@ function createNodeCodeSessions({
     // N2 ④-2 / ②：PATH 最后接上回环自带的 node、简易 npm 和视频工具
     const base = require('./exec-tools.js').extendPath(configFile.cleanEnv(), dir, { platform: hostPlatform });
     const proxy = configFile.proxyEnv(configFile.executorProxy(cfg, executor, slot), process.env);
-    return { ...base, ...proxy };
+    const privacy = capsOf(executor).privacyEnv || {};
+    return { ...base, ...privacy, ...proxy };
   }
 
   function safeRedact(text) {
@@ -233,6 +235,8 @@ function createNodeCodeSessions({
       if (Array.isArray(i.commands)) o.commands = i.commands.slice(0, 400).map((c) => ({ name: cut(c?.name, 120), ...(c?.desc && { desc: cut(c.desc, 200) }), src: SRCS.includes(c?.src) ? c.src : 'cli' }));
       if (Array.isArray(i.termCommands)) o.termCommands = i.termCommands.slice(0, 100).map((t) => cut(t, 120));
       if (Array.isArray(i.plugins)) o.plugins = i.plugins.slice(0, 100).map((t) => cut(t, 120));
+      if (i.tier !== undefined) o.tier = cut(i.tier, 60);
+      if (i.title !== undefined) o.title = cut(i.title, 80);
       return { ...f, init: { ...i, ...o } };
     }
     if (op === 'activity') return { ...f, state: cut(f.state, 40), label: cut(f.label, 80) };

@@ -9,6 +9,15 @@ const DEACTIVATED_RE = /deactivated_workspace/i;
 const CODEX_QUOTA_RE = /\b402\b|usage_limit_exceeded|hit your usage limit|usage limit reached|out of credits|workspace[^\n]{0,40}credits/i;
 // 反重力（agy）：单个账号的额度用光（12-07 实例：error: Individual quota reached. Please upgrade your subscription to increase your limits. Resets in 2h30m18s.）
 const AGY_QUOTA_RE = /individual quota reached|quota reached[^\n]{0,120}resets in \d/i;
+// 反重力（agy）：只是第三方模型（Claude / GPT）这一组的 5 小时额度用光，同账号的 Gemini 照样能用（12-20 实例：error: 5-hour third-party
+// usage limit reached. Switch to Gemini models or wait for your limit to reset. Resets in 4h58m28s.）。不能当账号额度用完去冷却整个号；
+// 归成 executor（不换号、不自动重试），由 flow-model.js fallback 给自动挑模型的单换成 Gemini 接着做。哪组模型见 executor-caps.js modelGroupLimit
+const GROUP_LIMIT_RE = { agy: /third-party usage limit reached|switch to gemini models/i };
+// 这家有单独限额的模型组、且认得这句报错时返回 { name, models, alt, err }，否则 null
+function groupLimitOf(executor) {
+  const g = require('./executor-caps.js').capsOf(executor).modelGroupLimit, err = Object.hasOwn(GROUP_LIMIT_RE, executor) && GROUP_LIMIT_RE[executor];
+  return g && err ? { ...g, err } : null;
+}
 const ACCT_QUOTA_TEST = { codex: s => CODEX_QUOTA_RE.test(s) || DEACTIVATED_RE.test(s), agy: s => AGY_QUOTA_RE.test(s) };
 // 报错里「Resets in 2h30m18s」→ 毫秒；没有就 0
 function resetsIn(err) {
@@ -47,6 +56,7 @@ function classify(err, { executor = '', free = false, distinguishConfig = false 
   const s = String(err || '');
   if (!s.trim()) return '';
   if (OWN_EXECUTOR_RE.test(s)) return 'executor';
+  if (groupLimitOf(executor)?.err.test(s)) return 'executor';
   // 账号额度用完只认本家的报法（同一句给别家不算）：codex → codex_quota，agy → agy_quota
   if (Object.hasOwn(ACCT_QUOTA_TEST, executor) && ACCT_QUOTA_TEST[executor](s)) return executor + '_quota';
   if (PAY_RE.test(s)) return free ? 'free_limit' : 'pay';
@@ -59,4 +69,4 @@ function classify(err, { executor = '', free = false, distinguishConfig = false 
 }
 // 按账号算额度、额度用完要换号的那几类（键：执行者:账号）
 const ACCT_QUOTA = { codex_quota: 'codex', agy_quota: 'agy' };
-module.exports = { PLAN_LIMIT_RE, DEACTIVATED_RE, CODEX_QUOTA_RE, AGY_QUOTA_RE, ACCT_QUOTA, resetsIn, PAY_RE, FREE_LIMIT_RE, AUTH_RE, INFRA_RE, CHAT_MODEL_RE, CHAT_QUOTA_RE, VERIFY_ENV_RE, OWN_EXECUTOR_RE, classify };
+module.exports = { PLAN_LIMIT_RE, DEACTIVATED_RE, CODEX_QUOTA_RE, AGY_QUOTA_RE, groupLimitOf, ACCT_QUOTA, resetsIn, PAY_RE, FREE_LIMIT_RE, AUTH_RE, INFRA_RE, CHAT_MODEL_RE, CHAT_QUOTA_RE, VERIFY_ENV_RE, OWN_EXECUTOR_RE, classify };

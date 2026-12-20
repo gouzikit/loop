@@ -32,7 +32,12 @@ function feedInfo() {
   const fm = /^https:\/\/([a-z0-9-]+)\.oss-([a-z0-9-]+)\.aliyuncs\.com\/(.*)latest\.json$/.exec(feed);
   if (!fm) fail('product/update.json 的 loopFeed 不是 OSS 地址：' + (feed || '（空）'));
   const [, bucket, region, prefix] = fm;
-  return { bucket, region, prefix, base: `https://${bucket}.oss-${region}.aliyuncs.com/${prefix}` };
+  const base = `https://${bucket}.oss-${region}.aliyuncs.com/${prefix}`;
+  // 安装包的下载地址：阿里云不让 .apk 经 OSS 默认域名公开下载（ApkDownloadForbidden），要走桶绑定的自定义域名
+  // （证书由 tools/oss-cert.js 签和续）。没配就退回默认域名（自己部署时桶不在国内可以不配）
+  const download = JSON.parse(fs.readFileSync(path.join(ROOT, 'product', 'update.json'), 'utf8')).loopDownload || base;
+  if (!/^https:\/\/[a-z0-9.-]+\/([^?#]*\/)?$/.test(download)) fail('product/update.json 的 loopDownload 要是 https://域名/目录/：' + download);
+  return { bucket, region, prefix, base, download };
 }
 function vcmp(a, b) {
   const x = String(a).split('.').map(Number), y = String(b).split('.').map(Number);
@@ -164,7 +169,7 @@ async function publishApk({ io, key, file, pubkey, force = false, now = Date.now
     log(`  上传 ${k}（${(buf.length / 1024 ** 2).toFixed(1)} MB）`);
     await io.put(k, buf, 'application/vnd.android.package-archive', { 'x-oss-meta-sha256': sha256, 'content-disposition': `attachment; filename="loop-${version}.apk"` });
   }
-  const m = { kind: 'loop-android', version, url: feedInfo().base + k, sha256, size: buf.length, issuedAt: now };
+  const m = { kind: 'loop-android', version, url: feedInfo().download + k, sha256, size: buf.length, issuedAt: now };
   await io.put('android/latest.json', signed(m, key, pubkey), 'application/json', { 'cache-control': 'no-cache' });
   log(`✓ 安装包 ${version} 已发布：装了老版本的 App 下次打开会提示下载`);
   return m;

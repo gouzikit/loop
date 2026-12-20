@@ -1,4 +1,5 @@
 {
   "feed": "https://vps-bucket.oss-cn-beijing.aliyuncs.com/latest.json",
-  "loopFeed": "https://vps-bucket.oss-cn-beijing.aliyuncs.com/loop/latest.json"
+  "loopFeed": "https://vps-bucket.oss-cn-beijing.aliyuncs.com/loop/latest.json",
+  "loopDownload": "https://dl.dogclass.cn/loop/"
 }

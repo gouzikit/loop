@@ -764,6 +764,7 @@ label.lps-field > input[type="checkbox"] { order: -1; flex: none; margin: 3px 0 
 /* ---- 工作流各页（style.css）在暖底上就地压住：执行者小图标浅色对比度、悬浮窗压住任务页、品牌橙块、发光的光圈和阴影 ---- */
 html[data-loop]:not([data-theme="dark"]) .fw-tile { color: color-mix(in srgb, var(--c) 65%, var(--text)); }
 html[data-loop]:has(#page-lp.on) .fw { display: none; }
+html[data-loop].lp-narrow .fw { display: none; } /* 手机宽度下小浮窗挡在各页右下角，固定 320 宽还会超出窄屏 */
 html[data-loop] :is(.fl-ic.big, .fc-av) { background: var(--hover); color: var(--text); }
 /* 正在跑的圆点照样用陶土色（工作流页里 --accent 已换成墨色） */
 html[data-loop] #page-flow :is(.jv-dot, .tm-dot.run) { background: var(--lp-accent); }
@@ -1188,6 +1189,7 @@ html.lp-dragging, html.lp-dragging * { cursor: col-resize !important; user-selec
   .lpsc-last { display: none; }
   .lpsc-f { padding: 18px 16px; }
 }
+@media (min-width: 641px) { .lpsc-rowm .lpsc-rm-last { display: none; } } /* 行尾「上次」按钮在窄屏被收起，入口挪进 ⋯ 菜单 */
 
 /* ---- UX-C ④（docs/acceptance/loop-ux-c4.md）：⋯ 菜单、概况面板、状态行、悬停操作条、完成印章、章节 ---- */
 .lp-top-acts .lp-ib { width: 28px; height: 28px; }

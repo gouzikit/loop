@@ -1,0 +1,53 @@
+{
+  "title": "Write and verify hello.txt",
+  "members": {
+    "coordinator": {
+      "conversation_id": "30df3ea4-0b05-478d-a220-54cf7edf4737",
+      "role": "coordinator",
+      "desired_state": "RUNNING",
+      "desired_model": "gemini-4-neon-low",
+      "applied_model": "gemini-4-neon-low",
+      "workspace_mode": "inherit",
+      "phase": "RUNNING",
+      "wake_mode": "mentions",
+      "wait_since": 5,
+      "last_read_seq": 5,
+      "last_nudged_seq": 5,
+      "last_park_blocked_seq": 0,
+      "killed": false,
+      "model": "gemini-4-neon-low"
+    },
+    "verifier": {
+      "conversation_id": "f9b62960-3b2b-43c7-9040-ab161d53549d",
+      "role": "worker",
+      "desired_state": "RUNNING",
+      "desired_model": "gemini-4-neon-low",
+      "applied_model": "gemini-4-neon-low",
+      "workspace_mode": "inherit",
+      "phase": "RUNNING",
+      "wake_mode": "mentions",
+      "wait_since": 4,
+      "last_read_seq": 4,
+      "last_nudged_seq": 4,
+      "last_park_blocked_seq": 0,
+      "killed": false,
+      "model": "gemini-4-neon-low"
+    },
+    "writer": {
+      "conversation_id": "d2241230-8143-4610-a6ff-abe40eb3e946",
+      "role": "worker",
+      "desired_state": "RUNNING",
+      "desired_model": "gemini-4-neon-low",
+      "applied_model": "gemini-4-neon-low",
+      "workspace_mode": "inherit",
+      "phase": "RUNNING",
+      "wake_mode": "mentions",
+      "wait_since": 3,
+      "last_read_seq": 3,
+      "last_nudged_seq": 3,
+      "last_park_blocked_seq": 0,
+      "killed": false,
+      "model": "gemini-4-neon-low"
+    }
+  }
+}

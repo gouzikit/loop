@@ -116,6 +116,8 @@ function fromEvent(e) {
     if (it.type === 'agent_message' && done && it.text) return [{ step: sayLine(it.text), kind: 'say' }];
     if (it.type === 'mcp_tool_call') return [{ step: '用工具 ' + cut(scrub(it.tool || it.server || ''), 30), kind: 'tool', tool: true, id }];
     if (it.type === 'web_search') return [{ step: '查资料', kind: 'web', tool: true, id }];
+    // 多代理：exec 只吐主线程事件，子代理只露出派出 / 等待这些调用（和 Claude 的 Agent 工具同一种步骤）
+    if (it.type === 'collab_tool_call') return [{ step: it.tool === 'wait' ? '等子任务' : /spawn/.test(String(it.tool || '')) ? '派子任务' : '调度子任务', kind: 'agent', tool: true, id }];
     if (it.type === 'todo_list' && done) return [{ step: '更新待办', kind: 'todo' }];
     return [];
   }

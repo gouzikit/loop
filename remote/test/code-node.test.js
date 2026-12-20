@@ -331,6 +331,21 @@ test('节点会话一轮收发、流式事件去重、任务清单、/context �
   proto.checkCodeEvents(ev({ commands: [{ name: 'x', desc: 'd', src: 'plugin' }], termCommands: ['doctor'], plugins: ['sp'] }));
   assert.throws(() => proto.checkCodeEvents(ev({ commands: [{ name: 'x', src: 'web' }] })), /src 字段无效/);
   assert.throws(() => proto.checkCodeEvents(ev({ termCommands: ['x'.repeat(121)] })), /termCommands 字段无效/);
+  proto.checkCodeEvents(ev({ tier: 'Google AI Ultra', title: '城市里的猫' }));
+  assert.throws(() => proto.checkCodeEvents(ev({ title: 'x'.repeat(81) })), /title 字段无效/);
+  // 反重力 1.6：节点在 init 里带账号档位和执行者起的标题。只收带中文的标题；用户改过名就不再换
+  const infoEv = (evSeq, init) => h.nodePost('win-node', 'events', { kind: 'code', sessionId: brief1.id, turnN: 1, seq: 1, items: [{ evSeq, at: h.clock(), op: 'init', init: { tools: ['Read', 'Edit'], mcpServers: [{ name: 'github', status: 'connected', ok: true }], skills: [{ name: 'deploy' }], commands: [{ name: 'compact', src: 'cli' }, { name: 'deploy', src: 'skill' }], termCommands: ['doctor'], plugins: ['superpowers'], ...init } }] });
+  const titleNow = async () => (await h.get('/flow/code/session', { id: brief1.id }))[1];
+  await infoEv(10, { tier: 'Google AI Ultra', title: 'Update README' });
+  assert.equal((await titleNow()).title, '帮我改 README', '英文标题不换');
+  assert.equal((await titleNow()).init.tier, 'Google AI Ultra');
+  await infoEv(11, { tier: 'Google AI Ultra', title: '修改说明文档' });
+  assert.equal((await titleNow()).title, '修改说明文档', '第一句话起的自动名换成执行者的中文标题');
+  await infoEv(12, { tier: 'Google AI Ultra', title: '重写说明文档' });
+  assert.equal((await titleNow()).title, '重写说明文档', '之前是执行者起的名，可以接着换');
+  await h.post('/flow/code/session', { action: 'rename', id: brief1.id, title: '我自己起的名' });
+  await infoEv(13, { tier: 'Google AI Ultra', title: '又一个中文标题' });
+  assert.equal((await titleNow()).title, '我自己起的名', '用户改过名不动');
   const [evCode, evRes] = await h.get('/flow/code/events', { id: brief1.id, after: '0' });
   assert.equal(evCode, 200);
   assert.ok(evRes.events.some((e) => e.type === 'todos'));

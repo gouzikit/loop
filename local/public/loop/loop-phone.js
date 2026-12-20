@@ -1577,8 +1577,11 @@
   };
   const offHome = () => Boolean(window.LPT && root()?.dataset?.app !== 'code' && typeof S === 'object' && S && S.ready
     && LPT.mode !== 'home');
+  // Code 窄屏进了某个会话（#cm data-narrow-view="chat"）也算一层：返回键先退回 Code 会话列表
+  const codeChat = () => Boolean(root()?.dataset?.app === 'code' && window.lpCode?.narrowBack
+    && document.getElementById?.('cm')?.dataset?.narrowView === 'chat');
   function hasLayer() {
-    return Boolean(openDialog() || (ST.sheet && !ST.sheet.closed) || root()?.classList?.contains('lp-open') || offHome());
+    return Boolean(openDialog() || (ST.sheet && !ST.sheet.closed) || root()?.classList?.contains('lp-open') || offHome() || codeChat());
   }
   function syncBack() {
     const B = ST.back;
@@ -1602,6 +1605,7 @@
     }
     if (ST.sheet && !ST.sheet.closed) { ST.sheet.close({ restoreFocus: true }); return; }
     if (root()?.classList?.contains('lp-open')) { window.lpCloseMenu?.(); return; }
+    if (codeChat()) { window.lpCode.narrowBack(); return; }
     if (!offHome()) return;
     // 单子页先收起盖在对话上的改动区，再按一次才回首屏
     const wf = document.getElementById('lp-wf');
@@ -1658,7 +1662,8 @@
     openHome,
     sync: () => { syncPageChange(); syncPerms(); syncHead(); syncDock(); syncBack(); },
     syncNarrow,
-    syncDock,
+    // Code 页进出会话只调这个（不走 sync）：顺带对一下返回键垫的那层
+    syncDock: () => { syncDock(); syncBack(); },
     syncHead,
     homeHtml,
     dockHtmlFor,

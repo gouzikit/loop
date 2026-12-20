@@ -310,6 +310,9 @@ async function execute({ spec, project, cwd, dir, config, prompt, state, emit, s
   const args = argsFor(spec, project, box?.inner ? box.inner(cwd) : cwd, runPrompt, state.sid, box, host);
   // vars：本人身份跑 Claude 时的当单临时配置目录（见 job-home.js profileClaude），盖掉账号目录
   let env = { ...executorEnv(spec.executor, dir, spec.accountSlot, owner, host), ...(vars || {}) };
+  if (caps.privacyEnv) {
+    for (const [k, v] of Object.entries(caps.privacyEnv)) if (env[k] === undefined) env[k] = v;
+  }
   // Windows 助手清空继承环境，只从 --env 给低权限子进程传值。
   if (caps.providerCredentials && box && box.kind !== 'bwrap')
     box = { ...box, vars: { ...box.vars, OPENCODE_CONFIG_CONTENT: env.OPENCODE_CONFIG_CONTENT } };

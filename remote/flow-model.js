@@ -39,9 +39,13 @@ const safeModelId = (id) => typeof id === 'string' && /^[\w./:=-]{1,200}$/.test(
 const AGY_EFFORT = /-(low|medium|high|xhigh|max)$/;
 function agyModels(rows) {
   const out = new Map();
-  for (const [id, name] of rows.map((l) => l.split('\t')).filter((p) => p.length >= 2 && /^[\w.-]+$/.test(p[0]))) {
+  const pairs = rows.map((l) => l.split('\t')).filter((p) => p.length >= 2 && /^[\w.-]+$/.test(p[0]));
+  // 新版（1.6 起）列表里带档位的都写成「名字-档位」；同一份列表里不带后缀的（蜂群协调者 gemini-pro-orchestrator*）就是没有档位可选。
+  // 整份都不带后缀的是老版本：档位另外传，照旧给全套
+  const suffixed = pairs.some(([id]) => AGY_EFFORT.test(id));
+  for (const [id, name] of pairs) {
     const eff = AGY_EFFORT.exec(id), base = id.replace(AGY_EFFORT, '');
-    if (!out.has(base)) out.set(base, { id: base, name: eff ? name.replace(/\s*\([^)]*\)\s*$/, '') : name, desc: '', efforts: eff ? [] : ['low', 'medium', 'high', 'xhigh', 'max'] });
+    if (!out.has(base)) out.set(base, { id: base, name: eff ? name.replace(/\s*\([^)]*\)\s*$/, '') : name, desc: '', efforts: eff || suffixed ? [] : ['low', 'medium', 'high', 'xhigh', 'max'] });
     if (eff) out.get(base).efforts.push(eff[1]);
   }
   return [...out.values()];
@@ -449,17 +453,21 @@ module.exports = function makePicker({ models, getCfg, getStats, size, learn, ga
     return null;
   }
   async function fallback(j, err, sameTier = false) {
-    if (!MODEL_ERR.test(String(err || ''))) return null;
+    // 一组模型单独限额（反重力 Claude / GPT 组，见 executor-caps.js modelGroupLimit）用光：换组外模型（不限同档）；派单指定了模型的不换（同 freeAlt）
+    const gl = require('./flow-classify.js').groupLimitOf(j.executor);
+    const groupLimit = !!gl && gl.models.test(j.model || '') && gl.err.test(String(err || ''));
+    if (groupLimit && j.pick?.auto === false) return null;
+    if (!groupLimit && !MODEL_ERR.test(String(err || ''))) return null;
     const { T } = await tiers(j.executor, j.cwd, null);
     const lv = (j.pick && j.pick.level) || 'mid';
     const tried = new Set([...(j.tried || []), j.model]);
     const order = [...(T[lv] || []), ...LV.flatMap((x) => T[x])];
     const tier = m => cat(j.executor, m)?.lv;
     const wanted = tier({ id: j.model }) || lv;
-    const m = order.find(x => !tried.has(x.id) && (!sameTier || tier(x) === wanted));
+    const m = order.find(x => !tried.has(x.id) && (groupLimit ? !gl.models.test(x.id) : (!sameTier || tier(x) === wanted)));
     if (!m) return null;
     const want = j.pick && j.pick.top ? TOP_FALLBACK_EFF : j.effort; // 固定单（persistent 这类）换到别的模型用 max
-    return { model: m.id, effort: want ? fitEff(m, want) : fitEff(m, LV_EFF[lv] || 'medium') };
+    return { model: m.id, effort: want ? fitEff(m, want) : fitEff(m, LV_EFF[lv] || 'medium'), ...(groupLimit && { why: gl.name + ' 这组额度用完' }) };
   }
 
   // 付费接口没钱了（如 DeepSeek 余额不足）时换免费模型接着做；敏感目录不换（代码不发给免费服务），返回 null

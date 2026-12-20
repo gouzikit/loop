@@ -21,7 +21,8 @@
     { "src": "log", "executor": "codex", "free": false, "expect": "", "text": "Codex 出错（退出码 1）：TypeError: Cannot read properties of undefined (reading 'map') at render (src/list.js:559:12)" },
     { "src": "log", "executor": "opencode", "free": false, "expect": "", "text": "有一步要人工确认（rm -rf build），后台跑没人点同意被自动拒绝，任务就停了" },
     { "src": "log", "executor": "codex", "free": false, "expect": "", "text": "Codex 出错（退出码 2）：error: unexpected argument '--frobnicate' found" },
-    { "src": "log", "executor": "agy", "free": false, "expect": "executor", "text": "反重力要跑的命令被拦下后没有换办法接着做，整轮作废（没有给出结论）。只读单不让反重力跑命令：换个执行者，或把档位调高（轻档模型被拦后常直接收工）再试" }
+    { "src": "log", "executor": "agy", "free": false, "expect": "executor", "text": "反重力要跑的命令被拦下后没有换办法接着做，整轮作废（没有给出结论）。只读单不让反重力跑命令：换个执行者，或把档位调高（轻档模型被拦后常直接收工）再试" },
+    { "src": "log", "executor": "agy", "free": false, "expect": "executor", "text": "反重力 出错（退出码 3）：error: 5-hour third-party usage limit reached. Switch to Gemini models or wait for your limit to reset. Resets in 4h58m28s. (response may be truncated) AGY_ERROR:" }
   ],
   "_chatModel说明": "对话里主控 Claude「这个模型用不了」的原文，抄自 VPS 会话记录里的接口报错；CHAT_MODEL_RE 要全认出来。",
   "chatModel": [

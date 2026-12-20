@@ -166,7 +166,8 @@
       <button type="button" class="lp-ib lpsc-more" data-sc="rowmenu" data-id="${esc(s.id)}" aria-label="「${name}」更多操作"${lock} aria-expanded="${SC.rowMenu === s.id}">${I.more}</button>
       ${SC.rowMenu === s.id ? `<div class="lpsc-menu lpsc-rowm" role="menu">
         <button role="menuitem" data-sc="run" data-id="${esc(s.id)}">立即运行一次</button>
-        <button role="menuitem" data-sc="edit" data-id="${esc(s.id)}">编辑</button>
+        <button role="menuitem" data-sc="edit" data-id="${esc(s.id)}">编辑</button>${last ? `
+        <button role="menuitem" class="lpsc-rm-last" data-sc="${code ? 'lastcode' : 'last'}" data-job="${esc(last)}">${code ? '打开最近一次开的会话' : '看最近一次'}</button>` : ''}
         <hr><button role="menuitem" class="danger" data-sc="del" data-id="${esc(s.id)}">删除</button></div>` : ''}
     </div>`;
   }

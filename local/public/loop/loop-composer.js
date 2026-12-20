@@ -61,6 +61,14 @@
     if (!el) { h.insertAdjacentHTML('afterbegin', `<div class="${cls}" id="${id}" ${attrs} hidden></div>`); el = $id(id); }
     return el;
   }
+  // 窄屏输入框离对话区顶边很近时（新任务页、矮屏），往上弹的菜单 / 结果卡会冲出顶边且滚不回来：改到输入框正下方展开
+  function flip(el) {
+    el.style.top = el.style.bottom = '';
+    const h = host(), box = h && h.querySelector('.lp-box'), sc = h && h.parentElement;
+    if (!box || !sc || !document.documentElement.classList.contains('lp-narrow')) return;
+    if (el.getBoundingClientRect().top >= sc.getBoundingClientRect().top) return;
+    el.style.top = box.offsetTop + box.offsetHeight + 4 + 'px'; el.style.bottom = 'auto';
+  }
   function close() {
     M.on = false; M.seq++; M.flat = []; M.owner = null; clearTimeout(M.timer);
     const el = $id('lp-cm'); if (el) { el.hidden = true; el.innerHTML = ''; }
@@ -97,7 +105,7 @@
     if (!k && !M.note && !M.groups.some((g) => g.note)) h += `<div class="lp-cm-empty">${M.ch === '/' ? '没有这个动作' : '没找到'}</div>`;
     if (M.note) h += `<div class="lp-cm-note" role="status">${esc(M.note)}</div>`;
     h += `<div class="lp-cm-foot">↑↓ 选 · Enter 用 · Esc 关</div>`;
-    el.innerHTML = h; el.hidden = false;
+    el.innerHTML = h; el.hidden = false; flip(el);
     t.setAttribute('aria-expanded', 'true'); t.setAttribute('aria-controls', 'lp-cm');
     if (k) t.setAttribute('aria-activedescendant', 'lp-cm-' + M.i); else t.removeAttribute('aria-activedescendant');
     const cur = el.querySelector('.lp-cm-r.on'); if (cur) cur.scrollIntoView({ block: 'nearest' });
@@ -304,7 +312,7 @@
     else inner = body(a, o.r || {});
     el.setAttribute('aria-label', '/' + a.slash);
     el.innerHTML = `<div class="lp-cc-hd"><b class="mono">/${esc(a.slash)}</b><span>${esc(a.title || '')}</span><button type="button" class="lp-cc-x" data-cc="close" aria-label="关闭" title="关闭（Esc）">×</button></div><div class="lp-cc-bd">${inner}</div>`;
-    el.hidden = false; K.el = el;
+    el.hidden = false; K.el = el; flip(el);
   }
   function cardClose() { K.seq++; K.loading = false; K.owner = null; K.copies = []; K.extra = null; const el = $id('lp-cc'); if (el) { el.hidden = true; el.innerHTML = ''; } K.el = null; }
   const cardOpen = () => { const el = $id('lp-cc'); return Boolean(el && !el.hidden); };

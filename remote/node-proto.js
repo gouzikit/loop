@@ -1302,6 +1302,8 @@ function checkCodeEvents(x) {
       }
       if (i.init.termCommands !== undefined) { arr(i.init.termCommands, 'init.termCommands', 100); i.init.termCommands.forEach((t) => str(t, 'init.termCommands', 120)); }
       if (i.init.plugins !== undefined) { arr(i.init.plugins, 'init.plugins', 100); i.init.plugins.forEach((t) => str(t, 'init.plugins', 120)); }
+      if (i.init.tier !== undefined) str(i.init.tier, 'init.tier', 60);
+      if (i.init.title !== undefined) str(i.init.title, 'init.title', 80);
     }
     if (i.op === 'activity') {
       str(i.state, 'state', 40); str(i.label, 'label', 80);

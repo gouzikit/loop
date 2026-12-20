@@ -140,4 +140,4 @@ function watch({ homes, since, prompt, onSay = () => {}, onCmd = () => {}, onSte
 // 两条执行路径（VPS、节点）收尾共用的说法；不带命令原文（可能有路径 / 参数）。
 // 12-15 实测：被拦后收工跟档位无关（五个模型都一样），所以不再建议调高档位。flow-classify.js 认这句（不记成「没认出的报错」）。
 const DENIED_MSG = '反重力要跑的命令被拦下后没有换办法接着做，整轮作废（没有给出结论）。只读单不让反重力跑命令，只能读文件：这个问题要跑命令才查得清的话，换 Claude 或 Codex 再试';
-module.exports = { watch, candidates, DENIED_MSG };
+module.exports = { watch, candidates, plainFile, readFrom, DENIED_MSG };

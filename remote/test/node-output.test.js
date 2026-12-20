@@ -54,6 +54,12 @@ test('最近一步：Codex 的命令开跑就显示（started/completed 只数�
   assert.equal(m.kind, 'say');
   assert.equal(m.tools, 0);
 });
+test('最近一步：Codex 多代理只露出派出 / 等待（codex-cli 0.177.3 exec --json 实录），算子任务步骤', () => {
+  const call = (phase, id, tool, status) => ({ type: 'item.' + phase, item: { id, type: 'collab_tool_call', tool, sender_thread_id: 'm', receiver_thread_ids: tool === 'spawn_agent' ? ['s'] : [], prompt: null, agents_states: {}, status } });
+  const v = run('codex', [call('started', 'item_0', 'spawn_agent', 'in_progress'), call('completed', 'item_0', 'spawn_agent', 'completed'), call('started', 'item_1', 'wait', 'in_progress')]);
+  assert.deepEqual([v.step, v.kind, v.tools], ['等子任务', 'agent', 2]);
+  assert.equal(run('codex', [call('started', 'item_0', 'spawn_agent', 'in_progress')]).step, '派子任务');
+});
 test('最近一步：Claude 的 tool_use 取文件名 / 命令开头，文字当说明；子代理、待办也有说法', () => {
   const v = run('claude', [{ type: 'assistant', message: { content: [
     { type: 'tool_use', id: 't1', name: 'Read', input: { file_path: 'C:\\Users\\某人\\proj\\local\\public\\loop\\loop-code.js' } },

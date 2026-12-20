@@ -15,7 +15,7 @@ const { spawn, execFileSync } = require('child_process');
 // GitHub App（Client ID 是公开信息，设备码登录不用 secret）：默认是官方回环的 App，「去安装」直接指到它的安装页。
 // 开源 Fork 注册自己的 App 后设环境变量 VPSC_GITHUB_APP_ID（Client ID）和 VPSC_GITHUB_APP_SLUG（App 网址里的名字）；
 // 只换了 Client ID 没给名字时「去安装」退回 GitHub 通用的安装列表页，不会指到官方 App。
-const OFFICIAL_APP = { clientId: 'Iv23lij2nTrbold4SXr1', slug: 'dogclass' };
+const OFFICIAL_APP = { clientId: 'Iv23lio8SFQw9GOkxTHP', slug: 'gouzikit-loop' };
 function appConfig(env = process.env) {
   const id = String(env.VPSC_GITHUB_APP_ID || '').trim(), rawSlug = env.VPSC_GITHUB_APP_SLUG;
   const custom = /^[A-Za-z0-9._-]{1,64}$/.test(id) && id !== OFFICIAL_APP.clientId;

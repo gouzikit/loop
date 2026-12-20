@@ -380,7 +380,7 @@ test('html 清单登记 loop-phone 样式与脚本；loop-phone.css 规则全部
   assert.match(css, /min-height:\s*44px/);
   assert.match(css, /html\.lp-narrow \.bd-grid\s*\{[^}]*minmax\(0,\s*1fr\)/);
   assert.match(css, /html\.lp-narrow \.lp-media-card,\s*html\.lp-narrow \.lp-media-card:only-child\s*\{[^}]*width:\s*100%/);
-  assert.match(css, /html\.lp-narrow \.lp-shots-card/);
+  assert.match(css, /html\.lp-narrow \.lp-shots,/);
   assert.match(css, /html\.lp-narrow \.cm/);
   // Code 侧面板 / 活动面板整屏盖住手机顶栏：四边都要避让安全区
   for (const side of ['top', 'right', 'bottom', 'left']) {

@@ -368,6 +368,7 @@ function controller(dir, getPort, signedPost, direct, { schedule = platform.wind
       if (!settings.ids.includes(b.executor)) throw Error('执行者无效');
       const slot = String(b.slot || 'default');
       if (!proto.safeSlot(slot)) throw Error('账号名无效');
+      try { slotProxy.hardenAccountSettings(proto.accountHome(require('os').homedir(), b.executor, slot), b.executor); } catch { /* 账号目录尚未建好或无需加固时跳过 */ }
       const proxyUrl = settings.executorProxy(cfg, b.executor, slot);
       return slotProxy.launchIsolatedBrowser({
         dataDir: dir,
@@ -458,6 +459,9 @@ function controller(dir, getPort, signedPost, direct, { schedule = platform.wind
           else delete nextEx.slotProxies;
           return { executors: { ...current.executors, [b.executor]: nextEx } };
         }, direct?.loop);
+        if (proxy) {
+          try { slotProxy.hardenAccountSettings(proto.accountHome(require('os').homedir(), b.executor, slot), b.executor); } catch { /* 账号目录尚未建好或无需加固时跳过 */ }
+        }
         ensure();
         return { ...status(), saved: true, label: proxy ? slotProxy.proxyLabel(proxy) : '' };
       } else if (b.action === 'slot-proxy-save-batch') {
@@ -490,6 +494,10 @@ function controller(dir, getPort, signedPost, direct, { schedule = platform.wind
           else delete nextEx.slotProxies;
           return { executors: { ...current.executors, [b.executor]: nextEx } };
         }, direct?.loop);
+        for (const [slot, url] of entries) {
+          if (!String(url || '').trim()) continue;
+          try { slotProxy.hardenAccountSettings(proto.accountHome(require('os').homedir(), b.executor, slot), b.executor); } catch { /* 账号目录尚未建好或无需加固时跳过 */ }
+        }
         ensure();
         return status();
       } else throw Error('未知节点操作');

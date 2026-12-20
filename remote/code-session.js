@@ -448,6 +448,12 @@ module.exports = function codeSession({
       let env = { ...process.env };
       try { env = require('../local/exec-tools.js').extendPath(env, CONF_DIR, { platform: platformName }); } catch { /* 纯远端部署无 local/exec-tools.js 时原样返回 */ }
       // 多账号按槽位注入独立代理（从 CONF_DIR/node.json 的 executors.<id>.slotProxies / proxy 读取）
+      const privacyEnv = executor ? require('./executor-caps.js').capsOf(executor).privacyEnv : null;
+      if (privacyEnv) {
+        for (const [k, v] of Object.entries(privacyEnv)) {
+          if (env[k] === undefined) env[k] = v;
+        }
+      }
       if (CONF_DIR && executor) {
         try {
           const nc = require('../local/node-config.js');
@@ -2192,7 +2198,8 @@ module.exports = function codeSession({
         onInit(init) {
           s.init = init;
           rememberCommands(s, init);
-          void queueTurnSave(s, run, ['sid', 'model', 'init', 'upd']);
+          const retitled = applyExecutorTitle(s, init?.title);
+          void queueTurnSave(s, run, ['sid', 'model', 'init', 'upd', ...(retitled ? ['title', 'titleSrc'] : [])]);
         },
         onActivity(state, label, detail) {
           setActivity(s, state, label, detail);
@@ -2733,6 +2740,8 @@ module.exports = function codeSession({
             ...(Array.isArray(item.init?.commands) && { commands: item.init.commands }),
             ...(Array.isArray(item.init?.termCommands) && { termCommands: item.init.termCommands }),
             ...(Array.isArray(item.init?.plugins) && { plugins: item.init.plugins }),
+            ...(typeof item.init?.tier === 'string' && item.init.tier && { tier: item.init.tier }),
+            ...(typeof item.init?.title === 'string' && item.init.title && { title: item.init.title }),
             cwd: s.cwd,
             model: s.model || '',
             executor: s.executor,
@@ -2740,6 +2749,7 @@ module.exports = function codeSession({
           };
           rememberCommands(s, s.init);
           dirtyKeys.add('init');
+          if (applyExecutorTitle(s, s.init.title)) { dirtyKeys.add('title'); dirtyKeys.add('titleSrc'); }
         } else if (item.op === 'activity') {
           setActivity(s, item.state, item.label, item.detail);
           dirtyKeys.add('activity');
@@ -6150,6 +6160,19 @@ module.exports = function codeSession({
     cmdCache.set(key, row);
     if (cmdCache.size > 128) cmdCache.delete(cmdCache.keys().next().value);
   }
+  // 执行者给会话起的标题（反重力 session_info_update，经会话信息 init.title 带来）：只收带中文的；
+  // 只换「新会话」、第一句话起的自动名、或之前就是它起的名，用户改过名的不动。换了返回 true
+  function applyExecutorTitle(s, title) {
+    const t = redact(String(title || '').replace(/\s+/g, ' ').trim()).slice(0, 80);
+    if (!t || t === s.title || !/[一-鿿]/.test(t)) return false;
+    const firstUser = s.msgs?.find((m) => m.role === 'user');
+    const autoTitle = String(firstUser?.text || '').split('\n')[0].slice(0, 40);
+    if (!(s.titleSrc === 'executor' || !s.title || s.title === '新会话' || (autoTitle && s.title === autoTitle))) return false;
+    s.title = t;
+    s.titleSrc = 'executor';
+    s._titleDirty = true;
+    return true;
+  }
   function rememberCommands(s, init) {
     if (!s || !init || !Array.isArray(init.commands)) return;
     cacheCommands(cmdKey(s.executor, s.env || 'local', s.cwd), {
@@ -6703,8 +6726,9 @@ module.exports = function codeSession({
           const title = redact(String(b.title || '').trim()).slice(0, 80);
           if (!title) throw fault(400, '会话名称不能为空');
           s.title = title;
+          delete s.titleSrc; // 用户起的名：执行者之后推来的标题不再覆盖
           s._titleDirty = true;
-          await saveSessionAsync(s, ['title', 'upd']);
+          await saveSessionAsync(s, ['title', 'titleSrc', 'upd']);
           return [200, sessionBrief(s)];
         }
         if (b.action === 'pin') {

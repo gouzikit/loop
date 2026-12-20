@@ -53,7 +53,7 @@ test('GitHub App：不配是官方 App，VPSC_GITHUB_APP_ID / _SLUG 改了就生
   assert.deepEqual(gc.appConfig({ VPSC_GITHUB_APP_SLUG: '' }), { clientId: gc.OFFICIAL_APP.clientId, slug: '' });
 
   const expr = "(m => ({ id: m.CLIENT_ID, url: m.INSTALL_URL }))(require('./local/github-connect.js'))";
-  assert.deepEqual(loadWith({}, expr), { id: gc.OFFICIAL_APP.clientId, url: 'https://github.com/apps/dogclass/installations/new' });
+  assert.deepEqual(loadWith({}, expr), { id: gc.OFFICIAL_APP.clientId, url: 'https://github.com/apps/gouzikit-loop/installations/new' });
   assert.deepEqual(loadWith({ VPSC_GITHUB_APP_ID: 'Iv1.abc123', VPSC_GITHUB_APP_SLUG: 'my-loop' }, expr),
     { id: 'Iv1.abc123', url: 'https://github.com/apps/my-loop/installations/new' });
   assert.deepEqual(loadWith({ VPSC_GITHUB_APP_ID: 'Iv1.abc123' }, expr), { id: 'Iv1.abc123', url: 'https://github.com/settings/installations' });

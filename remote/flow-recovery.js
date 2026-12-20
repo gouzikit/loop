@@ -16,6 +16,10 @@ function publicDiagnostic(err, j, free, fromExecutor, redact) {
     codex_quota: DEACTIVATED_RE.test(err) ? 'deactivated_workspace' : 'usage_limit_exceeded',
     agy_quota: '反重力账号额度用完' + (classifyMod.resetsIn(err) ? `（约 ${hhmm(Date.now() + classifyMod.resetsIn(err))} 恢复）` : '') };
   if (labels[kind]) return labels[kind];
+  const gl = classifyMod.groupLimitOf(j.executor);
+  if (gl?.err.test(err)) {
+    return `${capsOf(j.executor).name} ${gl.name} 模型额度用完` + (classifyMod.resetsIn(err) ? `（约 ${hhmm(Date.now() + classifyMod.resetsIn(err))} 恢复）` : '') + `，可改用 ${gl.alt} 模型`;
+  }
   return sanitizeError(err, redact) || '执行者报错';
 }
 // 只负责一轮内的决策和续做。可用账号、模型、隔离进程及冷却表由本次执行所在的机器提供。
@@ -117,8 +121,8 @@ function recovery({ picker, picking, accounts, accOf, chooseAccount, pickOn, coo
           j.tried = [...(j.tried || []), was]; j.model = alt.model; j.effort = alt.effort;
           if (!node) j.sid = '';
           cutSegment?.(j, 'unavailable');
-          j.pick = { ...(j.pick || {}), why: ((j.pick && j.pick.why) || '') + `；原定 ${was} 用不了，改用 ${alt.model}` };
-          log(j, `原定模型 ${was} 用不了，换同档备用 ${alt.model}`);
+          j.pick = { ...(j.pick || {}), why: ((j.pick && j.pick.why) || '') + (alt.why ? `；${was} ${alt.why}，改用 ${alt.model}` : `；原定 ${was} 用不了，改用 ${alt.model}`) };
+          log(j, alt.why ? `${was} ${alt.why}，换 ${alt.model} 接着做` : `原定模型 ${was} 用不了，换同档备用 ${alt.model}`);
           continue;
         }
       }

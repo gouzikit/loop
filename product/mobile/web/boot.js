@@ -11,6 +11,8 @@
 //   由安装包里的 Rust（verify_release）核。发布：tools/publish-mobile.js。
 (function () {
   const FEED = 'https://vps-bucket.oss-cn-beijing.aliyuncs.com/loop/';
+  // 安装包走桶绑定的自定义域名下载（阿里云不让 .apk 经 OSS 默认域名公开下载）；和 product/update.json 的 loopDownload 一致
+  const DL = 'https://dl.dogclass.cn/loop/';
   const APP = String(globalThis.LoopAppVersion || '0');
   const VER = /^\d+(\.\d+){2,3}$/;
   const NAME = /^[\w-]+(\.[\w-]+)*$/;
@@ -134,12 +136,12 @@
     for (const k of await io.store.keys()) if (!keep.has(k)) await io.store.del(k);
     return m.version;
   }
-  // 查新安装包。下载地址只认发布桶里 loop/android/ 下面的（App 的打开网址权限也只放行这里）
+  // 查新安装包。下载地址只认下载域名 loop/android/ 下面的（App 的打开网址权限也只放行这里）
   async function checkApk() {
     const got = await readSigned(FEED + 'android/latest.json', 'loop-android');
     const m = got?.m;
     if (!m || vcmp(m.version, APP) <= 0) return null;
-    if (typeof m.url !== 'string' || !m.url.startsWith(FEED + 'android/') || /[?#\\]|\.\./.test(m.url)) return null;
+    if (typeof m.url !== 'string' || !m.url.startsWith(DL + 'android/') || /[?#\\]|\.\./.test(m.url)) return null;
     return m;
   }
 
@@ -252,6 +254,6 @@
     if (!unpaired) later(cached ? cached.version : APP);
   }
 
-  if (T) T.api = { vcmp, shellOk, loadCached, checkShell, checkApk, clearCache, FEED };
+  if (T) T.api = { vcmp, shellOk, loadCached, checkShell, checkApk, clearCache, FEED, DL };
   else main();
 })();

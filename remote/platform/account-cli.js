@@ -53,7 +53,13 @@ function login(tool, dir, bin, win, start = spawn, opts = {}) {
     const bypass = Object.entries(env).filter(([k]) => k.toLowerCase() === 'no_proxy').flatMap(([, v]) => String(v || '').split(','));
     env.NO_PROXY = env.no_proxy = [...new Set([...bypass, 'localhost', '127.0.0.1', '::1'].filter(Boolean))].join(',');
   }
-  const { homeEnv } = capsOf(tool).accounts;
+  const caps = capsOf(tool);
+  const { homeEnv } = caps.accounts;
+  if (caps.privacyEnv) {
+    for (const [k, v] of Object.entries(caps.privacyEnv)) {
+      if (env[k] === undefined) env[k] = v;
+    }
+  }
   if (homeEnv === 'profile-dir') agyEnv(env, dir, { windows: win });
   else if (homeEnv) env[homeEnv] = dir;
   let exe = 'x-terminal-emulator', params = ['-e', file, ...argv];

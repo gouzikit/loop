@@ -370,7 +370,7 @@ html.lp-narrow .lp-ph-compact .lp-ph-t {
   font-size: 13.5px;
 }
 html.lp-narrow .lp-ph-compact .lp-ph-why {
-  font-size: 11.5px;
+  font-size: 12px;
 }
 html.lp-narrow .lp-ph-compact .lp-ph-btn {
   min-height: 44px;
@@ -743,8 +743,8 @@ html.lp-narrow .lp-phone-block {
   overflow-wrap: anywhere;
 }
 
-/* 通用详情卡片容器（兼容镜头补救卡、视频回执等扩展卡片） */
-html.lp-narrow .lp-shots-card,
+/* 通用详情卡片容器（镜头补救卡 .lp-shots） */
+html.lp-narrow .lp-shots,
 html.lp-narrow .lp-video-note,
 html.lp-narrow .lp-task-card,
 html.lp-narrow [data-lp-card] {
@@ -753,14 +753,13 @@ html.lp-narrow [data-lp-card] {
   box-sizing: border-box;
   overflow-wrap: anywhere;
 }
-html.lp-narrow .lp-shots-card .btn,
+html.lp-narrow .lp-shots .btn,
 html.lp-narrow .lp-video-note .btn,
 html.lp-narrow .lp-task-card .btn,
 html.lp-narrow [data-lp-card] .btn {
   min-height: 44px;
   padding: 0 12px;
 }
-html.lp-narrow .lp-shots-card p,
 html.lp-narrow .lp-video-note p {
   display: flex;
   flex-wrap: wrap;
@@ -942,17 +941,29 @@ html.lp-narrow .lp-dock-reject {
   border-color: color-mix(in srgb, var(--bad) 36%, var(--line-2));
 }
 
-/* 内容区留出底边距，避免被拇指操作坞挡住 */
-html.lp-narrow.lp-has-dock .lp-pad,
+/* 内容区留出底边距，避免被拇指操作坞挡住。--lp-dock-h 取自坞的 offsetHeight，已含底部安全区，不再叠 env()；
+   下面有输入框时由输入框垫底，对话区不再重复留一份 */
+html.lp-narrow.lp-has-dock .lp-conv:not(:has(> .lp-composer)) .lp-pad,
 html.lp-narrow.lp-has-dock .cm-pad {
-  padding-bottom: calc(var(--lp-dock-h, 124px) + env(safe-area-inset-bottom, 0px) + 16px);
+  padding-bottom: calc(var(--lp-dock-h, 124px) + 16px);
 }
 html.lp-narrow.lp-has-dock .lp-composer {
-  padding-bottom: calc(var(--lp-dock-h, 124px) + env(safe-area-inset-bottom, 0px) + 12px);
+  padding-bottom: calc(var(--lp-dock-h, 124px) + 12px);
 }
 html.lp-narrow.lp-has-dock .lp-ws .lp-diff,
 html.lp-narrow.lp-has-dock .lp-ws .lp-wsbody {
-  padding-bottom: calc(var(--lp-dock-h, 124px) + env(safe-area-inset-bottom, 0px) + 16px);
+  padding-bottom: calc(var(--lp-dock-h, 124px) + 16px);
+}
+/* 有操作坞时输入栏的只读芯片不折行、底部小字收起，把高度让给对话 */
+html.lp-narrow .lp-bar .lp-static {
+  flex: 1 1 0;
+  min-width: 0;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+html.lp-narrow.lp-has-dock .lp-fine {
+  display: none;
 }
 /* 键盘弹起或正在输入时收起审批型操作坞，保留 Code 输入芯片坞贴在键盘上方 */
 html.lp-narrow.lp-kbd-open .lp-thumb-dock:not([data-dock-mode="code-input"]),
@@ -1022,11 +1033,23 @@ html.lp-narrow .lp-cc {
 html.lp-narrow .lp-cm-r {
   min-height: 44px;
 }
-html.lp-narrow #lps {
+/* 长文件名不把补全行撑出横向滚动，后面的目录说明还能露出来 */
+html.lp-narrow .lp-cm-r b {
+  flex: 0 1 auto;
+  min-width: 0;
+  max-width: 65%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}html.lp-narrow #lps {
   padding-top: max(12px, env(safe-area-inset-top, 0px));
 }
 html.lp-narrow .lps-foot > span {
   display: none;
+}
+/* 搜索框是纵向 flex 且自身滚动：标签栏 overflow-x:auto 的最小高度是 0，结果多时会被压扁，头尾都不收缩 */
+html.lp-narrow :is(.lps-top, .lps-tabs, .lps-foot) {
+  flex-shrink: 0;
 }
 html.lp-narrow #dlg {
   width: calc(100vw - 20px);
@@ -1111,6 +1134,8 @@ html.lp-narrow .cm-nl-item {
   background: var(--card);
   overflow: hidden;
   min-width: 0;
+  /* 列表是能滚的纵向 flex：overflow:hidden 的行最小高度算 0，会话一多就被压成一像素的细条而不是滚动 */
+  flex-shrink: 0;
 }
 html.lp-narrow .cm-nl-item.need {
   border-left: 3px solid var(--warn);
@@ -1236,7 +1261,7 @@ html.lp-narrow .cm-nb-st {
   display: inline-flex;
   align-items: center;
   gap: 5px;
-  font-size: 11.5px;
+  font-size: 12px;
   color: var(--muted);
   white-space: nowrap;
   overflow: hidden;
@@ -2017,6 +2042,11 @@ html.lp-narrow .cm-plan-perm select,
 html.lp-narrow .cm-vbar select {
   font-size: 16px;
 }
+/* 定时任务编辑（loop.css 带 !important 的 13px）和视频模板（.lp-vt 选择器更具体）压过了上面这条，单独补上 */
+html.lp-narrow :is(.lpsc-fm2, .lpsc-fr) :is(select, input),
+html.lp-narrow .lp-vt :is(select, textarea) {
+  font-size: 16px !important;
+}
 
 /* 提示条：电脑端在右下角，手机上会压住拇指操作坞和首屏底栏（错误提示停 7 秒点不到按钮）。窄屏改到顶栏下方、左右撑满并避开刘海 */
 html.lp-narrow #toasts {
@@ -2064,4 +2094,41 @@ html.lp-narrow .lpsc-sw[aria-checked="true"] span {
 html.lp-narrow dialog code {
   overflow-wrap: anywhere;
   word-break: break-all;
+}
+
+/* 定时任务顶栏折行后，筛选 / 排序 / 新建的弹出菜单按按钮右对齐会伸出屏幕左边：窄屏改按整条顶栏右对齐 */
+html.lp-narrow .lpsc-bar {
+  position: relative;
+}
+html.lp-narrow .lpsc-bar .lpsc-mw {
+  position: static;
+}
+html.lp-narrow .lpsc-bar .lpsc-menu {
+  max-width: calc(100vw - 24px);
+}
+
+/* 手机版其余页面的小图标键（定时任务顶栏 30px、AI 账号「+」28px /「⋯」26px）和 Code 改动清单里的文件名（高 20px）点击区补到 36px */
+html.lp-narrow :is(.lp-ib, .lpa-more, .lpa-add) {
+  min-width: 36px;
+  min-height: 36px;
+}
+html.lp-narrow .cm-chg-f {
+  min-height: 36px;
+}
+
+/* Code 侧面板「文件」预览：iframe 最小 360px 高，矮屏（360×400）上预览区只剩百来像素，底部被 .cm-pvwrap 裁掉滚不到：窄屏随预览区收缩 */
+html.lp-narrow .cm-pvframe {
+  min-height: 0;
+}
+
+/* Code「+ → 插件」等二级菜单：按打开那一刻的高度定位，插件清单读回来变高后底部伸出屏幕（360×740 下到 y=802）。窄屏改贴底、左右撑满 */
+html.lp-narrow #cm-pop2 {
+  left: 8px !important;
+  right: 8px;
+  top: auto !important;
+  bottom: calc(8px + env(safe-area-inset-bottom, 0px));
+  max-width: none !important;
+}
+html.lp-narrow #cm-pop2 .cm-plug {
+  width: auto;
 }

@@ -1,0 +1,18 @@
+{
+  "goal": {
+    "title": "Write and verify hello.txt",
+    "line": "Write hello.txt with 'hello' and verify its contents."
+  },
+  "tasks": {
+    "writer": "Write hello.txt containing 'hello'",
+    "verifier": "Verify hello.txt and post OK or fix"
+  },
+  "threads": [
+    {
+      "id": "t-hello",
+      "title": "hello.txt creation and check",
+      "goal": "hello.txt exists with the single word hello.",
+      "tasks": ["writer", "verifier"]
+    }
+  ]
+}

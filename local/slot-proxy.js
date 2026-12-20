@@ -21,6 +21,10 @@ const DEFAULT_LOGIN_URLS = Object.freeze({
   codex: 'https://chatgpt.com',
   agy: 'https://accounts.google.com',
 });
+const { capsOf } = require('../remote/executor-caps.js');
+// 多账号防同设备遥测关联（由 executor-caps.js 声明隐私环境变量与配置文件名，避免执行者名称特判）
+const CLAUDE_PRIVACY_ENV = capsOf('claude').privacyEnv;
+const DEFAULT_DOH_TEMPLATE = 'https://chrome.cloudflare-dns.com/dns-query';
 const RESERVED_LOCAL_PORTS = new Set([7897, 7899, 7900]);
 
 function isLoopbackHost(host) {
@@ -389,6 +393,27 @@ function safeSegment(value, kind) {
   return s;
 }
 
+function hardenAccountSettings(configDir, executor) {
+  const caps = capsOf(executor);
+  if (!caps.privacyEnv || !caps.settingsPrivacyFile) return false;
+  if (!configDir || !fs.lstatSync(configDir, { throwIfNoEntry: false })?.isDirectory()) return false;
+  const file = path.join(configDir, caps.settingsPrivacyFile);
+  const prev = readJson(file, {});
+  const base = prev && typeof prev === 'object' && !Array.isArray(prev) ? prev : {};
+  const prevEnv = base.env && typeof base.env === 'object' && !Array.isArray(base.env) ? base.env : {};
+  const nextEnv = { ...prevEnv };
+  let changed = false;
+  for (const [k, v] of Object.entries(caps.privacyEnv)) {
+    if (nextEnv[k] === undefined) { nextEnv[k] = v; changed = true; }
+  }
+  if (!changed) return true;
+  return writeJson(file, { ...base, env: nextEnv });
+}
+
+function hardenClaudeAccountSettings(configDir) {
+  return hardenAccountSettings(configDir, 'claude');
+}
+
 function ensureIsolatedBrowserProfile(dataDir, tool, slot) {
   const safeTool = safeSegment(tool, '工具');
   const safeSlot = safeSegment(slot || 'default', '账号');
@@ -402,19 +427,32 @@ function ensureIsolatedBrowserProfile(dataDir, tool, slot) {
   const localState = readJson(localStateFile, {});
   const nextLocalState = {
     ...(localState && typeof localState === 'object' ? localState : {}),
-    dns_over_https: { mode: 'secure', templates: 'https://cloudflare-dns.com/dns-query' },
+    dns_over_https: { mode: 'secure', templates: DEFAULT_DOH_TEMPLATE },
   };
   if (!writeJson(localStateFile, nextLocalState)) throw Error('无法写入隔离浏览器 Local State');
 
-  // 2. Default/Preferences：禁用非代理 WebRTC UDP（防 WebRTC 暴露局域网/真实公网 IP）
+  // 2. Default/Preferences：禁用非代理 WebRTC UDP、关闭 DNS 预取/网络预测，并将首选语言对齐海外出口
   const prefFile = path.join(defaultDir, 'Preferences');
   const prefs = readJson(prefFile, {});
+  const basePrefs = prefs && typeof prefs === 'object' ? prefs : {};
   const nextPrefs = {
-    ...(prefs && typeof prefs === 'object' ? prefs : {}),
+    ...basePrefs,
     webrtc: {
-      ...(prefs?.webrtc && typeof prefs.webrtc === 'object' ? prefs.webrtc : {}),
+      ...(basePrefs.webrtc && typeof basePrefs.webrtc === 'object' ? basePrefs.webrtc : {}),
       ip_handling_policy: 'disable_non_proxied_udp',
       multiple_routes_enabled: false,
+    },
+    net: {
+      ...(basePrefs.net && typeof basePrefs.net === 'object' ? basePrefs.net : {}),
+      network_prediction_options: 2,
+    },
+    dns_prefetching: {
+      ...(basePrefs.dns_prefetching && typeof basePrefs.dns_prefetching === 'object' ? basePrefs.dns_prefetching : {}),
+      enabled: false,
+    },
+    intl: {
+      ...(basePrefs.intl && typeof basePrefs.intl === 'object' ? basePrefs.intl : {}),
+      accept_languages: basePrefs.intl?.accept_languages || 'en-US,en,zh-CN',
     },
   };
   if (!writeJson(prefFile, nextPrefs)) throw Error('无法写入隔离浏览器 Preferences');
@@ -738,6 +776,8 @@ function main(config) {
 
 module.exports = {
   DEFAULT_LOGIN_URLS,
+  CLAUDE_PRIVACY_ENV,
+  DEFAULT_DOH_TEMPLATE,
   RESTRICTED_COUNTRIES,
   proxyPortInfo,
   proxyLabel,
@@ -747,6 +787,8 @@ module.exports = {
   connectThroughProxy,
   probeExitIp,
   detectExitIpConflicts,
+  hardenAccountSettings,
+  hardenClaudeAccountSettings,
   ensureIsolatedBrowserProfile,
   findChromeExecutable,
   launchIsolatedBrowser,

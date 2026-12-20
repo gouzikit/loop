@@ -2,7 +2,7 @@
 
 ## 怎么报告
 
-发现回环客户端或回环云端服务的安全漏洞，请发邮件到 **GitHub Security Advisories (https://github.com/gouzikit/loop/security/advisories)**，标题以「[回环安全]」开头。
+发现回环客户端或回环云端服务的安全漏洞，请发邮件到 **dogclass01@gmail.com**，标题以「[回环安全]」开头。
 
 **请不要开公开 Issue、PR 或在社区里讨论漏洞细节**，等修复版本发出后再公开。
 
