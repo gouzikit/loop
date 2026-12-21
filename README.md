@@ -156,9 +156,16 @@ node local/server.js --loop --open
 
 ## 参与和反馈
 
-- 使用问题、bug、功能建议：开 [Issue](../../issues/new/choose)。
+- 使用问题、bug、功能建议：开 [Issue](../../issues/new/choose) 或到 [Discussions](https://github.com/gouzikit/loop/discussions) 交流。
 - 安全漏洞：请看 [SECURITY.md](SECURITY.md)，**不要**开公开 Issue。
 - 贡献代码：请看 [CONTRIBUTING.md](CONTRIBUTING.md)。本仓库是发版时从开发仓库同步出来的，PR 会被搬回开发仓库，随下一版发出。
+
+---
+
+## 🐾 配套防封与更多开源工具（GouziKit）
+
+- 🛡️ **[claude-defender](https://github.com/gouzikit/claude-defender)**（[在线体验](https://gouzikit.github.io/claude-defender/)）：回环官方推荐的 **Claude 多账号独立出口防封底座 & Agent Skill** —— 一键生成 Clash 多端口静态 ISP / 双跳白名单脚本、远端 IPv6 守卫与按套餐自动分配白名单，直接对接回环的多槽位代理。
+- ✨ 更多零废话 AI 编程效率工具持续更新于作者主页 👉 **[@gouzikit](https://github.com/gouzikit)**，欢迎点个 **Follow** 或 **Star**！
 
 ---
 
