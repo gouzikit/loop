@@ -107,7 +107,8 @@ async function agyTurn(t, h, sid, promptText) {
       return child;
     },
   });
-  t.after(() => driver.close());
+  // 断言半路失败时这一轮还挂着：假进程报一声退出，挂起的请求随之结束、ACP 的无响应 / 总时长计时器清掉，测试进程才退得出
+  t.after(() => { child?.emit('exit', null); return driver.close(); });
   const cwd = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-swarm-cwd-'));
   t.after(() => fs.rmSync(cwd, { recursive: true, force: true }));
   const starts = [], ends = [], acts = [];

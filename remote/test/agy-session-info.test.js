@@ -48,7 +48,7 @@ test('反重力会话信息：档位、标题进 init，本轮用量读 turnUsag
     modes: { currentModeId: 'default', availableModes: [{ id: 'default' }] },
     _meta: { antigravity: { tier: { name: 'Google AI Ultra', id: 'g1' } } },
   });
-  t.after(() => box.driver.close());
+  t.after(() => { box.child?.emit('exit', null); return box.driver.close(); }); // 断言失败也收住这一轮，不让 ACP 计时器把进程拖住
   const inits = [], ctxs = [];
   const turn = box.driver.runAcpTurn({
     sessionId: 'sa', turnN: 1, executor: 'agy', cwd: os.tmpdir(), run: {}, promptText: 'hi',
@@ -76,7 +76,7 @@ test('反重力会话信息：档位、标题进 init，本轮用量读 turnUsag
 
 test('反重力没给档位和 turnUsage 时照旧：不加 tier，顶层用量字段仍认', async t => {
   const box = fakeAgy({ sessionId: 'a2', modes: { currentModeId: 'default', availableModes: [{ id: 'default' }] } });
-  t.after(() => box.driver.close());
+  t.after(() => { box.child?.emit('exit', null); return box.driver.close(); }); // 断言失败也收住这一轮，不让 ACP 计时器把进程拖住
   const inits = [], ctxs = [];
   const turn = box.driver.runAcpTurn({
     sessionId: 'sb', turnN: 1, executor: 'agy', cwd: os.tmpdir(), run: {}, promptText: 'hi',

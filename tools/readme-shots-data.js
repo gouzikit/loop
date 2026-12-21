@@ -514,7 +514,7 @@ const WALK = [
     const has = async (when, wants) => { const t = await card(); for (const want of wants) if (!t.includes(want)) throw new Error(when + '缺「' + want + '」：' + t.slice(0, 240)); };
     // 点「用手机扫码」→ 二维码 + 倒计时 → 手机扫上（名单里多出这次配对编号的那台）→ 弹窗自己关、列表多一行
     const pairOnce = async (phone) => {
-      await c.run(() => document.querySelector('#lps-relay [data-lps="relay-pair"]').click());
+      await c.run(() => document.querySelector('#lps-relay [data-lps="relay-pair"]:not([data-app])').click());
       await c.until(() => document.querySelector('#lp-qr[open] .lp-qr-img svg path'), '弹出二维码');
       const left = await c.run(() => document.getElementById('lp-qr-left').textContent);
       if (!/^还有 [45]:\d\d 过期$/.test(left)) throw new Error('倒计时不对：' + left);
@@ -523,7 +523,7 @@ const WALK = [
       for (let i = 0; !(await card()).includes(phone.name); i++) { if (i > 50) throw new Error('等不到：列表多一行「' + phone.name + '」'); await c.wait(100); }
     };
     // ① 没登录云端：不再只写一句「先登录」，直接能配对
-    await c.until(() => document.querySelector('#lps-cloud [data-lps="cloud-login"]') && document.querySelector('#lps-relay [data-lps="relay-pair"]')?.textContent === '用手机扫码', '没登录云端也给「用手机扫码」');
+    await c.until(() => document.querySelector('#lps-cloud [data-lps="cloud-login"]') && document.querySelector('#lps-relay [data-lps="relay-pair"]:not([data-app])')?.textContent === '用手机扫码', '没登录云端也给「用手机扫码」');
     await has('没登录时', ['还没配对手机', '已配对的手机（0 / 3）', '还没有手机', '全程加密', '有风险的单还是要回电脑上批']);
     if ((await card()).includes('先登录')) throw new Error('没登录还在要求先登录云端');
     await pairOnce({ name: '安卓手机' });

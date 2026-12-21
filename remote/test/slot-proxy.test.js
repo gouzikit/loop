@@ -89,15 +89,55 @@ test('generateClashScript produces valid Clash Verge Script.js and skips reserve
   assert.equal(cfg['keep-alive-interval'], 15);
   assert.equal(cfg['tcp-concurrent'], true);
   assert.equal(cfg['global-client-fingerprint'], 'chrome');
+  assert.equal(cfg.ipv6, false);
   assert.equal(cfg.tun.mtu, 1500);
-  assert.equal(cfg.sniffer['override-destination'], true);
+  assert.equal(cfg.sniffer['override-destination'], false);
+  assert.equal(cfg.sniffer['parse-pure-ip'], true);
   assert.equal(cfg.dns['respect-rules'], true);
+  assert.equal(cfg.dns.ipv6, false);
   assert.ok(cfg.dns.nameserver.includes('https://1.1.1.1/dns-query'));
   assert.equal(cfg.listeners.length, 3);
   assert.deepEqual([...cfg.listeners.map((l) => l.port)], [7898, 7901, 7902]);
   assert.ok(cfg['proxy-groups'].some((g) => g.name === 'AI前置-自动故障转移' && g.type === 'fallback'));
+  assert.ok(cfg['proxy-groups'].some((g) => g.name === '高速冲浪-自动测速' && g.type === 'url-test'));
+  assert.ok(cfg['proxy-groups'].some((g) => g.name === 'GITHUB-EXIT'));
   assert.ok(cfg.rules.includes('AND,((NETWORK,UDP),(DST-PORT,443)),REJECT'));
+  assert.ok(cfg.rules.includes('DOMAIN-SUFFIX,youtube.com,高速冲浪'));
+  assert.ok(cfg.rules.includes('DOMAIN-SUFFIX,github.com,GITHUB-EXIT'));
+  const v6Idx = cfg.rules.indexOf('IP-CIDR6,::/0,REJECT,no-resolve');
+  const matchIdx = cfg.rules.indexOf('MATCH,DIRECT');
+  assert.ok(v6Idx > 0 && v6Idx < matchIdx);
   assert.ok(cfg.proxies.some((p) => p.name === 'Static-ISP-2' && p['dialer-proxy'] === 'AI前置中转'));
+});
+
+test('generateClashScript supports double-hop SSH whitelist with direct/relay auto-failover', () => {
+  const { script, mappings } = slotProxy.generateClashScript({
+    text: 'socks5://alice:sec1@198.51.100.10:17301',
+    startPort: 7898,
+    whitelist: {
+      hop1: { server: '198.51.100.99', port: 443, username: 'sgclient', privateKey: 'keys/node1.key', hostKey: 'ssh-ed25519 AAA1' },
+      hop2: { server: '198.51.100.207', port: 443, username: 'sgclient', privateKey: 'keys/node2.key', hostKey: 'ssh-ed25519 AAA2' },
+      localPort: 7904,
+      rawPort: 17904,
+    },
+  });
+  assert.equal(mappings.length, 2);
+  assert.equal(mappings[1].name, 'US-WHITELIST-EXIT');
+  assert.equal(mappings[1].localPort, 7904);
+  assert.equal(mappings[1].rawPort, 17904);
+
+  const sandbox = {};
+  vm.runInNewContext(script + '\nthis.__main = main;', sandbox);
+  const cfg = sandbox.__main({
+    proxies: [{ name: '美国01 中继', type: 'trojan' }],
+    'proxy-groups': [],
+    rules: ['MATCH,DIRECT'],
+  });
+  assert.ok(cfg.proxies.some((p) => p.name === 'US-Whitelist-Direct' && p['dialer-proxy'] === 'US-Whitelist-Hop1-Direct'));
+  assert.ok(cfg.proxies.some((p) => p.name === 'US-Whitelist-Relay' && p['dialer-proxy'] === 'US-Whitelist-Hop1-Relay'));
+  assert.ok(cfg['proxy-groups'].some((g) => g.name === 'US白名单-自动优选' && g.type === 'fallback'));
+  assert.ok(cfg['proxy-groups'].some((g) => g.name === 'US白名单-最低延迟' && g.type === 'url-test'));
+  assert.ok(cfg.listeners.some((l) => l.port === 17904 && l.proxy === 'US-WHITELIST-EXIT'));
 });
 
 test('detectExitIpConflicts flags duplicate exit IPs across slots', () => {
@@ -318,4 +358,104 @@ test('claude-quota SOCKS5 handshake authenticates and requests api.anthropic.com
   assert.equal(sawGreeting, true);
   assert.equal(sawAuth, true);
   assert.equal(sawConnectHost, 'api.anthropic.com');
+});
+
+test('probeExitIp flags remote dual-stack IPv6 egress warning', async (t) => {
+  const { port } = await freePortServer(t);
+  const res = await slotProxy.probeExitIp(`http://127.0.0.1:${port}`, {
+    fetchJson: async () => ({ ip: '2a01:7e03::2000:4eff:fe56:1f3a', country: 'US', org: 'AS63949 Akamai' }),
+  });
+  assert.equal(res.ok, true);
+  assert.equal(res.isIPv6, true);
+  assert.match(res.ipv6Warn, /IPv6/);
+});
+
+test('planTierWhitelistAllocation assigns highest-tier slot exclusively and prevents flapping', (t) => {
+  const fakeHome = tmpDir(t);
+  const writeCred = (subDir, sub, rate) => {
+    const d = path.join(fakeHome, subDir);
+    fs.mkdirSync(d, { recursive: true });
+    fs.writeFileSync(path.join(d, '.credentials.json'), JSON.stringify({
+      claudeAiOauth: { accessToken: 'secret-tok-never-leak', subscriptionType: sub, rateLimitTier: rate },
+    }));
+  };
+  writeCred('.claude', 'pro', 'default_claude_ai');
+  writeCred('.claude-2', 'pro', 'default_claude_ai');
+  writeCred('.claude-3', 'max', 'default_claude_max_20x');
+  writeCred('.claude-4', 'pro', 'default_claude_ai');
+
+  const plan = slotProxy.planTierWhitelistAllocation({
+    executor: 'claude',
+    slots: ['default', '2', '3', '4'],
+    currentSlotProxies: {
+      default: 'http://127.0.0.1:7898',
+      '2': 'http://127.0.0.1:7901',
+      '3': 'http://127.0.0.1:7902',
+      '4': 'http://127.0.0.1:7903',
+    },
+    whitelistProxy: 'http://127.0.0.1:7904',
+    home: fakeHome,
+  });
+  assert.equal(plan.whitelistSlot, '3');
+  assert.equal(plan.changed, true);
+  assert.equal(plan.nextSlotProxies['3'], 'http://127.0.0.1:7904');
+  assert.equal(plan.nextSlotProxies.default, 'http://127.0.0.1:7898');
+  assert.equal(plan.nextSlotProxies['2'], 'http://127.0.0.1:7901');
+  assert.equal(plan.nextSlotProxies['4'], 'http://127.0.0.1:7903');
+  assert.deepEqual(plan.spareProxies, ['127.0.0.1:7902']);
+  assert.equal(JSON.stringify(plan).includes('secret-tok-never-leak'), false);
+
+  // 防抖动：若凭据临时缺失，保留现有白名单持有者不误切
+  const emptyHome = tmpDir(t);
+  const keepPlan = slotProxy.planTierWhitelistAllocation({
+    executor: 'claude',
+    slots: ['default', '3'],
+    currentSlotProxies: { default: 'http://127.0.0.1:7898', '3': 'http://127.0.0.1:7904' },
+    whitelistProxy: 'http://127.0.0.1:7904',
+    home: emptyHome,
+  });
+  assert.equal(keepPlan.whitelistSlot, '3');
+  assert.equal(keepPlan.changed, false);
+});
+
+test('node-console slot-proxy-sync-tier persists whitelistProxy and aligns highest-tier slot', async (t) => {
+  const dir = tmpDir(t);
+  const fakeHome = tmpDir(t);
+  fs.mkdirSync(path.join(fakeHome, '.claude'), { recursive: true });
+  fs.writeFileSync(path.join(fakeHome, '.claude', '.credentials.json'), JSON.stringify({
+    claudeAiOauth: { subscriptionType: 'pro', rateLimitTier: 'default_claude_ai' },
+  }));
+  fs.mkdirSync(path.join(fakeHome, '.claude-2'), { recursive: true });
+  fs.writeFileSync(path.join(fakeHome, '.claude-2', '.credentials.json'), JSON.stringify({
+    claudeAiOauth: { subscriptionType: 'max', rateLimitTier: 'default_claude_max_5x' },
+  }));
+
+  nodeConfig.save(dir, { ...nodeConfig.defaults(dir), name: 'local-pc', enabled: false });
+  const ctrl = nodeConsole.controller(dir, () => 0, async () => ({}), { loop: true });
+
+  const dry = await ctrl.action({
+    action: 'slot-proxy-sync-tier',
+    executor: 'claude',
+    slots: ['default', '2'],
+    whitelistProxy: 'http://127.0.0.1:7904',
+    home: fakeHome,
+    dryRun: true,
+  });
+  assert.equal(dry.dryRun, true);
+  assert.equal(dry.plan.whitelistSlot, '2');
+  assert.equal(dry.config.executors.claude.whitelistProxyConfigured, undefined);
+
+  const applied = await ctrl.action({
+    action: 'slot-proxy-sync-tier',
+    executor: 'claude',
+    slots: ['default', '2'],
+    whitelistProxy: 'http://127.0.0.1:7904',
+    home: fakeHome,
+    dryRun: false,
+  });
+  assert.equal(applied.dryRun, false);
+  assert.equal(applied.config.executors.claude.whitelistProxyConfigured, true);
+  assert.equal(applied.config.executors.claude.whitelistProxyLabel, '127.0.0.1:7904');
+  assert.equal(applied.config.executors.claude.slotProxiesLabels['2'], '127.0.0.1:7904');
+  assert.equal(applied.config.executors.claude.slotProxiesLabels.default, '127.0.0.1:7898');
 });

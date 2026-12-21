@@ -820,7 +820,8 @@ async function handle(req, res, mcp, deadline, nodeName) {
   if (ai && p.startsWith('/ai/')) { const r = await ai.handle(p, M, q, () => readBody(req)); if (r) return send(res, r[0], r[1]); }
   if (opsHandle && await opsHandle(p, M, q, () => readBody(req), send, res)) return;
   // 完成通知：本机控制台取事件 / 开关钩子
-  if (p === '/events') return send(res, 200, await notify.events(Number(q.get('since')) || 0));
+  // after=位置 / end：按位置分页取（#22）；since=毫秒：旧桌面版接口，照旧回最近 50 条
+  if (p === '/events') return send(res, 200, q.has('after') ? await notify.events(q.get('after'), { limit: 50 }) : await notify.events(Number(q.get('since')) || 0));
   if (p === '/push') { const r = await pushMod.handle(p, M, q, () => readBody(req)); return send(res, r[0], r[1]); }
   if (p === '/notify' && M === 'GET') return send(res, 200, await notify.status());
   if (p === '/notify' && M === 'POST') { const b = await readBody(req); return send(res, 200, await notify.setup(Boolean(b.on))); }

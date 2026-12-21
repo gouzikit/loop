@@ -298,9 +298,9 @@ test('信号卡片、来源开关、每日上限、详情指标与重新开单�
 });
 
 test('修复验证（4b）：卡片「盯守中 · 第几天 / 共几天」小标，详情写规则；等发版时给「已发版」按钮', async () => {
-  const ticket = fixture(3, 'done'), posts = [], day = 864e5;
+  const ticket = fixture(3, 'done'), posts = [], day = 864e5, now = Date.now(); // 只取一次：两次 Date.now() 跨过 1 毫秒，共几天会从 7 进成 8
   const base = { source: 'shop', severity: 'warn', lastAt: 123456, count: 2, summary: '下单失败', metrics: {}, refs: [] };
-  ticket.signal = { ...base, watch: { state: 'watching', round: 1, mode: 'release', liveAt: Date.now() - 1.5 * day, until: Date.now() + 5.5 * day, version: '1.1', old: 2 } };
+  ticket.signal = { ...base, watch: { state: 'watching', round: 1, mode: 'release', liveAt: now - 1.5 * day, until: now + 5.5 * day, version: '1.1', old: 2 } };
   const w = windowPage(async (route, opts) => {
     if (opts) posts.push({ route, ...opts.body });
     return route === '/board/tickets' ? { list: [ticket] } : ticket;

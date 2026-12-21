@@ -205,6 +205,8 @@
       sec.innerHTML = `<div class="lp-wf closed"><div class="lp-conv"><div class="lp-pad lp-newpad"><div class="lp-col lp-newcol" id="lp-col"></div></div>${composer('new')}</div></div>`;
     }
   }
+  // 第 2 批 · B2：拖文件遮罩的两句话。拖进窗口时露「拖到这里…」（虚线）；拖到输入框上换成「松手附到…」（实线），由 loop.css 按 lp-filedrag-on 切换
+  const dropText = (to) => `<span class="lp-dm-go">拖到这里，附到${to}</span><span class="lp-dm-on">松手附到${to}</span>`;
   function composer(kind) {
     const w = who();
     const chips = kind === 'new'
@@ -226,7 +228,7 @@
          <div class="lp-unrelated" id="lp-unrelated" role="status" hidden><span>内容和这一单看起来不太相关，要不要开成新任务？</span><button type="button" class="btn sm" data-lpt="as-new">开成新任务</button></div>`
       : '';
     return `<div class="lp-composer">${taskHead}${kind === 'chat' ? '<div class="lp-drafts" id="lp-drafts" hidden></div>' : ''}<div class="lp-box">
-        <div class="lp-dropmask" aria-hidden="true">松手附到${kind === 'task' ? '这一单' : kind === 'chat' ? '对话' : '新任务'}</div>
+        <div class="lp-dropmask" aria-hidden="true">${dropText(kind === 'task' ? '这一单' : kind === 'chat' ? '对话' : '新任务')}</div>
         <textarea id="lp-input" rows="${kind === 'new' ? 4 : 2}" aria-label="${kind === 'new' ? '任务说明' : kind === 'chat' ? '和主控说' : '对这一单补充要求'}"></textarea>
         <div class="lp-bar">${attach}${ins}${more}
           ${chips}<span class="lp-hint" id="lp-hint"></span>${ring}
@@ -361,6 +363,26 @@
     return next ? open(next.id) : openNew();
   }
   const patchProblem = flPatchProblem;
+  // 分体批准按钮（第 2 批 A1）：「批准并合并」旁边还能「合并并提交」时，合成一个按钮——左边一点即发，右边 ▾ 换别的方式。
+  // 在 ▾ 里选过的记成这台电脑的默认（本机 lp.split.<组>，按组记）；这一单用不了记住的那个，就退回第一个。
+  // 只换样子：两个动作的 data-act / data-a 跟原来的两个按钮一模一样，能不能批、走哪个接口全照旧。
+  const SPLIT = {
+    approve: { act: 'fl-do', a: 'approve', label: '批准并合并', note: '把改动合进项目目录' },
+    appc: { act: 'fl-appc', label: '合并并提交', note: '合进去后再记一笔 git 提交' },
+  };
+  const splitKey = (group) => 'lp.split.' + group;
+  const splitCur = (group, keys) => { const k = get(splitKey(group), ''); return keys.includes(k) ? k : keys[0]; };
+  const splitAttrs = (k, id, sha) => `data-act="${SPLIT[k].act}"${SPLIT[k].a ? ` data-a="${SPLIT[k].a}"` : ''} data-id="${esc(id)}" data-sha256="${esc(sha)}"`;
+  const splitTip = (k) => '更多批准方式，现在默认：' + SPLIT[k].label;
+  function splitHtml(group, keys, id, sha) {
+    const cur = splitCur(group, keys);
+    if (keys.length < 2) return `<button class="btn primary sm" ${splitAttrs(cur, id, sha)}>${esc(SPLIT[cur].label)}</button>`; // 只有一个动作：跟原来的按钮一样
+    const items = keys.map((k) => `<button type="button" class="lp-mi" role="menuitemradio" tabindex="-1" aria-checked="${k === cur}" data-apv-pick="${k}"><span class="lp-mi-t">${esc(SPLIT[k].label)}<small>${esc(SPLIT[k].note)}</small></span>${I.check}</button>`).join('');
+    return `<span class="lp-apv" role="group" aria-label="批准" data-apv="${group}" data-keys="${keys.join(' ')}">`
+      + `<button class="btn primary sm lp-apv-main" ${splitAttrs(cur, id, sha)} data-apv-main="${cur}">${esc(SPLIT[cur].label)}</button>`
+      + `<button type="button" class="btn primary sm lp-apv-tg" data-apv-tg="1" aria-haspopup="menu" aria-expanded="false" aria-label="${esc(splitTip(cur))}" title="更多批准方式">${I.chev}</button>`
+      + `<span class="lp-apv-menu" role="menu" aria-label="更多批准方式" hidden>${items}</span></span>`;
+  }
   function patchNotice(d) {
     return `<div class="notice warn" role="status">改动没读完整。${esc(patchProblem(d))} <button class="btn sm" data-act="fl-refresh-job" data-id="${esc(d.id)}">重新读取</button></div>`;
   }
@@ -403,8 +425,9 @@
     const label = b.node && b.node !== 'vps' && b.project ? FL.nodes?.find(n => n.name === b.node)?.projects?.find(p => p.id === b.project)?.label : '';
     const cwd = label || (videoJob && b.node === 'local-pc' ? '这台电脑' : b.cwd || '');
     const direct = videoJob && !b.relayFor && !b.recipeRun?.handoff;
+    // 标题右边那串元信息（第 2 批 B1）：lp-mfold 平时收紧，「账号」这类说明字包在 lp-mfk 里只在展开时露出；字一直都在，读屏读全句
     let c = `<div class="lp-titlerow"><h1 title="${esc(renamed ? `${shown}\n原标题：${b.title || ''}` : shown)}">${meta()[id] && meta()[id].pin ? `<span class="lp-pinmark" title="已置顶">${I.pin}</span>` : ''}${esc(shown)}${schedIc}</h1>
-      <div class="lp-meta"><span class="mono" title="${esc(cwd)}">${esc(short(cwd))}</span><span>${direct ? '视频模板' : esc(exName(b.executor)) + (b.model ? ' · ' + esc(String(b.model).split('/').pop()) : '')}</span>${!direct && j?.account ? '<span>账号 <span class="mono">' + esc(j.account) + '</span></span>' : ''}</div>
+      <div class="lp-meta lp-mfold"><span class="mono" title="${esc(cwd)}">${esc(short(cwd))}</span><span>${direct ? '视频模板' : esc(exName(b.executor)) + (b.model ? ' · ' + esc(String(b.model).split('/').pop()) : '')}</span>${!direct && j?.account ? '<span><span class="lp-mfk">账号 </span><span class="mono">' + esc(j.account) + '</span></span>' : ''}</div>
       <div class="lp-top-acts">${top.join('')}${titleBtns(infoOn)}</div></div>
       <div class="lp-sub"><span class="mono">${esc(id)}</span><span>${b.mode === 'write' ? '可改文件' : '只读'}</span><span>${esc(flAgo(b.createdAt))}${j && j.startedAt ? ' · ' + (j.endedAt ? esc(flDur(j)) : `<span class="lp-clock" data-t0="${Number(j.startedAt)}"></span>`) : ''}</span>${b.round > 1 ? `<span>第 ${b.round} 轮</span>` : ''}${marks.map((m) => `<span class="lp-mile">${esc(m)}</span>`).join('')}</div>`;
     // N1 ① 派给大文件夹自动分到的子项目：写明放在哪、为什么；放错了点「改」换一个重做（拆单的几单互链）
@@ -518,8 +541,8 @@
       else if (!patchError && d.windowCanApprove !== false) {
         if (pCan('POST', '/flow/action', 'approve')) {
           if (!pNarrow()) {
-            acts.push(`<button class="btn primary sm" data-act="fl-do" data-a="approve" data-id="${esc(id)}" data-sha256="${esc(d.sha256)}">批准并合并</button>`);
-            if (d.git && d.files && !pInPhone()) acts.push(`<button class="btn sm" data-act="fl-appc" data-id="${esc(id)}" data-sha256="${esc(d.sha256)}">合并并提交</button>`);
+            // 能「合并并提交」的条件跟原来一样；能的话两个合成分体按钮，不能就只有「批准并合并」
+            acts.push(splitHtml('merge', d.git && d.files && !pInPhone() ? ['approve', 'appc'] : ['approve'], id, d.sha256));
           } else if (d.git && d.files && !pInPhone() && window.lpPhone?.slideHtml) {
             acts.push(lpPhone.slideHtml({ label: '合并并提交', act: 'fl-appc', id, sha256: d.sha256, compact: true }));
           }
@@ -1595,7 +1618,7 @@
       + (!C.err && C.running ? `<div class="lp-status" role="status"><span class="lp-spin" aria-hidden="true"></span><span class="t">主控 ${host} 正在处理</span>${lastU ? `<span class="lp-clock" data-t0="${lastU.t}" data-pre="用时 "></span>` : ''}</div>` : '');
     const shown = nameOf(C.id, C.title || '主控对话'), renamed = shown !== (C.title || '主控对话');
     return `<div class="lp-titlerow"><h1 title="${esc(renamed ? `${shown}\n原标题：${C.title || ''}` : shown)}">${meta()[C.id] && meta()[C.id].pin ? `<span class="lp-pinmark" title="已置顶">${I.pin}</span>` : ''}${esc(shown)}</h1>
-        <div class="lp-meta"><span>主控 ${host}</span>${C.slot ? `<span>账号 <span class="mono">${esc(C.slot)}</span></span>` : ''}${C.cwd ? `<span title="${esc(C.cwd)}">项目 ${esc(projName(C.cwd))}</span>` : ''}${C.master === 'agy' ? `<span class="muted" title="只能读、搜项目目录里的文件；改文件、跑命令一律拒绝">只读</span>` : ''}</div>
+        <div class="lp-meta lp-mfold"><span><span class="lp-mfk">主控 </span>${host}</span>${C.slot ? `<span><span class="lp-mfk">账号 </span><span class="mono">${esc(C.slot)}</span></span>` : ''}${C.cwd ? `<span title="${esc(C.cwd)}"><span class="lp-mfk">项目 </span>${esc(projName(C.cwd))}</span>` : ''}${C.master === 'agy' ? `<span class="muted" title="只能读、搜项目目录里的文件；改文件、跑命令一律拒绝">只读</span>` : ''}</div>
         ${C.err ? '' : C.terminalOpen ? '<div class="lp-top-acts"><span class="lp-termon" role="status">终端开着 · 关掉窗口回到这里</span></div>' : C.running ? '' : `<div class="lp-top-acts">${C.terminal ? `<button class="btn sm jv-quiet" data-lpt="chat-term" title="${C.master === 'agy' ? '弹一个命令行窗口，用同一个账号接着这个会话。那边是反重力自己的界面：改文件、跑命令它会当面问你，也没有工作流工具。' : '弹一个命令行窗口，用同一个账号、同一个会话接着聊（原始的 Claude Code 界面）。关掉窗口回到这里，那边聊的内容会自动补进来。'}">在终端接着聊</button>` : ''}<button class="btn sm jv-quiet" data-lpt="chat-handoff" title="新开一个对话，换另一家主控（或 Claude 换个账号）接着聊">换个主控接着聊</button><button class="btn sm jv-quiet" data-lpt="chat-del">删除对话</button></div>`}<div class="lp-top-acts">${titleBtns(chatInfoOn())}</div></div>${moved}${body}${tail}${warning}`;
   }
   async function chatSend() {
@@ -2006,6 +2029,21 @@
       }
     }
     return h + `<div class="lp-msep"></div><button type="button" class="lp-mi" role="menuitem" data-lpt="pk-moreopts">${I.tool}<span class="lp-mi-t">${T.mode === 'new' ? '更多派单选项<small>串几个执行者、填验收命令、等别的单做完、急 / 闲时跑</small>' : '换执行者或项目重新派<small>去工作流派单页，照这一单填好</small>'}</span>${I.right}</button>`;
+  }
+  // 第 2 批 B4（ML7）：手机窄屏点「+」不再弹底部抽屉，在输入框上方弹 4 个大按钮，每个都走原来那个入口：
+  // 附文件 = 菜单里的「附上文本文件」；@ / = 输入栏上的 @、/ 键；第 4 个新任务是「模板」（打开原来那份菜单并展开模板，更多派单选项也在里面），单子页是「重新派」
+  function plusFan() {
+    const btn = $id('lp-pk-plus');
+    if (!btn || !pNarrow() || typeof window.lpPhone?.plusFan !== 'function') return false;
+    const bar = btn.closest('.lp-bar'), key = (ch) => () => bar?.querySelector(`[data-cm-ins="${ch}"]`)?.click();
+    return lpPhone.plusFan(btn, [
+      { label: '附文件', sub: '文本文件插进来', ic: I.clip, act: () => pickAct('pk-file') },
+      { label: '引用', sub: '文件或历史单', glyph: '@', act: key('@') },
+      { label: '命令', sub: '命令和模板', glyph: '/', act: key('/') },
+      T.mode === 'new'
+        ? { label: '模板', sub: '用模板开始、更多派单选项', ic: I.file, act: () => { openMenu('plus'); pickAct('pk-tpls'); } }
+        : { label: '重新派', sub: '换执行者或项目', ic: I.tool, act: () => pickAct('pk-moreopts') },
+    ]);
   }
   async function loadTpls() {
     try { T.tpls = ((await vps('/flow/templates')).list || []); } catch (e) { T.tpls = []; toast('模板读不到：' + friendlyErr(e), 'err'); }
@@ -2586,7 +2624,7 @@
     paintPicks();
   }
   function pickAct(a, v) {
-    if (a === 'pk') return openMenu(v);
+    if (a === 'pk') return v === 'plus' && plusFan() ? undefined : openMenu(v); // 第 2 批 B4：手机上「+」弹大按钮
     if (a === 'pk-payg') return flLoadPayg(true);
     if (a === 'pk-fam') { PK.sub = null; return pickFam(v).catch((err) => toast(friendlyErr(err), 'err')); }
     // 点模型：选上它（新模型没有现在这一档就退回默认），收起菜单；点「思考强度 / 更多模型」：开 / 关旁边的二级菜单（触屏没有悬停，靠这一下）
@@ -2806,6 +2844,61 @@
     if (a === 'path') return openPath(b.dataset.path, Number(b.dataset.line) || 0);
   }
   sec.addEventListener('click', onSecClick);
+  // ---- 分体批准按钮（第 2 批 A1）----
+  // 菜单里选了哪个，就把左边主按钮就地换成它，再「点」一下主按钮：发请求、转圈、正在发时不能再点，全走 app.js 原来那一套，
+  // 所有请求只从主按钮这一个口子出去，连点、先点左边再从菜单选，都只会发一次。
+  const splitBox = (el) => el?.closest?.('.lp-apv') || null;
+  const splitItems = (box) => [...box.querySelectorAll('[data-apv-pick]')];
+  const splitBusy = (box) => { const m = box.querySelector('[data-apv-main]'); return !m || m.disabled || m.classList.contains('pending'); };
+  function splitShow(box, on, focus) {
+    const tg = box.querySelector('[data-apv-tg]'), m = box.querySelector('[role="menu"]');
+    if (!tg || !m) return;
+    m.hidden = !on; tg.setAttribute('aria-expanded', String(on)); box.classList.toggle('open', on);
+    box.classList.remove('down');
+    if (on) {
+      // 默认往上弹；批准条贴近对话区顶部、上面放不下而下面更宽时改往下弹，免得被对话区裁掉一截
+      const pad = box.closest('#lp-pad') || document.documentElement, b = box.getBoundingClientRect?.(), p = pad?.getBoundingClientRect?.();
+      if (b && p) {
+        const need = (m.offsetHeight || 0) + 8, above = b.top - Math.max(p.top, 0), below = Math.min(p.bottom, innerHeight) - b.bottom;
+        if (above < need && below > above) box.classList.add('down');
+      }
+    }
+    if (on) { const L = splitItems(box); (focus === 'last' ? L[L.length - 1] : L.find((x) => x.getAttribute('aria-checked') === 'true') || L[0])?.focus(); }
+    else if (focus) tg.focus();
+  }
+  function splitChoose(box, k) {
+    const main = box.querySelector('[data-apv-main]'), o = SPLIT[k];
+    if (!main || !o || splitBusy(box) || !String(box.dataset.keys || '').split(' ').includes(k)) return;
+    put(splitKey(box.dataset.apv), k); // 记成这台电脑的新默认
+    main.dataset.act = o.act; if (o.a) main.dataset.a = o.a; else delete main.dataset.a;
+    main.dataset.apvMain = k; main.textContent = o.label;
+    box.querySelector('[data-apv-tg]')?.setAttribute('aria-label', splitTip(k));
+    for (const it of splitItems(box)) it.setAttribute('aria-checked', String(it.dataset.apvPick === k));
+    splitShow(box, false); main.focus();
+    main.click();
+  }
+  sec.addEventListener('click', (e) => {
+    const tg = e.target.closest?.('[data-apv-tg]'), box = splitBox(e.target);
+    if (tg && box) { if (!splitBusy(box)) splitShow(box, box.querySelector('[role="menu"]')?.hidden !== false); return; }
+    const it = e.target.closest?.('[data-apv-pick]');
+    if (it && box) splitChoose(box, it.dataset.apvPick);
+    else if (box && e.target.closest?.('[data-apv-main]')) splitShow(box, false); // 菜单开着直接点左边：照常发，菜单收起
+  });
+  // 点到别处就收起
+  document.addEventListener('click', (e) => { for (const box of sec.querySelectorAll('.lp-apv.open')) if (!box.contains(e.target)) splitShow(box, false); }, true);
+  // 键盘：▾ 上按上下键打开；菜单里上下 / Home / End 换项，回车（按钮自己的 click）确认，Esc 收起回到 ▾，Tab 出去就收起
+  sec.addEventListener('keydown', (e) => {
+    const box = splitBox(e.target); if (!box || e.isComposing) return;
+    const open = box.querySelector('[role="menu"]')?.hidden === false, L = splitItems(box), i = L.indexOf(e.target);
+    if (e.key === 'Escape' && open) { e.preventDefault(); e.stopPropagation(); splitShow(box, false, true); return; } // 不让它接着收起改动区
+    if (e.target.closest('[data-apv-tg]') && (e.key === 'ArrowDown' || e.key === 'ArrowUp')) {
+      e.preventDefault(); e.stopPropagation(); if (!splitBusy(box)) splitShow(box, true, e.key === 'ArrowUp' ? 'last' : ''); return;
+    }
+    if (i < 0) return;
+    const to = { ArrowDown: i + 1, ArrowUp: i - 1, Home: 0, End: L.length - 1 }[e.key];
+    if (to !== undefined) { e.preventDefault(); e.stopPropagation(); L[(to + L.length) % L.length].focus(); return; }
+    if (e.key === 'Tab') splitShow(box, false);
+  }, true);
   // Esc：收起改动区（下拉框自己的 Esc 由浏览器收，不会走到这里）
   sec.addEventListener('keydown', (e) => {
     if (e.key !== 'Escape' || e.isComposing || e.keyCode === 229 || e.defaultPrevented || e.target.tagName === 'SELECT') return;
@@ -2994,11 +3087,13 @@
     }
   });
   // 拖文件（#4）：拖进工作区任何位置，输入框上盖虚线遮罩；松手在哪都附进输入框（不让窗口去打开那个文件）
+  // 第 2 批 · B2：拖到输入框上面时再加 lp-filedrag-on，遮罩变实线、字换成「松手附到…」；离开输入框退回虚线。落文件照旧
   const hasFiles = (e) => [...(e.dataTransfer?.types || [])].includes('Files');
-  const dropOff = () => sec.classList.remove('lp-filedrag');
+  const dropOff = () => sec.classList.remove('lp-filedrag', 'lp-filedrag-on');
   sec.addEventListener('dragover', (e) => {
     if (!hasFiles(e) || !sec.querySelector('.lp-box')) return;
     e.preventDefault(); e.dataTransfer.dropEffect = 'copy'; sec.classList.add('lp-filedrag');
+    sec.classList.toggle('lp-filedrag-on', Boolean(e.target?.closest?.('.lp-box')));
   });
   sec.addEventListener('dragleave', (e) => { if (!e.relatedTarget || !sec.contains(e.relatedTarget)) dropOff(); });
   addEventListener('dragend', dropOff); addEventListener('blur', dropOff);

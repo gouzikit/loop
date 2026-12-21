@@ -16,7 +16,7 @@ const KINDS = {
   Notify: ['VPS 提醒', 'vpsc-notify 命令发的（渲染完成等）', true],
 };
 const HOOK_RE = /^https:\/\/(open\.feishu\.cn|open\.larksuite\.com)\/open-apis\/bot\/v2\/hook\/[\w-]{8,}$|^https:\/\/qyapi\.weixin\.qq\.com\/cgi-bin\/webhook\/send\?key=[\w-]{8,}$/;
-const TICK = 5e3, PER_MIN = 10;
+const TICK = 5e3, PER_MIN = 10, PAGE = 200, TRIES = 5;
 
 module.exports = function push({ CONF_DIR, events }) {
   const FILE = path.join(CONF_DIR, 'push.json');
@@ -24,7 +24,7 @@ module.exports = function push({ CONF_DIR, events }) {
   try { cfg = { ...cfg, ...JSON.parse(fs.readFileSync(FILE, 'utf8')) }; } catch { /* 没配过 */ }
   const kindOn = (k) => (cfg.kinds[k] === undefined ? KINDS[k] && KINDS[k][2] : Boolean(cfg.kinds[k]));
   const last = { at: 0, ok: null, err: '' };
-  let since = null, sent = [];
+  let sent = [], busy = false, fails = 0, retryAt = 0;
 
   async function saveCfg() {
     await fsp.mkdir(CONF_DIR, { recursive: true });
@@ -66,21 +66,36 @@ module.exports = function push({ CONF_DIR, events }) {
     } finally { clearTimeout(t); }
   }
 
+  // 投递位置存在 push.json 的 cursor 里（#22）：发成功或确定放弃才前移，重启接着推、不重推。
+  // 限频时这一批留着下一轮合并补发；发送失败按 10 秒、20 秒、40 秒…重试，连败 TRIES 次放弃这一批（页面上显示）。
+  async function advance(next) {
+    cfg.cursor = next;
+    try { await saveCfg(); } catch { /* 内存里已前移；存不上只是重启后可能重推这一批 */ }
+  }
   async function tick() {
-    if (!cfg.on || !cfg.url) { since = null; return; }
+    if (!cfg.on || !cfg.url || busy) return;
+    busy = true;
     try {
-      if (since == null) { since = (await events(9e15)).now; return; } // 刚打开：之前的旧事件不推
-      const r = await events(since);
-      if (!r.list.length) return;
-      since = Math.max(since, ...r.list.map((e) => e.t));
+      if (!cfg.cursor) return await advance((await events('end')).next); // 刚打开：之前的旧事件不推
+      if (performance.now() < retryAt) return;
+      const r = await events(cfg.cursor, { limit: PAGE });
       const L = r.list.filter((e) => kindOn(e.ev));
-      if (!L.length) return;
-      const now = Date.now(); sent = sent.filter((t) => now - t < 60e3);
-      if (sent.length >= PER_MIN) return; // 太多了：这一轮丢掉，页面上还能看到
-      sent.push(now);
-      const text = L.length === 1 ? `【VPS】${line(L[0])}` : `【VPS】${L.length} 条提醒\n` + L.slice(-8).map((e) => '· ' + line(e)).join('\n') + (L.length > 8 ? `\n…还有 ${L.length - 8} 条` : '');
-      await send(text);
-    } catch { /* 记在 last 里，页面上显示 */ }
+      if (L.length) {
+        const now = Date.now(); sent = sent.filter((t) => Math.abs(now - t) < 60e3);
+        if (sent.length >= PER_MIN) return; // 太多了：位置不动，下一轮合并补发
+        sent.push(now);
+        const text = L.length === 1 ? `【VPS】${line(L[0])}` : `【VPS】${L.length}${r.more ? '+' : ''} 条提醒\n` + L.slice(-8).map((e) => '· ' + line(e)).join('\n') + (L.length > 8 ? `\n…还有 ${L.length - 8} 条` : '');
+        try {
+          await send(text);
+          fails = 0;
+        } catch {
+          if (++fails < TRIES) { retryAt = performance.now() + TICK * 2 ** fails; return; }
+          fails = 0;
+          last.err += `（连续 ${TRIES} 次没发出去，已放弃这 ${L.length} 条）`;
+        }
+      }
+      if (r.next && r.next !== cfg.cursor) await advance(r.next);
+    } catch { /* 读事件失败：位置不动，下一轮再来 */ } finally { busy = false; }
   }
   setInterval(tick, TICK).unref();
 
@@ -99,7 +114,7 @@ module.exports = function push({ CONF_DIR, events }) {
         }
         if (b.secret !== undefined) cfg.secret = String(b.secret || '').trim().slice(0, 200);
         if (b.kinds && typeof b.kinds === 'object') for (const k of Object.keys(KINDS)) if (typeof b.kinds[k] === 'boolean') cfg.kinds[k] = b.kinds[k];
-        if (typeof b.on === 'boolean') { if (b.on && !cfg.url) throw new Error('先填机器人地址'); cfg.on = b.on; since = null; }
+        if (typeof b.on === 'boolean') { if (b.on && !cfg.url) throw new Error('先填机器人地址'); cfg.on = b.on; cfg.cursor = ''; fails = 0; retryAt = 0; }
         await saveCfg();
         return [200, state()];
       }

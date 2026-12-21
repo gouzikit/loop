@@ -107,7 +107,7 @@ test('code-driver 反重力单轮：表单转成提问卡，选项文字认回 c
         return child;
       },
     });
-    t.after(() => driver.close());
+    t.after(() => { child?.emit('exit', null); return driver.close(); }); // 断言失败也收住这一轮，不让 ACP 计时器把进程拖住
     const cwd = fs.mkdtempSync(path.join(os.tmpdir(), 'acp-elicit-drv-'));
     t.after(() => fs.rmSync(cwd, { recursive: true, force: true }));
     const done = driver.runAcpTurn({

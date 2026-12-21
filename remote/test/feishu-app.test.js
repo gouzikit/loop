@@ -635,6 +635,27 @@ test('私聊消费保留的事件，积压超过窗口的 50 条时也能送达�
   await app.tick(); await app.tick();
   assert.deepEqual(sent, events.map(e => e.title));
 });
+test('私聊同一条提醒连败 5 次就跳过，后面同毫秒的两条照常各送一次（#22）', async t => {
+  const f = fixture(t); await bound(f);
+  const t0 = Date.now() + 1000;
+  const events = ['坏的', '好的一', '好的二'].map(title => ({ t: t0, ev: 'Notify', title, msg: '待处理' }));
+  fs.writeFileSync(path.join(f.dir, 'events.jsonl'), events.map(e => JSON.stringify(e)).join('\n') + '\n');
+  const read = require('../notify.js')({ CONF_DIR: f.dir, HOME: f.home }).events;
+  const sent = [];
+  let tries = 0;
+  const app = make({ CONF_DIR: f.dir, events: read, fetch: async (url, opts) => {
+    if (url.includes('/auth/')) return { ok: true, json: async () => ({ code: 0, expire: 7200, tenant_access_token: 'fake' }) };
+    const title = JSON.parse(JSON.parse(opts.body).content).header.title.content;
+    if (title === '坏的') { tries++; throw Error(); }
+    sent.push(title);
+    return { ok: true, json: async () => ({ code: 0 }) };
+  } });
+  for (let i = 0; i < 4; i++) await assert.rejects(app.tick(), /飞书请求失败/);
+  await assert.rejects(app.tick(), /连续 5 次没发出去，已跳过/);
+  await app.tick(); await app.tick();
+  assert.equal(tries, 5);
+  assert.deepEqual(sent, ['好的一', '好的二']);
+});
 test('手机工作流桥不接受文本工具代点批准、放行流程或改配置', t => {
   const requests = [{ method: 'tools/list', id: 0 }, ...['control', 'pipes', 'feishu-app'].map((name, i) =>
     ({ method: 'tools/call', id: i + 1, params: { name, arguments: { action: 'approve' } } }))];

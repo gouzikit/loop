@@ -25,22 +25,6 @@ test('通知钩子改写失败保留用户设置，成功保留排版、结尾�
   if (process.platform !== 'win32') assert.equal(fs.statSync(file).mode & 0o777, 0o600);
 });
 
-test('通知事件裁剪失败仍返回本轮事件，下次读取才换成最近 200 行', async t => {
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'notify-events-'));
-  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
-  const { events } = makeNotify({ HOME: dir, CONF_DIR: dir });
-  const file = path.join(dir, 'events.jsonl');
-  const lines = Array.from({ length: 210 }, (_, t) => JSON.stringify({ t, msg: '消息'.repeat(650) }) + '\n');
-  fs.writeFileSync(file, lines.join(''));
-  await partialWrite(t, file, async () => {
-    assert.deepEqual((await events(207)).list.map(e => e.t), [208, 209]);
-  });
-  assert.equal((await events(-1, true)).list.length, 210);
-  assert.equal((await events(-1)).list.length, 50);
-  assert.equal(fs.readFileSync(file, 'utf8'), lines.slice(-200).join(''));
-  if (process.platform !== 'win32') assert.equal(fs.statSync(file).mode & 0o777, 0o600);
-});
-
 test('手机提醒写入失败返回错误，配置原样保留，重试能完整覆盖', async t => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'push-save-'));
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
@@ -67,7 +51,7 @@ test('旧 Chat 事件即使带有完整回复，同批群提醒也只发送状�
   t.mock.method(global, 'fetch', async (_, opts) => { sent = JSON.parse(opts.body).content.text; return new Response('{"code":0}'); });
   const list = [{ t: 2, ev: 'Chat', cwd: '/home/private', slot: 'work', msg: '旧标题 · 私人回复' },
     { t: 3, ev: 'Notify', title: '渲染', msg: '完成' }];
-  const push = makePush({ CONF_DIR: dir, events: async since => since > 3 ? { now: 1 } : { list } });
+  const push = makePush({ CONF_DIR: dir, events: async from => from === 'end' ? { list: [], next: 'p0' } : from === 'p0' ? { list, next: 'p1' } : { list: [], next: from } });
   const [code] = await push.handle('', 'POST', {}, () => ({
     action: 'set', on: true, url: 'https://open.feishu.cn/open-apis/bot/v2/hook/test1234',
   }));
@@ -105,4 +89,71 @@ test('手机提醒按机器人协议核对成功码，拒绝跳转和无效回�
   await check('{"code":0}', false);
   await check('{"errcode":0}', true);
   assert.equal(JSON.parse(opts.body).msgtype, 'text');
+});
+
+// #22：群提醒按事件位置投递，失败 / 限频不丢，重试有限次，重启不重推
+function pushRig(t) {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'push-pos-'));
+  t.after(() => fs.rmSync(dir, { force: true, recursive: true }));
+  let mono = 0, wall = 1e12, fail = 0;
+  const ticks = [], texts = [];
+  t.mock.method(global, 'setInterval', (fn, ms) => { if (ms === 5e3) ticks.push(fn); return { unref() {} }; });
+  t.mock.method(performance, 'now', () => mono);
+  t.mock.method(Date, 'now', () => wall);
+  t.mock.method(global, 'fetch', async (_, opts) => {
+    if (fail > 0) { fail--; throw Error('网络断了'); }
+    texts.push(JSON.parse(opts.body).content.text);
+    return new Response('{"code":0}');
+  });
+  const { events } = makeNotify({ HOME: dir, CONF_DIR: dir });
+  const add = (...msgs) => fs.appendFileSync(path.join(dir, 'events.jsonl'), msgs.map(msg => JSON.stringify({ t: 7, ev: 'Notify', msg }) + '\n').join(''));
+  const open = () => makePush({ CONF_DIR: dir, events });
+  return { dir, add, open, texts, tick: () => ticks.at(-1)(), later: ms => { mono += ms; wall += ms; }, failNext: n => { fail = n; } };
+}
+
+test('群提醒：发送失败不前移，退避后合并补发；重启接着推不重推；首次打开不推旧事件', async t => {
+  const r = pushRig(t);
+  r.add('打开前的旧事件');
+  const push = r.open();
+  assert.equal((await push.handle('', 'POST', {}, async () => ({ action: 'set', on: true, url: 'https://open.feishu.cn/open-apis/bot/v2/hook/test1234' })))[0], 200);
+  await r.tick(); // 记下末尾
+  r.add('同毫秒一', '同毫秒二');
+  r.failNext(1);
+  await r.tick();
+  assert.deepEqual(r.texts, []);
+  await r.tick(); // 还在退避
+  assert.deepEqual(r.texts, []);
+  r.later(10e3);
+  await r.tick();
+  assert.equal(r.texts.length, 1);
+  assert.match(r.texts[0], /2 条提醒[\s\S]*同毫秒一[\s\S]*同毫秒二/);
+  assert.doesNotMatch(r.texts.join(), /旧事件/);
+  r.open(); // 模拟重启：游标从 push.json 读回
+  await r.tick();
+  assert.equal(r.texts.length, 1);
+  r.add('重启后');
+  await r.tick();
+  assert.match(r.texts[1], /重启后/);
+});
+
+test('群提醒：限频时这一批留到下一分钟合并发；连败 5 次放弃这一批并显示', async t => {
+  const r = pushRig(t);
+  const push = r.open();
+  await push.handle('', 'POST', {}, async () => ({ action: 'set', on: true, url: 'https://open.feishu.cn/open-apis/bot/v2/hook/test1234' }));
+  await r.tick();
+  for (let i = 0; i < 10; i++) { r.add('第' + i); await r.tick(); }
+  r.add('超额一', '超额二');
+  await r.tick();
+  assert.equal(r.texts.length, 10);
+  r.later(61e3);
+  await r.tick();
+  assert.match(r.texts[10], /超额一[\s\S]*超额二/);
+  r.later(61e3);
+  r.add('一直发不出去');
+  r.failNext(5);
+  for (let i = 0; i < 5; i++) { await r.tick(); r.later(400e3); }
+  assert.match((await push.handle('', 'GET'))[1].last.err, /已放弃这 1 条/);
+  r.add('恢复后');
+  await r.tick();
+  assert.match(r.texts.at(-1), /^【VPS】VPS 提醒：恢复后$/);
 });

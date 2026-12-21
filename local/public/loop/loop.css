@@ -2402,3 +2402,102 @@ html[data-loop] .cm > .cm-act { animation: lp-ws-in var(--dur-3) var(--ease-out)
 .lp-pverr-x { width: 24px; height: 24px; font-size: 14px; color: var(--bad-text); }
 .lp-pvhint[hidden] { display: none; }
 html.lp-narrow .lp-pvtools, html.lp-narrow .lp-pvconfirm, html.lp-narrow .lp-pverr { display: none !important; }
+
+/* ==== 第 2 批界面打磨（docs/acceptance/loop-ui-polish-2.md）：每张单只写自己那段 ==== */
+
+/* -- 第 2 批 · A1 开始 -- */
+/* 分体批准按钮：左边主动作、右边 ▾。菜单往上弹：批准条多半在对话末尾，往下弹会被输入框挡住 */
+.lp-decide .acts .lp-apv { order: 2; }
+.lp-apv { position: relative; display: inline-flex; align-items: stretch; }
+.lp-apv > .lp-apv-main { border-top-right-radius: 0; border-bottom-right-radius: 0; }
+.lp-apv > .lp-apv-tg { display: inline-flex; align-items: center; justify-content: center; padding: 0 7px;
+  border-left-color: color-mix(in srgb, var(--on-accent) 30%, var(--accent-2)); border-top-left-radius: 0; border-bottom-left-radius: 0; }
+.lp-apv > .lp-apv-tg svg { width: 14px; height: 14px; stroke-width: 2; transition: transform .15s ease; }
+.lp-apv.open > .lp-apv-tg svg { transform: rotate(180deg); }
+.lp-apv-menu { position: absolute; right: 0; bottom: calc(100% + 6px); z-index: 30; display: flex; flex-direction: column; gap: 1px;
+  min-width: 220px; max-width: min(320px, calc(100vw - 32px)); padding: 6px; background: var(--card); border: 1px solid var(--line-2);
+  border-radius: var(--radius-box); } /* 暖纸不加投影，靠边框和底色跟正文分开 */
+.lp-apv-menu .lp-mi[aria-checked="false"] > svg { visibility: hidden; }
+/* 主按钮包进分体后，旁边的「拒绝」照样退成轻按钮（原规则只认直接子级的 .btn.primary） */
+.lp-decide .acts:has(> .lp-apv) > .btn:not(.primary) { background: none; border-color: transparent; color: var(--text-2); }
+.lp-decide .acts:has(> .lp-apv) > .btn:not(.primary):hover { background: var(--hover); color: var(--text); }
+.lp-apv.down > .lp-apv-menu { bottom: auto; top: calc(100% + 6px); }
+@media (prefers-reduced-motion: reduce) { .lp-apv > .lp-apv-tg svg { transition: none; } }
+
+/* -- 第 2 批 · A1 结束 -- */
+
+/* -- 第 2 批 · A2 开始 -- */
+/* 设置项改过默认值：名字旁一个 6px 强调色圆点；悬停 / 键盘聚焦时浮出「恢复默认」小按钮（浮在上面，不挤动旁边的字）。
+ * 圆点放在 label 外面，所以有圆点时套一层 .lps-dotw 横排；没有圆点时不套，界面和原来一样 */
+.lps-dotw { display: flex; align-items: center; flex-wrap: wrap; gap: 6px; min-width: 0; }
+.lps-dotw > label.lps-field, .lps-dotw > .lps-lab, .lps-dotw > h2 { flex: 0 1 auto; min-width: 0; }
+.lps-dotw > .lps-lab { margin-bottom: 0; }
+.lps-dotw:has(> .lps-lab) { margin-bottom: 6px; }
+.lps-awake .lps-dotw { flex-wrap: nowrap; }
+.lps-awake .lps-dotw > label { flex: 1 1 auto; min-width: 0; }
+.lps-dot { position: relative; flex: none; display: inline-flex; align-items: center; justify-content: center; width: 18px; height: 18px; min-height: 0; padding: 0; margin: 0; border: 0; border-radius: var(--radius-pill); background: none; color: var(--text); font: inherit; cursor: pointer; }
+.lps-dot::before { content: ''; width: 6px; height: 6px; border-radius: 50%; background: var(--lp-accent); }
+.lps-dot > span { display: none; position: absolute; left: 0; top: 50%; z-index: 2; transform: translateY(-50%); padding: 2px 8px; border: 1px solid var(--lp-accent); border-radius: var(--radius-pill); background: var(--card); color: var(--text); font-size: var(--fs-small); font-weight: 400; line-height: 1.5; white-space: nowrap; }
+/* 直接出现、直接消失，不做动画（也就不用管「减少动态效果」） */
+.lps-dot:hover > span, .lps-dot:focus-visible > span { display: block; }
+.lps-dot[aria-busy="true"] { cursor: progress; }
+.lps-dot[aria-busy="true"] > span, .lps-dot[aria-busy="true"]::before { opacity: 0.6; }
+
+/* -- 第 2 批 · A2 结束 -- */
+
+/* -- 第 2 批 · A3 开始 -- */
+/* 文件工具条放不下时收进「⋯」的按钮真藏起来（.lp-ib / .cm-seg 自带 display，压不住 hidden） */
+.cm-pvbar [hidden] { display: none !important; }
+/* ⋯ 里收着开着的开关（如文件树）：右上角一个强调色小点，外圈用卡片底色隔开；不动画 */
+.cm-pvbar [data-cm="f-more"][data-dot="1"] { position: relative; }
+.cm-pvbar [data-cm="f-more"][data-dot="1"]::after { content: ""; position: absolute; top: 3px; right: 3px; width: 6px; height: 6px; border: 2px solid var(--card); border-radius: 50%; background: var(--lp-accent); pointer-events: none; }
+
+/* -- 第 2 批 · A3 结束 -- */
+
+/* -- 第 2 批 · A4 开始 -- */
+
+/* -- 第 2 批 · A4 结束 -- */
+
+/* -- 第 2 批 · B1 开始 -- */
+/* 元信息平时紧凑、悬停 / 聚焦时展开（借鉴书 DL8）。只管宽屏；手机窄屏标题行本来就分两行，不收。
+   ① 单子 / 主控对话标题行右边那串「项目 · 执行者 · 账号」（lp-mfold）。标题本来就优先（最多 60%），挤的是这串字：
+      它只能拿剩下的一点，一个长路径就把执行者、账号都挤到省略号后面去了。
+      平时：「账号 / 项目 / 主控」这几个说明字收起（lp-mfk，用 lp-sr 同款办法藏，读屏照读），每项最多 9 个字宽，间隔收窄，
+      同样的宽度能露出更多项。标题的宽度和以前一样。
+      鼠标移到这串字上、或键盘焦点落在标题行里（Tab 到「取消」「详情」这些按钮）：说明字和全文放出来，这串字按自己的长度去争位置，
+      标题跟着让一点。移到标题或按钮上不展开，伸手去点按钮时标题不来回缩。
+      标题行固定 48px、不换行：展开只改宽度，不改高度，下面的内容不跳。不加动画，减弱动效时也一样。 */
+html:not(.lp-narrow) .lp-mfold > span { display: inline-block; max-width: 9em; overflow: hidden; text-overflow: ellipsis; vertical-align: top; }
+html:not(.lp-narrow) .lp-mfold > span + span::before { margin: 0 4px; }
+html:not(.lp-narrow) .lp-mfold .lp-mfk { position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0 0 0 0); white-space: nowrap; }
+html:not(.lp-narrow) .lp-titlerow:has(> .lp-mfold:hover, :focus-visible) > .lp-mfold { flex-basis: auto; }
+html:not(.lp-narrow) .lp-titlerow:has(> .lp-mfold:hover, :focus-visible) > .lp-mfold > span { max-width: none; }
+html:not(.lp-narrow) .lp-titlerow:has(> .lp-mfold:hover, :focus-visible) > .lp-mfold > span + span::before { margin: 0 6px; }
+html:not(.lp-narrow) .lp-titlerow:has(> .lp-mfold:hover, :focus-visible) > .lp-mfold .lp-mfk { position: static; width: auto; height: auto; overflow: visible; clip: auto; }
+/* ② 左栏任务行的模型短签（lp-jmd）：默认宽度下本来就不露、标题不挤，不动；左栏拉宽到露出它时，平时最多 84px（原样），
+      悬停或键盘聚焦到这一行时放宽到 12 个字宽，长模型名能看全。单行不换行，行高不变。 */
+html:not(.lp-narrow) .lp-side .lp-job:is(:hover, :focus-visible) .lp-jmd { max-width: 12em; }
+
+/* -- 第 2 批 · B1 结束 -- */
+
+/* -- 第 2 批 · B2 开始 -- */
+/* 拖文件遮罩：拖进窗口是虚线「拖到这里…」，拖到输入框上变实线「松手附到…」（lp-filedrag-on 由 loop-task.js 的 dragover 加）。不加动画 */
+.lp-dropmask .lp-dm-on { display: none; }
+.lp-filedrag-on .lp-dropmask { border-style: solid; background: color-mix(in srgb, var(--card) 80%, var(--lp-accent)); font-weight: 600; }
+.lp-filedrag-on .lp-dropmask .lp-dm-go { display: none; }
+.lp-filedrag-on .lp-dropmask .lp-dm-on { display: inline; }
+/* 文件树分支线：每一行按层级（--d）在左边画几条 1px 竖线，正好落在每层文件夹小箭头的中线上；
+   展开的文件夹下面每行都有，连起来就是一条线。往上多盖 1px，补上行与行之间的空隙 */
+.cm-ftree :is(.lp-td, .cm-fr) { position: relative; }
+.cm-ftree :is(.lp-td, .cm-fr)::before { content: ""; position: absolute; top: -1px; bottom: 0; left: 0; width: calc(var(--d, 0) * 14px); pointer-events: none;
+  background: repeating-linear-gradient(to right, transparent 0 9.5px, var(--line-2) 9.5px 10.5px, transparent 10.5px 14px); }
+
+/* -- 第 2 批 · B2 结束 -- */
+
+/* -- 第 2 批 · B3 开始 -- */
+
+/* -- 第 2 批 · B3 结束 -- */
+
+/* -- 第 2 批 · B4 开始 -- */
+
+/* -- 第 2 批 · B4 结束 -- */

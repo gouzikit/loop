@@ -400,7 +400,7 @@ module.exports = function ops(ctx) {
   // ---------------------------------------------------------------- 完成通知
   // VPS 上 Claude 的 Stop / Notification 钩子写事件，这里每 4 秒取一次（页面最小化时也照常取）：
   //   窗口正看着那个终端 → 什么都不做；控制台开着但在看别处 → 页面里提示 + 标签角标；窗口不在前台 → Windows 系统通知。
-  const nt = { since: null, seq: 0, list: [], focus: { focused: false, at: 0, page: '', term: '' }, ensured: '', busy: false, err: '' };
+  const nt = { cursor: null, since: null, seq: 0, list: [], focus: { focused: false, at: 0, page: '', term: '' }, ensured: '', busy: false, err: '' };
   const notifyCfg = () => ({ on: true, toast: true, ...(getCfg().notify || {}) });
   async function pollEvents() {
     if (nt.busy || !tun.remote || !notifyCfg().on) return;
@@ -413,14 +413,26 @@ module.exports = function ops(ctx) {
         if (!st.all) await agentReq('/notify', { method: 'POST', body: { on: true }, timeout: 20e3 });
         nt.ensured = ensureKey;
       }
-      // 第一次只记下 VPS 的当前时间（两边时钟可能差几秒，用 VPS 的时间比），之前的旧事件不提醒
-      if (nt.since == null) { nt.since = (await agentReq('/events?since=9e15', { timeout: 8e3 })).now; return; }
-      const r = await agentReq('/events?since=' + nt.since, { timeout: 8e3 });
-      for (const e of r.list) {
-        nt.since = Math.max(nt.since, e.t);
-        const ev = { ...e, seq: ++nt.seq };
-        nt.list.push(ev);
-        deliver(ev);
+      // 第一次只记下 VPS 事件的当前末尾，之前的旧事件不提醒。
+      // 新版 VPS 回位置（#22，不看时钟，同毫秒不丢）；旧版 VPS 不认 after，只回 now，退回按 VPS 时间取。
+      if (nt.cursor == null && nt.since == null) {
+        const r = await agentReq('/events?after=end&since=9e15', { timeout: 8e3 });
+        if (r.next) nt.cursor = r.next; else nt.since = r.now;
+        return;
+      }
+      const take = (e) => { const ev = { ...e, seq: ++nt.seq }; nt.list.push(ev); deliver(ev); };
+      if (nt.cursor != null) {
+        // 积压时一轮最多翻 5 页（250 条），剩下的下一轮接着取
+        for (let page = 0; page < 5; page++) {
+          const r = await agentReq('/events?after=' + encodeURIComponent(nt.cursor), { timeout: 8e3 });
+          if (!r.next) { nt.cursor = null; nt.since = r.now; break; } // VPS 换回了旧版
+          if (!r.reset) r.list.forEach(take); // 重装 / 换了服务器：从现在起
+          nt.cursor = r.next;
+          if (!r.more) break;
+        }
+      } else {
+        const r = await agentReq('/events?since=' + nt.since, { timeout: 8e3 });
+        for (const e of r.list) { nt.since = Math.max(nt.since, e.t); take(e); }
       }
       nt.list = nt.list.slice(-30);
       nt.err = '';

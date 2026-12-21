@@ -348,7 +348,7 @@ test('L2-02：auto-edit 拦 Codex move_path 越界/.git/hooks、Claude 多路径
       return acpChild;
     },
   });
-  t.after(() => acpDriver.close());
+  t.after(() => { acpChild?.emit('exit', null); return acpDriver.close(); }); // 断言失败也收住这一轮，不让 ACP 计时器把进程拖住
   const aTurn = acpDriver.runAcpTurn({
     sessionId: 'sa', turnN: 1, executor: 'agy', cwd: proj, run: {}, promptText: 'hi',
     permMode: 'auto-edit', permCap: { native: 'accept-edits' },

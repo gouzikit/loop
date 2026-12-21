@@ -96,6 +96,7 @@ function executorProxyUrls(config, id) {
   if (!ex) return [];
   const out = [];
   if (ex.proxy) out.push(ex.proxy);
+  if (ex.whitelistProxy) out.push(ex.whitelistProxy);
   if (ex.slotProxies && typeof ex.slotProxies === 'object') {
     for (const v of Object.values(ex.slotProxies)) if (typeof v === 'string' && v) out.push(v);
   }
@@ -141,14 +142,16 @@ function proxyGuard(proxy) {
 }
 function publicConfig(config) {
   return { ...config, executors: Object.fromEntries(ids.map(id => {
-    const { bin, proxy, slotProxies } = config.executors[id];
+    const { bin, proxy, whitelistProxy, slotProxies } = config.executors[id];
     const slotEntries = slotProxies && typeof slotProxies === 'object' ? Object.entries(slotProxies) : [];
     const slotCount = slotEntries.length;
     const slotProxiesLabels = slotCount > 0 ? Object.fromEntries(slotEntries.map(([k, v]) => [k, proxySummary(v)])) : undefined;
     const proxyLabel = proxy ? proxySummary(proxy) : '';
+    const whitelistProxyLabel = whitelistProxy ? proxySummary(whitelistProxy) : '';
     return [id, {
       bin,
       ...(proxy && { proxyConfigured: true, ...(proxyLabel && { proxyLabel }) }),
+      ...(whitelistProxy && { whitelistProxyConfigured: true, ...(whitelistProxyLabel && { whitelistProxyLabel }) }),
       ...(slotCount > 0 && { slotProxiesConfigured: slotCount, slotProxiesLabels }),
     }];
   })) };
@@ -258,6 +261,8 @@ function validate(value, dir, profiles, keepPaths = false) {
     if (typeof bin !== 'string' || bin && !path.isAbsolute(bin)) throw Error('执行者需要本机绝对路径');
     const proxy = value.executors[id].proxy;
     if (proxy !== undefined && proxy !== '' && !validProxyUrl(proxy)) throw Error('执行者代理地址无效');
+    const whitelistProxy = value.executors[id].whitelistProxy;
+    if (whitelistProxy !== undefined && whitelistProxy !== '' && !validProxyUrl(whitelistProxy)) throw Error('执行者白名单代理地址无效');
     const rawSlots = value.executors[id].slotProxies;
     let slotProxies;
     if (rawSlots !== undefined) {
@@ -271,7 +276,7 @@ function validate(value, dir, profiles, keepPaths = false) {
       }
       if (Object.keys(cleaned).length) slotProxies = cleaned;
     }
-    executors[id] = { bin, ...(proxy && { proxy }), ...(slotProxies && { slotProxies }) };
+    executors[id] = { bin, ...(proxy && { proxy }), ...(whitelistProxy && { whitelistProxy }), ...(slotProxies && { slotProxies }) };
   }
   const seen = new Set();
   if (!Array.isArray(value.projects)) throw Error('项目列表格式无效');

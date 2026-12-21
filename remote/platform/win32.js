@@ -125,7 +125,8 @@ function accountLockers(dir, query = execFileSync) {
   try {
     const out = query(path.join(sys, 'WindowsPowerShell', 'v1.0', 'powershell.exe'),
       ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-File', path.join(__dirname, 'account-lockers.ps1')],
-      { windowsHide: true, env, encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'], timeout: 30000, maxBuffer: 1 << 20 });
+      // Restart Manager 查一趟随文件数和占用进程的句柄数变长：号目录里开着浏览器时 20 秒上下，文件缓存冷时实测近 1 分钟
+      { windowsHide: true, env, encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'], timeout: 90000, maxBuffer: 1 << 20 });
     const list = JSON.parse(String(out).trim() || '[]');
     if (Array.isArray(list) && list.every(p => Number.isInteger(p?.pid) && p.pid > 0)) return list.filter(p => p.pid !== process.pid);
   } catch { /* 不能核对的情况下保留账号目录。 */ }

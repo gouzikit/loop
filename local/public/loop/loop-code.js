@@ -706,6 +706,7 @@
         <div class="cm-pad" id="cm-pad"></div>
         <div class="lp-newpill-anchor"><button type="button" class="lp-newpill" id="cm-newpill" aria-live="polite" aria-atomic="true" hidden></button></div>
         <div class="lp-composer cm-composer"><div class="cm-queue" id="cm-queue" hidden></div><div class="lp-box"><div class="cm-imgs" id="cm-imgs" hidden></div><span class="lp-sr" id="cm-imgs-sr" role="status" aria-live="polite" aria-atomic="true"></span>
+          <div class="lp-dropmask" aria-hidden="true"><span class="lp-dm-go">拖到这里，附到这个会话</span><span class="lp-dm-on">松手附到这个会话</span></div>
           <textarea id="cm-input" rows="2" aria-label="描述任务或提出问题" placeholder="描述任务或提出问题（@ 引用文件，/ 命令和模板）"></textarea>
           <div class="lp-bar"><button type="button" class="lp-chip lp-plus" data-cm="attach" title="附上文件" aria-label="附上文件">${I.plus}</button>
             <button type="button" class="lp-chip lp-cm-btn" data-cm-ins="@" title="引用文件（@）" aria-label="引用文件">@</button>
@@ -2048,6 +2049,7 @@
       mountFile();
       if (CM.files.path && !CM.files.timer && !CM.files.reading && CM.files.file && !side.hidden) readFile(false);
     }
+    pvWatch(); // 第 2 批 · A3：文件工具条放不下就收按钮
     if (CM.tab === 'changes' && CM.view.want) afterView(); // 「在『更改』里看」：画好（改动读到）后滚到那个文件
     clocks();
   }
@@ -2387,6 +2389,7 @@
       if (!current()) return;
       if (!Array.isArray(r?.files)) throw Error('文件列表不完整');
       F.list = r.files; F.changed = r.changedPaths || []; F.truncated = r.truncated;
+      foldLoad(F, s); // B2：照记住的样子摆好文件夹开合
     } catch (e) { if (current()) F.err = friendlyErr(e); }
     if (current() && CM.tab === 'files' && onCode()) paintSide();
   }
@@ -3725,16 +3728,51 @@
   // 代码里的 #rgb / #rrggbb 前面画个小色块（截图 59）；跳过 &#123; 这种实体
   const swatch = (h, on) => (on ? h.replace(/(?<![&\w])#(?:[0-9a-fA-F]{8}|[0-9a-fA-F]{6}|[0-9a-fA-F]{3,4})(?![\w])/g, (m) => `<i class="cm-sw" style="background:${m}" aria-hidden="true"></i>${m}`) : h);
   const sideMax = () => get('lp.codeSideMax', '') === '1';
+  // ---- 第 2 批 · B2：文件树记住每个文件夹的开合（docs/acceptance/loop-ui-polish-2.md） ----
+  // 按项目分开存本机 lp.codeFold：{ 运行位置|机器|工作目录（没有目录就按会话）: { b, x, t } }。
+  // b 是底子：'open' 平时都开着，x 记合上的；'fold' 点过「折叠所有」，x 记后来又打开的。
+  // 文件夹没了（删了、改名了）的条目对不上就不算，下次存的时候顺手丢掉；只留最近用过的几十个项目。
+  const FOLD_KEY = 'lp.codeFold', FOLD_MAX = 40, FOLD_X_MAX = 800;
+  const foldWho = (s) => (!s ? '' : s.cwd ? [s.env || 'local', s.node || '', s.cwd].join('|') : 'sid:' + s.id);
+  const treeDirs = (list) => UX.fileTree(list || []).filter((r) => !r.file).map((r) => r.dir);
+  // 每次都现读本机（另一个窗口可能刚改过）；本机存储用不了时退回这次窗口里记着的那份
+  function foldRecs() {
+    let raw;
+    try { raw = localStorage.getItem(FOLD_KEY); } catch { return (CM.foldMem ||= {}); }
+    let o = null; try { o = JSON.parse(raw || '{}'); } catch { /* 坏了就当没记过 */ }
+    return (CM.foldMem = o && typeof o === 'object' && !Array.isArray(o) ? o : {});
+  }
+  // 文件清单读到以后：照记住的样子摆好哪些文件夹合着（只认现在还在的）
+  function foldLoad(F, s) {
+    const r = foldRecs()[foldWho(s)] || {}, b = r.b === 'fold' ? 'fold' : 'open';
+    const x = new Set(Array.isArray(r.x) ? r.x : []), dirs = treeDirs(F.list);
+    F.foldB = b; F.fold = new Set(dirs.filter((d) => (b === 'fold' ? !x.has(d) : x.has(d))));
+  }
+  // 点开 / 合上一个文件夹、点了「折叠所有」之后：把现在的样子存下来；和默认（全开）一样就删掉这条
+  function foldSave(F, s, b = F.foldB || 'open') {
+    const who = foldWho(s); if (!who || !F.list) return;
+    const dirs = treeDirs(F.list), x = dirs.filter((d) => (b === 'fold' ? !F.fold.has(d) : F.fold.has(d))).slice(0, FOLD_X_MAX);
+    F.foldB = b;
+    const all = { ...foldRecs() }; delete all[who];
+    if (b === 'fold' || x.length) all[who] = { b, x, t: Date.now() };
+    CM.foldMem = Object.fromEntries(Object.entries(all).sort((p1, p2) => (p2[1]?.t || 0) - (p1[1]?.t || 0)).slice(0, FOLD_MAX));
+    if (Object.keys(CM.foldMem).length) put(FOLD_KEY, JSON.stringify(CM.foldMem));
+    else { try { localStorage.removeItem(FOLD_KEY); } catch { /* 存不了就只管这一次 */ } }
+  }
   function foldAll() {
-    const F = CM.files, dirs = UX.fileTree(F.list || []).filter((r) => !r.file).map((r) => r.dir);
+    const F = CM.files, dirs = treeDirs(F.list);
     const all = dirs.length && dirs.every((d) => F.fold.has(d));
-    F.fold = all ? new Set() : new Set(dirs); paintSide();
+    F.fold = all ? new Set() : new Set(dirs);
+    // B2：每个文件夹单独记住的开合一起清掉，只留「全合」（再点一次「全开」就是默认，连这条也删）
+    if (dirs.length) foldSave(F, S0(), all ? 'open' : 'fold');
+    paintSide();
     hint(all ? '文件夹都展开了' : '文件夹都折叠了');
   }
   function gotoFile() { if (!fpref().tree) fset({ tree: true }); if (CM.tab !== 'files') openTab('files'); setTimeout(() => { const i = $id('cm-ff'); if (i) { i.focus(); i.select(); } }, 0); }
   function filesMore(b) {
-    const P = fpref();
+    const P = fpref(), extra = pvMoreItems();
     popMenu([
+      ...extra, ...(extra.length ? [{ sep: 1 }] : []),
       { label: '转到文件或搜索', keys: 'Ctrl+P', act: gotoFile },
       { sep: 1 },
       { label: '显示文件树', keys: 'Ctrl+Shift+Y', check: P.tree, act: () => fset({ tree: !P.tree }) },
@@ -3747,6 +3785,69 @@
     ], atEl(b, { alignRight: true }), '文件查看设置', b);
   }
   async function copyOpen() { const f = CM.files.file; if (f && f.kind === 'text') return copy(f.text); toast('不是文本文件，复制不了内容', 'err'); }
+
+  // ---- 第 2 批 · A3：文件工具条放不下时，低频按钮逐个收进「⋯」，宽度回来再放出来（docs/acceptance/loop-ui-polish-2.md） ----
+  // 顺序 = 先收谁。「折叠所有文件夹」「文件树」本来就在 ⋯ 菜单里（快捷键、勾选状态都有），收起来菜单不用加；
+  // 其余几样收起时补到菜单顶上，点了就是点原按钮（走同一段处理），功能和原来一样。sw = 开关：收起时开着，⋯ 亮小点
+  const PV_FOLD = [
+    { sel: '[data-cm="f-foldall"]', inMenu: true },
+    { sel: '[data-cm="f-tree"]', inMenu: true, sw: true },
+    { sel: '[data-cm="f-copy"]' },
+    { sel: '.cm-seg' },
+    { sel: '[data-cm="vjump"]' },
+  ];
+  const PV_CRUMB = 120; // 路径至少留这么宽（路径本身更短就按本身），不够就开始收按钮
+  const PV = { ro: null, bar: null, gone: [] };
+  const pvBar = () => $id('cm-side')?.querySelector?.('.cm-pvbar') || null;
+  function pvFit(bar) {
+    if (!bar || !bar.clientWidth || !bar.isConnected) return; // 没布局（侧面板收着 / 已换掉）
+    const more = bar.querySelector('[data-cm="f-more"]'), crumb = bar.querySelector('.cm-crumb'), sep = bar.querySelector('.cm-vsep');
+    const L = PV_FOLD.map((x) => ({ ...x, el: bar.querySelector(x.sel) })).filter((x) => x.el);
+    L.forEach((x) => { x.el.hidden = false; }); if (sep) sep.hidden = false;
+    const tight = () => bar.scrollWidth > bar.clientWidth + 1 || Boolean(crumb && crumb.clientWidth + 1 < Math.min(crumb.scrollWidth, PV_CRUMB));
+    let n = 0;
+    while (n < L.length && tight()) {
+      L[n++].el.hidden = true;
+      // 竖线左边的按钮都收了，就别留一根孤零零的竖线
+      if (sep) sep.hidden = !L.some((x) => !x.inMenu && !x.el.hidden);
+    }
+    const gone = L.slice(0, n), on = gone.filter((x) => x.sw && x.el.getAttribute('aria-pressed') === 'true');
+    PV.gone = gone;
+    if (more) {
+      if (on.length) more.dataset.dot = '1'; else delete more.dataset.dot;
+      const label = n ? `更多：收起了 ${n} 个按钮${on.length ? '，有开关开着' : ''}` : '更多';
+      more.setAttribute('aria-label', label); more.title = label;
+      // 焦点正停在刚收起的按钮上：挪到 ⋯，键盘不掉到页面开头
+      if (gone.some((x) => x.el === document.activeElement || x.el.contains?.(document.activeElement))) more.focus({ preventScroll: true });
+    }
+  }
+  // 收起来的按钮在 ⋯ 里的样子：文字取原按钮的读屏名，按下 / 选中状态照抄，点了转给原按钮
+  function pvMoreItems() {
+    const out = [], gone = PV.gone.filter((x) => !x.inMenu && x.el.isConnected);
+    if (!gone.length || !PV.bar) return out;
+    for (const b of PV.bar.querySelectorAll('button')) { // 按工具条上从左到右的顺序
+      if (gone.some((x) => x.el.contains(b))) {
+        const pressed = b.getAttribute('aria-pressed'), sel = b.dataset.cm === 'pv-mode' ? `[data-cm="pv-mode"][data-v="${b.dataset.v}"]` : `[data-cm="${b.dataset.cm}"]`;
+        out.push({ label: b.getAttribute('aria-label') || b.textContent.trim(), ...(pressed != null ? { check: pressed === 'true' } : {}), act: () => pvPress(sel) });
+      }
+    }
+    return out;
+  }
+  // 点原按钮；它要是让侧面板重画了（换预览 / 源码），焦点落回新的 ⋯，键盘接着用
+  function pvPress(sel) {
+    pvBar()?.querySelector(sel)?.click();
+    const a = document.activeElement;
+    if (!a || a === document.body || !a.isConnected) pvBar()?.querySelector('[data-cm="f-more"]')?.focus({ preventScroll: true });
+  }
+  // 每次画完侧面板调一次：工具条换了新的就重新量、重新盯；不在「文件」标签就停掉
+  function pvWatch() {
+    const bar = CM.tab === 'files' ? pvBar() : null;
+    if (bar === PV.bar) return;
+    PV.ro?.disconnect(); PV.ro = null; PV.bar = bar; PV.gone = [];
+    if (!bar) return;
+    pvFit(bar);
+    if (typeof ResizeObserver === 'function') { PV.ro = new ResizeObserver(() => pvFit(bar)); PV.ro.observe(bar); }
+  }
 
   // 侧面板「+」（截图 48）：更改 / 文件 ┊ 侧边对话 / 后台任务
   function panelMenu(b) {
@@ -4093,6 +4194,18 @@
       if (idx >= 0) popSub(document.querySelector(`#cm-pop [data-pop="0:${idx}"]`), true);
     }
   }
+  // 第 2 批 B4（ML7）：手机窄屏点「+」在输入框上方弹几个大按钮，能用的才出，每个都走原来那个入口：
+  // 附文件 = 「+」菜单里的「添加文件或照片」；@ / = 输入栏上的 @、/ 键；插件 = 「+」菜单里的「插件」那层
+  function plusFan(b) {
+    if (!isNarrow() || typeof window.lpPhone?.plusFan !== 'function') return false;
+    const bar = b.closest?.('.lp-bar'), key = (ch) => () => bar?.querySelector?.(`[data-cm-ins="${ch}"]`)?.click();
+    const items = [];
+    if (canAttach()) items.push({ label: '附文件', sub: '文件或照片', ic: I.clip, act: pickFiles });
+    items.push({ label: '引用', sub: '引用文件', glyph: '@', act: key('@') });
+    items.push({ label: '命令', sub: '命令和模板', glyph: '/', act: key('/') });
+    if (pCan('POST', '/flow/tools')) items.push({ label: '插件', sub: '开关这家的插件', ic: I.plug, act: () => plusMenu(b, 'plugin') });
+    return lpPhone.plusFan(b, items);
+  }
 
   // ---- 输入框的 / 菜单（loop-composer.js 来取）：回环动作 + 这家 CLI 的命令 ----
   // §6c：/ 菜单里这家 CLI 的命令以它自己报的清单为准；会话开始前也能拿（后端缓存或空跑探一次）
@@ -4235,7 +4348,7 @@
     if (k === 'side-toggle') return togglePanel('side');
     if (k === 'send') return send();
     if (k === 'stop') return stop();
-    if (k === 'attach') { if (MN.anchor === b) return popClose(true); return plusMenu(b); }
+    if (k === 'attach') { if (MN.anchor === b) return popClose(true); if (plusFan(b)) return; return plusMenu(b); }
     if (k === 'img-x') { const it = CM.pend[Number(b.dataset.i)]; if (it) softRemoveImg(it, dk(), b); return; }
     if (k === 'img-undo') { if (e.detail > 1) return; return undoImg(b.dataset.rm); }
     if (k === 'uimg') { const im = b.querySelector('img'); if (im) bigImg(im.alt, im); return; }
@@ -4327,7 +4440,7 @@
     if (k === 'vn-x') return vnDel(b.dataset.v);
     if (k === 'vn-go') return vnGo(b.dataset.v);
     if (k === 'f-open') return openFile(b.dataset.v);
-    if (k === 'f-dir') { const F = CM.files; if (F.fold.has(b.dataset.v)) F.fold.delete(b.dataset.v); else F.fold.add(b.dataset.v); return paintSide(); }
+    if (k === 'f-dir') { const F = CM.files; if (F.fold.has(b.dataset.v)) F.fold.delete(b.dataset.v); else F.fold.add(b.dataset.v); foldSave(F, S0()); return paintSide(); }
     if (k === 'f-more') { if (MN.anchor === b) return popClose(true); return filesMore(b); }
     if (k === 'f-tree') return fset({ tree: !fpref().tree });
     if (k === 'f-foldall') return foldAll();

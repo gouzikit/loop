@@ -495,10 +495,15 @@ module.exports = function usage({ CONF_DIR, freeProviders = () => undefined, gat
   // 周一 9 点以后发上周小结（每周只发一次；服务停着错过了，当天晚些时候启动也补发）
   // 心跳从装上那刻开始计时：之后 15 天一次都没发出来就报
   if (!beats.state().weekly) beats.beat('weekly', true, '开始计时，等下个周一发');
+  // 事件按段轮转（events.jsonl.<段号>），旧段里的也要算
   async function alreadySent(sid) {
-    for await (const line of logLines(path.join(CONF_DIR, 'events.jsonl'))) {
-      if (!line?.includes(sid)) continue;
-      try { if (JSON.parse(line)?.sid === sid) return true; } catch { /* 跳过不完整的旧事件 */ }
+    let names = [];
+    try { names = fs.readdirSync(CONF_DIR).filter(n => /^events\.jsonl(\.[1-9]\d*)?$/.test(n)); } catch { /* 没有事件 */ }
+    for (const name of names) {
+      for await (const line of logLines(path.join(CONF_DIR, name))) {
+        if (!line?.includes(sid)) continue;
+        try { if (JSON.parse(line)?.sid === sid) return true; } catch { /* 跳过不完整的旧事件 */ }
+      }
     }
     return false;
   }

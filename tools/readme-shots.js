@@ -189,6 +189,15 @@ async function main() {
     // 冻住时间：相对时间（「3 分钟前」）每次截都一样
     await cdp.send('Page.addScriptToEvaluateOnNewDocument', { source: `(() => { const T = ${FAKE.NOW}; const D = Date; class FD extends D { constructor(...a) { super(...(a.length ? a : [FD.now()])); } static now() { return T + (performance.now() | 0); } } window.Date = FD; })();` });
     if (PHONE) await cdp.send('Page.addScriptToEvaluateOnNewDocument', { source: "(() => { const set = () => { if (!document.documentElement) return false; document.documentElement.dataset.phone = '1'; return true; }; if (!set()) new MutationObserver((_, o) => { if (set()) o.disconnect(); }).observe(document, { childList: true }); })();" });
+    // 手机壳的加密通道（window.LoopPhone）：data-phone 下 app.js 的 api() 只走它，缺了整页报「手机加密连接尚未就绪」。
+    // 这里给个直通假服务的替身：request 回 JSON、出错抛 error；fetch 原样回 Response。不带 can，界面按全权限画
+    if (PHONE) await cdp.send('Page.addScriptToEvaluateOnNewDocument', { source: `(() => {
+      const go = (p, o = {}) => { const h = { ...(o.headers || {}) }; let body = o.body; if (body !== undefined && typeof body !== 'string' && !(body instanceof Blob) && !(body instanceof FormData)) { body = JSON.stringify(body); h['content-type'] = 'application/json'; } return fetch(p, { method: o.method || 'GET', headers: h, body }); };
+      window.LoopPhone = {
+        fetch: go,
+        async request(p, o) { const r = await go(p, o); let j = {}; try { j = await r.json(); } catch { /* 不是 JSON 就按状态码报 */ } if (!r.ok) throw Object.assign(Error(j.error || 'HTTP ' + r.status), { status: r.status }); return j; },
+      };
+    })();` });
     await cdp.send('Page.navigate', { url: base + '/' });
     if (PROBE) {
       await wait(5000);

@@ -343,6 +343,7 @@ function controller(dir, getPort, signedPost, direct, { schedule = platform.wind
         text: typeof b.text === 'string' ? b.text : '',
         lines: Array.isArray(b.lines) ? b.lines : null,
         startPort: b.startPort ?? 7898,
+        ...(b.whitelist && typeof b.whitelist === 'object' ? { whitelist: b.whitelist } : {}),
       });
     }
     if (b.action === 'slot-proxy-probe') {
@@ -350,10 +351,39 @@ function controller(dir, getPort, signedPost, direct, { schedule = platform.wind
       const rawSlots = Array.isArray(b.slots) ? b.slots : [b.slot || 'default'];
       const slots = [...new Set(rawSlots.map(s => String(s || 'default')))].slice(0, 20);
       if (!slots.length || slots.some(s => !proto.safeSlot(s))) throw Error('账号名无效');
+      let effectiveCfg = cfg;
+      let tierSync = null;
+      const curEx = cfg.executors?.[b.executor];
+      if (b.autoTierSync !== false && curEx?.whitelistProxy && !updating) {
+        try {
+          const plan = slotProxy.planTierWhitelistAllocation({
+            executor: b.executor,
+            slots,
+            currentSlotProxies: curEx.slotProxies || {},
+            whitelistProxy: curEx.whitelistProxy,
+          });
+          if (plan.changed) {
+            effectiveCfg = settings.update(dir, current => {
+              const ex = current.executors[b.executor] || { bin: '' };
+              const nextEx = { ...ex, slotProxies: plan.nextSlotProxies };
+              if (plan.nextSlotProxies.default) nextEx.proxy = plan.nextSlotProxies.default;
+              return { executors: { ...current.executors, [b.executor]: nextEx } };
+            }, direct?.loop);
+            ensure();
+          }
+          tierSync = {
+            whitelistSlot: plan.whitelistSlot,
+            whitelistLabel: plan.whitelistLabel,
+            decisionReason: plan.decisionReason,
+            changed: plan.changed,
+            changes: plan.changes,
+          };
+        } catch { /* 自动套餐对齐失败时不阻塞常规探测 */ }
+      }
       const results = {};
       await Promise.all(slots.map(async (slot) => {
-        const explicit = settings.hasSlotProxy(cfg, b.executor, slot);
-        const addr = explicit || settings.executorProxy(cfg, b.executor, slot);
+        const explicit = settings.hasSlotProxy(effectiveCfg, b.executor, slot);
+        const addr = explicit || settings.executorProxy(effectiveCfg, b.executor, slot);
         if (!addr) {
           results[slot] = { ok: false, unconfigured: true, explicit: false, label: '', error: '未绑定专属出口（当前走系统默认网络）' };
           return;
@@ -362,7 +392,7 @@ function controller(dir, getPort, signedPost, direct, { schedule = platform.wind
         results[slot] = { ...r, explicit: Boolean(explicit) };
       }));
       const duplicates = slotProxy.detectExitIpConflicts(results);
-      return { executor: b.executor, results, duplicates, checkedAt: Date.now() };
+      return { executor: b.executor, results, duplicates, ...(tierSync && { tierSync }), checkedAt: Date.now() };
     }
     if (b.action === 'slot-browser-login') {
       if (!settings.ids.includes(b.executor)) throw Error('执行者无效');
@@ -477,6 +507,8 @@ function controller(dir, getPort, signedPost, direct, { schedule = platform.wind
         }
         const defaultProxy = typeof b.defaultProxy === 'string' ? b.defaultProxy.trim() : undefined;
         if (defaultProxy && !settings.validProxyUrl(defaultProxy)) throw Error('默认代理地址格式无效');
+        const whitelistProxy = typeof b.whitelistProxy === 'string' ? b.whitelistProxy.trim() : undefined;
+        if (whitelistProxy && !settings.validProxyUrl(whitelistProxy)) throw Error('白名单代理地址格式无效');
         settings.update(dir, current => {
           const curEx = current.executors[b.executor] || { bin: '' };
           const nextSlots = { ...(curEx.slotProxies || {}) };
@@ -490,6 +522,10 @@ function controller(dir, getPort, signedPost, direct, { schedule = platform.wind
             if (defaultProxy) nextEx.proxy = defaultProxy;
             else delete nextEx.proxy;
           }
+          if (whitelistProxy !== undefined) {
+            if (whitelistProxy) nextEx.whitelistProxy = whitelistProxy;
+            else delete nextEx.whitelistProxy;
+          }
           if (Object.keys(nextSlots).length) nextEx.slotProxies = nextSlots;
           else delete nextEx.slotProxies;
           return { executors: { ...current.executors, [b.executor]: nextEx } };
@@ -500,6 +536,39 @@ function controller(dir, getPort, signedPost, direct, { schedule = platform.wind
         }
         ensure();
         return status();
+      } else if (b.action === 'slot-proxy-sync-tier') {
+        if (!settings.ids.includes(b.executor)) throw Error('执行者无效');
+        const curEx = cfg.executors?.[b.executor] || { bin: '' };
+        const whitelistProxy = typeof b.whitelistProxy === 'string' && b.whitelistProxy.trim()
+          ? b.whitelistProxy.trim()
+          : (curEx.whitelistProxy || '');
+        if (!whitelistProxy || !settings.validProxyUrl(whitelistProxy)) throw Error('请先配置有效的白名单代理地址（如 http://127.0.0.1:7904）');
+        const slots = Array.isArray(b.slots) ? b.slots.map(s => String(s || 'default')) : [];
+        const plan = slotProxy.planTierWhitelistAllocation({
+          executor: b.executor,
+          slots,
+          currentSlotProxies: curEx.slotProxies || {},
+          whitelistProxy,
+          ispPool: Array.isArray(b.ispPool) ? b.ispPool : null,
+          preferSlot: typeof b.preferSlot === 'string' ? b.preferSlot.trim() : '',
+          demoteIfNoHighTier: b.demoteIfNoHighTier === true,
+          ...(typeof b.home === 'string' && b.home ? { home: b.home } : {}),
+        });
+        const dryRun = b.dryRun === true;
+        if (!dryRun) {
+          settings.update(dir, current => {
+            const ex = current.executors[b.executor] || { bin: '' };
+            const nextEx = { ...ex, whitelistProxy, slotProxies: plan.nextSlotProxies };
+            if (plan.nextSlotProxies.default) nextEx.proxy = plan.nextSlotProxies.default;
+            return { executors: { ...current.executors, [b.executor]: nextEx } };
+          }, direct?.loop);
+          for (const slot of Object.keys(plan.nextSlotProxies)) {
+            try { slotProxy.hardenAccountSettings(proto.accountHome(require('os').homedir(), b.executor, slot), b.executor); } catch { /* 账号目录尚未建好或无需加固时跳过 */ }
+          }
+          ensure();
+        }
+        const { nextSlotProxies: _hidden, ...publicPlan } = plan;
+        return { ...status(), dryRun, plan: publicPlan };
       } else throw Error('未知节点操作');
       return status();
     } finally { updating = false; }

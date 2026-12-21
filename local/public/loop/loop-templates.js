@@ -192,14 +192,18 @@
       if (el.matches('[data-subtitle]')) { subtitle = el.value; status(); return update(); }
       const f = data.videos[Number(el.dataset.index)]; if (!f) return;
       if (!multi) { files = [f]; if (t.id === 'subtitle') subtitle = subtitleFor(f, data.subtitles); }
-      else if (!el.checked) files = files.filter(x => x !== f);
-      else if (files.length >= t.files[1]) { el.checked = false; return status('一次最多选 ' + t.files[1] + ' 段。'); }
-      else {
-        files.push(f);
-        if (!manual) files.sort((a, b) => order.get(a) - order.get(b));
-      }
+      else if (!mark(f, el.checked)) { el.checked = false; return status('一次最多选 ' + t.files[1] + ' 段。'); }
       selected();
     };
+    // 多选时勾上 / 取消一段，满了返回 false。点选和手机划选共用：没手动调过顺序就按列表顺序排，调过就接在末尾
+    function mark(f, on) {
+      if (!on) { files = files.filter(x => x !== f); return true; }
+      if (files.includes(f)) return true;
+      if (files.length >= t.files[1]) return false;
+      files.push(f);
+      if (!manual) files.sort((a, b) => order.get(a) - order.get(b));
+      return true;
+    }
     d.oninput = e => {
       if (e.target === extra) { status(); update(); }
       if (data && e.target.matches('[data-filter]')) {
@@ -240,7 +244,91 @@
     d.ondragover = e => { if (drag >= 0 && pos(e) >= 0) e.preventDefault(); };
     d.ondrop = e => { e.preventDefault(); if (drag >= 0 && pos(e) >= 0) move(drag, pos(e)); drag = -1; };
     d.ondragend = () => { drag = -1; };
-    d.onclose = () => { seq++; d.remove(); };
+
+    // ---- 手机一划连选（第 2 批 B3）----
+    // 窄屏上按住某一行的选框往上 / 下划：经过的行变成和起点那行一样（起点勾着就一路勾上，没勾就一路取消），起点那行自己不变。
+    // 回划离开的行恢复原状；松手才算数，中途被打断（来电、第二根手指、列表重读）全部恢复。按在文件名上照常滚动列表，宽屏不接管。
+    let sweep = null;
+    const box = row => row.querySelector('input[data-index]');
+    const touchOf = (e, id) => [...(e.changedTouches || [])].find(p => p.identifier === id);
+    function sweepPaint(s) {
+      // 按经过的先后数，满了后面的就不再勾
+      let count = files.length;
+      s.next = new Map();
+      for (const i of s.passed) {
+        if (s.was[i] === s.on) continue;
+        if (s.on && count >= t.files[1]) { s.full = true; continue; }
+        if (s.on) count++;
+        s.next.set(i, s.on);
+      }
+      s.rows.forEach((row, i) => {
+        const el = box(row), want = s.next.has(i) ? s.on : s.was[i];
+        if (el && el.checked !== want) el.checked = want;
+        row.classList.toggle('lp-vt-swept', s.passed.includes(i));
+      });
+    }
+    function sweepStop(commit) {
+      const s = sweep; sweep = null;
+      if (!s) return;
+      s.list.classList.remove('lp-vt-sweeping');
+      s.rows.forEach(row => row.classList.remove('lp-vt-swept'));
+      const live = commit && s.token === seq && data && d.open && !sending;
+      // 作废：所有行回到按下时的样子
+      if (!live) { s.rows.forEach((row, i) => { const el = box(row); if (el) el.checked = s.was[i]; }); return; }
+      let n = 0;
+      for (const i of s.passed) {
+        if (!s.next?.has(i)) continue;
+        const el = box(s.rows[i]), f = data.videos[Number(el.dataset.index)];
+        if (f && mark(f, s.on)) n++; else el.checked = s.was[i];
+      }
+      if (!n && !s.full) return;
+      selected();
+      status((n ? `这一划${s.on ? '选上' : '取消'}了 ${n} 段。` : '') + (s.full ? '一次最多选 ' + t.files[1] + ' 段。' : ''));
+    }
+    d.addEventListener('touchstart', e => {
+      if (sweep) return sweepStop(false); // 又按下一根手指：这一划作废
+      if (!multi || !data || sending || (e.touches?.length || 0) > 1 || !document.documentElement.classList.contains('lp-narrow')) return;
+      const list = e.target.closest?.('.lp-vt-files'), row = list && e.target.closest('label'), el = row?.parentNode === list && box(row), p = e.touches?.[0];
+      if (!el || !p) return;
+      // 只认选框那一列：按在框上，或离这一行左边不到 44px（一个指头宽）
+      if (e.target !== el && p.clientX - row.getBoundingClientRect().left > 44) return;
+      const rows = [...list.querySelectorAll('label')].filter(r => !r.hidden && box(r));
+      sweep = { id: p.identifier, y: p.clientY, list, rows, from: rows.indexOf(row), on: el.checked, was: rows.map(r => box(r).checked),
+        passed: [], token: seq, moved: false, full: false };
+    }, { passive: true });
+    d.addEventListener('touchmove', e => {
+      const s = sweep, p = s && touchOf(e, s.id);
+      if (!p) return;
+      // 浏览器已经拿去滚动（事件不能拦了）：这一划不算
+      if (!e.cancelable) return sweepStop(false);
+      e.preventDefault(); // 划的时候列表不跟着滚
+      if (!s.moved) {
+        if (Math.abs(p.clientY - s.y) < 10) return; // 手指轻微抖动仍算点一下
+        s.moved = true;
+        s.list.classList.add('lp-vt-sweeping');
+      }
+      // 手指移出列表也只算到列表边上那一行（看不见的行不碰）
+      const r = s.list.getBoundingClientRect(), y = Math.min(Math.max(p.clientY, r.top + 1), r.bottom - 1);
+      const at = s.rows.findIndex(row => { const b = row.getBoundingClientRect(); return y >= b.top && y < b.bottom; });
+      if (at < 0) return; // 落在行缝里，保持上一次
+      // 起点到手指之间的行都算经过（划得快时会跳行），离开范围的退出，新经过的接在后面
+      const span = [];
+      for (let i = s.from; i !== at;) { i += at > s.from ? 1 : -1; span.push(i); }
+      s.passed = s.passed.filter(i => span.includes(i));
+      for (const i of span) if (!s.passed.includes(i)) s.passed.push(i);
+      s.full = false;
+      sweepPaint(s);
+    }, { passive: false });
+    const sweepEnd = e => {
+      const s = sweep;
+      if (!s || !touchOf(e, s.id)) return;
+      // 划过了就不再当成一次点击，免得起点那行被顺手勾掉；只点不划照常交给浏览器
+      if (s.moved && e.cancelable) e.preventDefault();
+      sweepStop(e.type === 'touchend' && s.moved);
+    };
+    d.addEventListener('touchend', sweepEnd);
+    d.addEventListener('touchcancel', sweepEnd);
+    d.onclose = () => { seq++; sweep = null; d.remove(); };
     d.showModal();
     // 随手关掉时「额外要求」留成草稿（文件夹和片单是读出来的，不算草稿）
     window.LPUX?.dlgDraft?.(d, 'tpl:' + t.id + ':' + (chosen?.id || ''), { closers: '[data-vt="close"],[data-vt="account"],[data-vt="update"]' });

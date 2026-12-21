@@ -129,6 +129,36 @@ test('VPS 切换旧检查点按当轮补丁重算风险，MCP 批不了软链轮
   assert.equal(fs.readFileSync(path.join(cwd, 'text'), 'utf8'), 'after\n');
 });
 
+test('MCP 代批：新装默认关，改默认前已有派单记录的照旧开，配置里定下的不动，读坏的配置不覆盖', async (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'vpsc-mcp-default-'));
+  t.after(() => fs.promises.rm(root, { recursive: true, force: true, maxRetries: 3 }));
+  const start = (name, files = {}) => {
+    const dir = path.join(root, name), store = path.join(dir, 'flow');
+    fs.mkdirSync(store, { recursive: true });
+    for (const [f, text] of Object.entries(files)) fs.writeFileSync(path.join(store, f), text);
+    const api = flow({ HOME: dir, CONF_DIR: dir }, { noTimers: true });
+    const cfgFile = path.join(store, 'config.json'), cfgText = () => fs.readFileSync(cfgFile, 'utf8');
+    return { api, cfgFile, cfgText, cfg: () => JSON.parse(cfgText()) };
+  };
+  const status = async api => (await api.handle('/flow/status', 'GET', new URLSearchParams(), () => ({}), 'console'))[1].mcpApprove;
+  const fresh = start('fresh');
+  assert.equal(await status(fresh.api), false);
+  assert.equal(fs.existsSync(fresh.cfgFile), false, '光开机不动配置');
+  assert.equal(fresh.api._t.saveNow(), true);
+  assert.deepEqual(fresh.cfg(), { mcpApprove: false }, '第一次落派单记录前写定，往后有了记录也不会被当成老装');
+  const freshCfg = start('fresh-cfg', { 'config.json': JSON.stringify({ retries: 3 }) });
+  assert.equal(freshCfg.api._t.saveNow(), true);
+  assert.deepEqual(freshCfg.cfg(), { retries: 3, mcpApprove: false });
+  const legacy = start('legacy', { 'jobs.json': '[]', 'config.json': JSON.stringify({ retries: 2 }) });
+  assert.equal(await status(legacy.api), true);
+  assert.deepEqual(legacy.cfg(), { retries: 2, mcpApprove: true }, '只补这一项，别的配置原样');
+  const off = start('off', { 'jobs.json': '[]', 'config.json': JSON.stringify({ mcpApprove: false }) });
+  assert.equal(await status(off.api), false);
+  const bad = start('bad', { 'jobs.json': '[]', 'config.json': '{坏了' });
+  assert.equal(await status(bad.api), true);
+  assert.equal(bad.cfgText(), '{坏了', '读不懂的配置不能被启动时覆盖');
+});
+
 test('派单身份不能改目录验收和批准开关；低风险单可经 MCP 批准，开关关掉后只认窗口', async (t) => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'vpsc-roles-'));
   t.after(() => fs.promises.rm(dir, { recursive: true, force: true, maxRetries: 3 }));
@@ -159,7 +189,7 @@ test('派单身份不能改目录验收和批准开关；低风险单可经 MCP 
   }
   assert.deepEqual(api._t.jobs()[1], temp, '拒绝请求不能把任务标为用户已处理');
   assert.deepEqual(cfgFile().verify, { [cwd]: base.verify });
-  // 开关默认开（用户临时授权）：低风险单过得了权限这一关（这里没有真补丁，后面读补丁失败，但不是 403）
+  // 已有派单记录的老装默认开：低风险单过得了权限这一关（这里没有真补丁，后面读补丁失败，但不是 403）
   assert.notEqual((await post('action', { action: 'approve', id: low.id, sha256: low.sha256 }, 'mcp'))[0], 403);
   assert.equal((await post('runs', { action: 'continue', id: 'r1' }, 'mcp'))[0], 200);
   // 收回：控制台一处关掉，之后 MCP 批准和流程继续都 403
@@ -327,7 +357,8 @@ test('完整补丁、批准来源和审查流程', { skip: noSandbox() }, async 
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
   const conf = path.join(dir, 'conf'), store = path.join(conf, 'flow');
   fs.mkdirSync(store, { recursive: true });
-  fs.writeFileSync(path.join(store, 'config.json'), JSON.stringify({ protectedPaths: ['custom/'] }));
+  // 新装默认不让 Claude 代批（#5）；这里测的是代批打开时各种拦截，显式打开
+  fs.writeFileSync(path.join(store, 'config.json'), JSON.stringify({ protectedPaths: ['custom/'], mcpApprove: true }));
   const bin = path.join(dir, '.local/bin');
   fs.mkdirSync(bin, { recursive: true });
   // 审批测试只做本地编辑。在写单和只读审查中都核对断网执行者的边界。
@@ -485,6 +516,7 @@ test('L1-03 pipes 委托携带 via 且 agy 流程 continue 拦截对 pipes / 缺
     { id: 'r-agy-page', status: 'waiting', via: '反重力', steps: [{ type: 'job', job: { executor: 'agy' } }, { type: 'confirm' }], i: 2, wait: { kind: 'confirm' } },
   ];
   fs.writeFileSync(path.join(store, 'runs.json'), JSON.stringify(runs));
+  fs.writeFileSync(path.join(store, 'config.json'), JSON.stringify({ mcpApprove: true })); // 这里测的是代批打开后的拦截
   const api = flow({ HOME: cwd, CONF_DIR: dir }, { noTimers: true });
   const sign = testWindow(dir);
   const { createRegistry } = require('../actions.js');

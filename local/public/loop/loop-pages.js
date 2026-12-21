@@ -809,12 +809,13 @@
             ${p.trusted ? `<span class="lps-row">此文件夹和子项目已允许直接开跑<button type="button" class="btn sm" data-lps="untrust" data-project="${esc(p.id)}" data-path="${esc(p.path)}" aria-label="让 ${esc(p.label || p.id)} 改回每单都问"${P.busy ? ' disabled' : ''}>改回每单都问</button></span>` : ''}
             <button class="btn sm ghost" data-lps="proj-del" data-i="${i}" aria-label="移除项目 ${esc(p.label || p.id)}">移除</button></div>`).join('') : '<div class="lps-li muted">还没有常用文件夹：把平时要处理的文件夹加进来，下次就能直接选。</div>'}</div>
           <button class="btn sm" data-lps="proj-add">${I.plus}添加项目文件夹</button></div>
-        <div class="lps-field"><label class="lps-lab" for="lps-conc">同时最多跑几单</label>
+        <div class="lps-field">${withDot('conc', '<label class="lps-lab" for="lps-conc">同时最多跑几单</label>')}
           <select id="lps-conc" class="lps-sel" data-lps-change="conc">${[0, ...Array.from({ length: st.maxRun || 4 }, (_, i) => i + 1)].map((n) => `<option value="${n}"${n === (c.concurrency || 0) ? ' selected' : ''}>${n ? n : '自动' + (st.autoCap ? `（这台电脑最多 ${st.autoCap} 单）` : '')}</option>`).join('')}</select>
           ${st.effective && typeof runEffText === 'function' ? `<span class="muted">${esc(runEffText(st.effective))}</span>` : ''}</div>
         ${c.concurrency ? `<label class="lps-field"><span>按空闲内存 / CPU 少接单（选「自动」时一直开着；按量 API 各家都满时先不领这类单这一条一直开着）</span><input type="checkbox" data-lps-change="res"${c.autoResources === true ? ' checked' : ''}></label>` : ''}
         ${st.platform === 'win32' ? awakeRow(c, st) : ''}
-        <label class="lps-field"><span>北京时间 2–7 点空闲时巡检项目</span><input type="checkbox" data-lps-change="patrol"${P.patrol ? ' checked' : ''}${typeof P.patrol === 'boolean' ? '' : ' disabled'}></label>
+        ${withDot('patrol', `<label class="lps-field"><span>北京时间 2–7 点空闲时巡检项目</span><input type="checkbox" data-lps-change="patrol"${P.patrol ? ' checked' : ''}${typeof P.patrol === 'boolean' ? '' : ' disabled'}></label>`)}
+        ${withDot('mcp-approve', `<label class="lps-field"><span>让主控 Claude 代批低风险单（不经你看就合进文件夹；碰到风险表的仍要你在窗口批）</span><input type="checkbox" data-lps-change="mcp-approve"${P.mcpApprove ? ' checked' : ''}${typeof P.mcpApprove === 'boolean' ? '' : ' disabled'}></label>`)}
         <div class="lps-field lps-row">${c.enabled ? '' : '<button class="btn primary sm" data-lps="node-enable">让这台电脑干活</button>'}
           <button class="btn sm ghost" data-lps="node-more" title="执行者程序路径、验收命令、执行者隔离、远程执行节点">更多节点设置</button></div>
         <p class="lps-note" role="status">${esc(P.note)}</p></div>`;
@@ -829,14 +830,14 @@
     const html = `<div class="lpx lps"><h1>设置</h1>
       <div class="lps-grp-h">常用</div>
       <section class="lps-sec"><div class="lps-l"><h2>这台电脑</h2><p>任务在这台电脑上跑，用的是你已经装好、自己登录的官方 Claude / Codex 等程序。</p>${nodeLab}</div>${node}</section>
-      <section class="lps-sec"><div class="lps-l"><h2>外观</h2><p>默认跟着系统的深浅色走；工作流各页一起换。</p></div>
+      <section class="lps-sec"><div class="lps-l">${withDot('theme', '<h2>外观</h2>')}<p>默认跟着系统的深浅色走；工作流各页一起换。</p></div>
         <div class="lps-panel"><div class="lp-seg" role="group" aria-label="深浅色">${seg}</div></div></section>
-      <section class="lps-sec"><div class="lps-l"><h2>输入</h2><p>用中文输入法常按回车选词的，选 Ctrl+Enter 发送更不容易误发半句。</p></div>
+      <section class="lps-sec"><div class="lps-l">${withDot('sendkey', '<h2>输入</h2>')}<p>用中文输入法常按回车选词的，选 Ctrl+Enter 发送更不容易误发半句。</p></div>
         <div class="lps-panel"><div class="lp-seg" role="group" aria-label="发送方式">${[['enter', 'Enter 发送'], ['ctrl', 'Ctrl+Enter 发送']].map(([t, n]) => `<button data-lps="sendkey" data-t="${t}" aria-pressed="${(get('lp.sendKey', 'enter') === 'ctrl' ? 'ctrl' : 'enter') === t}">${n}</button>`).join('')}</div>
           <div class="lps-field lps-row"><button type="button" class="btn sm ghost" data-lps="keys">查看全部快捷键</button><span class="muted">也可以按 Ctrl+/</span></div></div></section>
       ${window.lpNotify && !window.LoopPhone ? `<section class="lps-sec" id="lps-notify"><div class="lps-l"><h2>通知</h2><p>窗口在前台时右下角轻轻提示一下；在后台时发系统通知。正开着看的那一单不提醒。</p></div>
         <div class="lps-panel">${[['done', '单子做完了（含没做成、冲突）'], ['wait', '有事等你确认（批准、登录、选择等）'], ['sound', '提醒时响一声']].map(([k, n]) =>
-          `<label class="lps-field"><span>${n}</span><input type="checkbox" data-lps-change="ntf" data-k="${k}"${lpNotify.pref(k) ? ' checked' : ''}></label>`).join('')}
+          withDot('ntf-' + k, `<label class="lps-field"><span>${n}</span><input type="checkbox" data-lps-change="ntf" data-k="${k}"${lpNotify.pref(k) ? ' checked' : ''}></label>`)).join('')}
           <div class="lps-field lps-row"><button type="button" class="btn sm ghost" data-lps="ntf-test">发一条试试</button></div></div></section>` : ''}
       ${window.LoopPhone ? '' : `<section class="lps-sec"><div class="lps-l"><h2>选模型建议</h2><p>用自家考题比一比模型。只有点同意才会改选模型表。</p></div>
         <div class="lps-panel" id="lps-exam"></div></section>`}
@@ -898,13 +899,13 @@
   function awakeRow(c, st) {
     const on = c.preventIdleSleep !== false, s = window.LPUX.awakeState(on, (st.running || []).length);
     const A = typeof NODE_AWAKE === 'object' ? NODE_AWAKE : { title: '跑单时不让电脑空闲睡着', note: '' };
-    return `<div class="lps-field lps-awake"><label><span>${esc(A.title)}</span><span class="lp-pill ${s.cls}" role="status">${esc(s.text)}</span><input type="checkbox" data-lps-change="awake"${on ? ' checked' : ''}></label>${A.note ? `<p class="lps-awake-n">${esc(A.note)}</p>` : ''}</div>`;
+    return `<div class="lps-field lps-awake">${withDot('awake', `<label><span>${esc(A.title)}</span><span class="lp-pill ${s.cls}" role="status">${esc(s.text)}</span><input type="checkbox" data-lps-change="awake"${on ? ' checked' : ''}></label>`, true)}${A.note ? `<p class="lps-awake-n">${esc(A.note)}</p>` : ''}</div>`;
   }
   // 轻量文本模型开关：存取走 gateway.js（change 监听认 lps-textmodel，存完由 GW.paint 重画）
   function textRow() {
     const r = typeof GW === 'object' ? GW.run : null;
     if (!r || r.textModel === undefined) return '';
-    return `<div class="lps-field"><div class="lps-list"><div class="lps-li"><span class="lps-pn">自动起标题和提交说明</span><span class="muted" title="${esc(typeof GW_TEXT_NOTE === 'string' ? GW_TEXT_NOTE : '')}">没写时用便宜模型起一句，不发改动内容</span>
+    return `<div class="lps-field"><div class="lps-list"><div class="lps-li"><span class="lps-pn">自动起标题和提交说明</span>${dot('textmodel')}<span class="muted" title="${esc(typeof GW_TEXT_NOTE === 'string' ? GW_TEXT_NOTE : '')}">没写时用便宜模型起一句，不发改动内容</span>
       <label class="sw"><input type="checkbox" id="lps-textmodel"${r.textModel !== 'off' ? ' checked' : ''} aria-label="自动起任务标题和提交说明"><i></i></label></div></div></div>`;
   }
   const PICK = [['codex', 'Codex'], ['claude', 'Claude'], ['agy', '反重力']];
@@ -913,9 +914,78 @@
     if (P.pick.failed) return `<div class="lps-li bad">读取失败：${esc(P.pick.failed)}</div>`;
     return PICK.map(([t, n]) => {
       const s = P.pick[t] || {};
-      return `<div class="lps-li"><span class="lps-pn">${n}</span><span class="muted">${s.on ? '按额度挑' : `固定用 <span class="mono">${esc(s.current || 'default')}</span>`}</span>
+      return `<div class="lps-li"><span class="lps-pn">${n}</span>${dot('pick-' + t)}<span class="muted">${s.on ? '按额度挑' : `固定用 <span class="mono">${esc(s.current || 'default')}</span>`}</span>
         <label class="sw"><input type="checkbox" id="lps-pick-${t}" data-lps-change="pick" data-t="${t}"${s.on ? ' checked' : ''} aria-label="${n} 按额度自动挑号"><i></i></label></div>`;
     }).join('');
+  }
+  // ---- 第 2 批 A2：改过默认值的设置项，名字旁亮一个小圆点；悬停 / 聚焦变「恢复默认」，点了只恢复这一项 ----
+  // 接口不给默认值，默认值照服务端写在这张表里（remote/test/loop-polish2-a2-ui.test.js 逐项核对和服务端、本机存储的默认一致）。
+  // 只列有明确默认值的项。不列：密钥、账号、云端地址和代理出口这类敏感项；项目列表；「按空闲内存 / CPU 少接单」（默认随电脑有没有人看着而变）。
+  // 手机上不出圆点：没有悬停，6px 的点一碰就恢复太容易误触。
+  const NOTIFY_DEF = { done: true, wait: true, sound: false };
+  const flowCfg = body => vps('/flow/config', { method: 'POST', body });
+  const nodeReset = patch => saveNode(() => patch).then(ok => { if (!ok) throw Error(P.note || '没保存上'); });
+  function relayReset(kind, on) {
+    const busy = kind === 'push' ? 'pushBusy' : 'directBusy', field = kind === 'push' ? 'pushOn' : 'directOn';
+    if (P[busy]) throw Error('上一次更改还在保存，稍等再试');
+    P[busy] = true;
+    return vps('/flow/relay', { method: 'POST', body: { action: kind, on } }).then(r => {
+      if (r?.[field] !== on) throw Error('没能确认已改好，请刷新后再试');
+      P.relaySeq++; P.relay = { ...P.relay, ...r };
+    }).finally(() => { P[busy] = false; });
+  }
+  const RESET = {
+    conc: { name: '同时最多跑几单', text: '自动', def: 0, now: () => (P.st?.config ? P.st.config.concurrency || 0 : undefined),
+      save: () => nodeReset({ concurrency: 0 }), ctl: '#lps-conc' },
+    awake: { name: () => (typeof NODE_AWAKE === 'object' && NODE_AWAKE.title) || '跑单时不让电脑空闲睡着', text: '开', def: true,
+      now: () => (P.st?.config ? P.st.config.preventIdleSleep !== false : undefined), save: () => nodeReset({ preventIdleSleep: true }), ctl: '[data-lps-change="awake"]' },
+    patrol: { name: '空闲时巡检项目', text: '关', def: false, now: () => P.patrol,
+      save: () => flowCfg({ patrol_enabled: false }).then(() => { P.patrol = false; }), ctl: '[data-lps-change="patrol"]' },
+    'mcp-approve': { name: '让主控 Claude 代批低风险单', text: '关', def: false, now: () => P.mcpApprove,
+      save: () => flowCfg({ mcp_approve: false }).then(() => { P.mcpApprove = false; }), ctl: '[data-lps-change="mcp-approve"]' },
+    textmodel: { name: '自动起标题和提交说明', text: '开', def: 'auto', now: () => (typeof GW === 'object' ? GW.run?.textModel : undefined),
+      save: async () => { await flowCfg({ textModel: 'auto' }); GW.run = await vps('/flow/config'); }, ctl: '#lps-textmodel' },
+    'phone-push': { name: '手机提醒', text: '开', def: true, now: () => P.relay?.pushOn, save: () => relayReset('push', true), ctl: '[data-lps-change="phone-push"]' },
+    'phone-direct': { name: '家里直连', text: '关', def: false, now: () => P.relay?.directOn, save: () => relayReset('direct', false), ctl: '[data-lps-change="phone-direct"]' },
+    theme: { name: '深浅色', text: '跟随系统', def: '', now: () => (typeof lpThemeMode === 'function' ? lpThemeMode() : undefined),
+      save: () => lpSetTheme(''), ctl: '[data-lps="theme"][data-t=""]' },
+    sendkey: { name: '发送方式', text: 'Enter 发送', def: 'enter', now: () => (get('lp.sendKey', 'enter') === 'ctrl' ? 'ctrl' : 'enter'),
+      save: () => { put('lp.sendKey', 'enter'); window.LPT?.repaint?.(); }, ctl: '[data-lps="sendkey"][data-t="enter"]' },
+  };
+  for (const [t, n] of PICK) RESET['pick-' + t] = { name: n + ' 按额度自动挑号', text: '按额度挑', def: true,
+    now: () => (P.pick && !P.pick.failed ? P.pick[t]?.on : undefined), ctl: '#lps-pick-' + t,
+    save: () => vps('/flow/acct-pick', { method: 'POST', body: { tool: t, on: true } }).then(r => { P.pick = r; dispatchEvent(new Event('lp:acct')); }) };
+  for (const [k, n] of [['done', '做完了提醒'], ['wait', '等你确认提醒'], ['sound', '提醒时响一声']]) RESET['ntf-' + k] = { name: n, text: NOTIFY_DEF[k] ? '开' : '关', def: NOTIFY_DEF[k],
+    now: () => window.lpNotify?.pref(k), ctl: `[data-lps-change="ntf"][data-k="${k}"]`,
+    save: () => { lpNotify.setPref(k, NOTIFY_DEF[k]); if (NOTIFY_DEF[k] && k !== 'sound') lpNotify.ask(); } };
+  const resetName = r => (typeof r.name === 'function' ? r.name() : r.name);
+  P.resetting = new Set();
+  // 圆点本身是按钮：读屏读「改过默认值，恢复默认」，Tab 能到，回车 / 空格就恢复。保存中只标 aria-busy，不禁用（禁用会把焦点丢到页面最外层）。
+  function dot(key) {
+    const r = RESET[key];
+    if (!r || window.LoopPhone) return '';
+    const now = r.now();
+    if (now === undefined || now === null || now === r.def) return '';
+    const name = esc(resetName(r));
+    return `<button type="button" class="lps-dot" data-lps="reset" data-k="${key}" title="恢复默认（${esc(r.text)}）" aria-label="${name}：改过默认值，点了恢复默认（${esc(r.text)}）"${P.resetting.has(key) ? ' aria-busy="true"' : ''}><span>恢复默认</span></button>`;
+  }
+  // 标题是 <label> 或标题行时，圆点放在它外面、紧挨着：放进 label 里会把「恢复默认」念进开关的名字
+  function withDot(key, html, before = false) {
+    const d = dot(key);
+    return d ? `<div class="lps-dotw">${before ? d + html : html + d}</div>` : html;
+  }
+  async function resetOne(b) {
+    const key = b.dataset.k, r = RESET[key];
+    if (!r || P.resetting.has(key)) return;
+    if (r.now() === r.def) { setPaint(); return; }
+    P.resetting.add(key); setPaint();
+    let why = '';
+    try { await r.save(); } catch (e) { why = err(e); } finally { P.resetting.delete(key); }
+    setPaint();
+    const name = resetName(r);
+    if (r.now() !== r.def) { toast(`「${name}」没恢复成默认${why ? '：' + why : ''}。圆点先留着，稍后再点一次。`, 'err'); return; }
+    toast(`已恢复默认：${name}（${r.text}）`, 'ok');
+    document.getElementById('page-settings')?.querySelector(r.ctl)?.focus({ preventScroll: true });
   }
   function coolRows() {
     const list = [...A.cool.values()].filter((c) => /^(codex|claude|agy):/.test(c.key));
@@ -1032,12 +1102,12 @@
         ${r.phones?.length >= 3 ? '<p class="lpa-note">已经配对了 3 台手机。要换手机，请先吊销一台不用的。</p>' : ''}
         <div class="lps-field lps-row"><button class="btn primary sm" data-lps="relay-pair" data-app="1"${r.phones && r.phones.length >= 3 ? ' disabled title="最多 3 台，先吊销一台"' : ''}>用回环 App 扫码</button><button class="btn sm" data-lps="relay-pair"${r.phones && r.phones.length >= 3 ? ' disabled title="最多 3 台，先吊销一台"' : ''}>用手机扫码</button><button class="btn sm ghost" data-lps="relay-refresh">刷新</button></div>
         ${r.phones?.some(p => !p.app) ? '<p class="lpa-note">标着「浏览器」的手机只能看单子、批 test / build 这类检查。以前用 App 配过的，要在手机上批准，请吊销后点「用回环 App 扫码」重新配一次。</p>' : ''}
-        ${typeof r.directOn === 'boolean' ? `<div class="lps-field"><div class="lps-li"><span class="lps-pn">家里直连</span>
+        ${typeof r.directOn === 'boolean' ? `<div class="lps-field"><div class="lps-li"><span class="lps-pn">家里直连</span>${dot('phone-direct')}
           <label class="sw"><input type="checkbox" data-lps-change="phone-direct" aria-label="家里直连"${r.directOn ? ' checked' : ''}${P.directBusy ? ' disabled' : ''}><i></i></label></div>
           <p class="lpa-note">开启后会在局域网开放端口 ${esc(r.directPort)}，Windows 可能弹出防火墙提示，请只在可信网络允许。电脑需要联网核对配对状态。</p>
           <p class="lpa-note">请用安卓 App 扫码配对，并允许访问本地网络。App 优先走局域网，其次走 Tailscale，连不上自动走云端中转。网页版只走云端。</p>
           ${r.directOn && !r.directReady ? '<p class="lpa-note bad" role="status">暂时没有可用的直连地址，请检查网络或端口占用。电脑会自动重试。</p>' : ''}</div>` : ''}
-        ${typeof r.pushOn === 'boolean' ? `<div class="lps-field"><div class="lps-li"><span class="lps-pn">手机提醒</span>
+        ${typeof r.pushOn === 'boolean' ? `<div class="lps-field"><div class="lps-li"><span class="lps-pn">手机提醒</span>${dot('phone-push')}
           <label class="sw"><input type="checkbox" data-lps-change="phone-push" aria-label="手机提醒"${r.pushOn ? ' checked' : ''}${P.pushBusy ? ' disabled' : ''}><i></i></label></div>
           <p class="lpa-note">有单等你处理、做完或出错时，只发送类别和数量。还要在手机上点「开启提醒」。</p></div>` : ''}`;
     }
@@ -1204,7 +1274,7 @@
     });
     display(api('/api/hello').catch(() => null), hello => { if (hello) P.ver = hello.version || ''; });
     display(vps('/flow/status').catch(() => null), fl => {
-      if (fl) { P.patrol = fl.patrolEnabled; A.cool = new Map((fl.cooling || []).map(c => [c.key, c])); }
+      if (fl) { P.patrol = fl.patrolEnabled; P.mcpApprove = fl.mcpApprove; A.cool = new Map((fl.cooling || []).map(c => [c.key, c])); }
     });
     if (picking()) display(vps('/flow/acct-pick').catch(e => ({ failed: err(e) })), pk => { P.pick = pk; });
     if (typeof gwLoopLoad === 'function') display(gwLoopLoad(), () => {});
@@ -1257,6 +1327,7 @@
   }
   const SET = {
     retry: settings,
+    reset: resetOne,
     untrust: b => changeNode(async () => {
       const { project, path } = b.dataset;
       const latest = await nodeApi();
@@ -1393,6 +1464,13 @@
       vps('/flow/config', { method: 'POST', body: { patrol_enabled: patrol.checked } })
         .then(() => { P.patrol = patrol.checked; }).catch(x => { patrol.checked = !patrol.checked; toast(err(x), 'err'); })
         .finally(() => { patrol.disabled = false; setPaint(); });
+    }
+    const mcpOk = e.target.closest('#page-settings [data-lps-change="mcp-approve"]');
+    if (mcpOk) {
+      mcpOk.disabled = true;
+      vps('/flow/config', { method: 'POST', body: { mcp_approve: mcpOk.checked } })
+        .then(() => { P.mcpApprove = mcpOk.checked; }).catch(x => { mcpOk.checked = !mcpOk.checked; toast(err(x), 'err'); })
+        .finally(() => { mcpOk.disabled = false; setPaint(); });
     }
     const pk = e.target.closest('#page-settings [data-lps-change="pick"]');
     if (pk) {

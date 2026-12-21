@@ -275,10 +275,26 @@ const procCpu = require('./proc-cpu.js');
   })();
   let jobs = [];
   const cachedBase = verifyMod.baseCache();
-  let cfg = { localExec: !localControl, defaultNode: 'local-pc', verify: {}, verifyFirst: true, retries: 1, isolation: 'required', mcpApprove: true }; // mcpApprove：Claude 经工作流桥批准低风险单 / 让流程继续（用户临时授权，收回时在控制台关掉这一处）
+  let cfg = { localExec: !localControl, defaultNode: 'local-pc', verify: {}, verifyFirst: true, retries: 1, isolation: 'required', mcpApprove: false }; // mcpApprove：Claude 经工作流桥批准低风险单 / 让流程继续；新装默认关，设置页能开
   let saveT = null;
   platform.privateDir(DIR);
-  try { cfg = { ...cfg, ...JSON.parse(fs.readFileSync(CFG_FILE, 'utf8')) }; } catch { /* 第一次 */ }
+  let fileCfg = null, cfgMissing = false;
+  try { fileCfg = JSON.parse(fs.readFileSync(CFG_FILE, 'utf8')); cfg = { ...cfg, ...fileCfg }; } catch (e) { cfgMissing = e.code === 'ENOENT'; /* 第一次 */ }
+  // 代批默认改关之前装的（已有派单记录）照旧开着。定下来就写进配置，往后不再按记录猜：
+  // 老装开机就写；新装等第一次落派单记录前再写（pinMcpDefault），光开机不动配置。读坏的配置不覆盖。
+  const plainCfg = (o) => o && typeof o === 'object' && !Array.isArray(o);
+  let mcpUndecided = false;
+  if (typeof fileCfg?.mcpApprove !== 'boolean') {
+    cfg.mcpApprove = fs.existsSync(JOBS_FILE);
+    if (!cfg.mcpApprove) mcpUndecided = true;
+    else if (cfgMissing || plainCfg(fileCfg)) writeJson(CFG_FILE, { ...(plainCfg(fileCfg) && fileCfg), mcpApprove: true }, 2); // 写不进去下次启动再定
+  }
+  function pinMcpDefault() {
+    let cur = null;
+    try { cur = JSON.parse(fs.readFileSync(CFG_FILE, 'utf8')); } catch (e) { if (e.code !== 'ENOENT') return; }
+    if (cur !== null && !plainCfg(cur)) return;
+    if (typeof cur?.mcpApprove === 'boolean' || writeJson(CFG_FILE, { ...cur, mcpApprove: false }, 2)) mcpUndecided = false;
+  }
   if (localControl) Object.assign(cfg, { localExec: false, defaultNode: 'local-pc' });
   const additionalAgents = require('./acp-client.js').configuredAgents(cfg, features.acpAgents || cfg.features?.acpAgents === true);
   const nodeOnly = cfg.localExec === false;
@@ -605,6 +621,7 @@ const procCpu = require('./proc-cpu.js');
     clearTimeout(saveT);
     const kept = keepList(jobs);
     const keep = kept.map((j) => { const { proc, out, curPrompt, ...rest } = j; return { ...rest, answer: j.role === 'impact' && !TERMINAL.has(j.status) ? '' : j.answer || (out ? answer(j) : '') }; });
+    if (mcpUndecided) pinMcpDefault(); // 先定下代批默认关，再有派单记录，免得下次开机被当成老装
     const saved = writeJson(JOBS_FILE, keep);
     if (saved) {
       pruneArtifacts(nowMs(), kept);

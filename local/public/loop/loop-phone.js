@@ -38,6 +38,7 @@
   function syncPageChange() {
     const cur = pageKey();
     if (ST.lastPage && cur !== ST.lastPage) {
+      fanClose(false); // 第 2 批 B4：换页就收起「+」大按钮
       if (ST.sheet && !ST.sheet.closed) ST.sheet.close({ restoreFocus: false });
       if (ST.cardSlideId) ST.cardSlideId = '';
     }
@@ -159,6 +160,7 @@
     // 只在键盘刚弹起或高度变了时卷一次；iOS 平移可见区（scroll）不算，免得和手指拖动抢
     if (open && (!wasOpen || gap !== ST.kbdGap)) queueKeepComposer();
     ST.kbdGap = open ? gap : 0;
+    if (fanOpen()) fanFit(FAN.el, FAN.el.parentElement); // 键盘起落：「+」大按钮重新量上下哪边放得下
   }
 
   // 新任务页（F20①）：输入框在滚动列中间，iOS 只把光标卷进可见区，下面的发送键和「项目 / 权限 / 模型」那行常被键盘挡住。
@@ -548,6 +550,7 @@
   }
 
   function sheet(opts = {}) {
+    fanClose(false); // 第 2 批 B4：底部抽屉要出来时，「+」大按钮先让开
     if (ST.sheet && !ST.sheet.closed) ST.sheet.close({ restoreFocus: false });
     const seq = ++ST.sheetSeq;
     const titleId = `lp-sheet-title-${seq}`;
@@ -1441,8 +1444,11 @@
     syncViewport();
     // 从窄屏拉宽到桌面（≥761px）：收起底部抽屉和卡片滑轨；如果正停在手机首屏，切回桌面默认页
     if (was && !ST.narrow) {
+      fanClose(false); // 第 2 批 B4：拉宽了，「+」回到电脑上的样子
       if (ST.sheet && !ST.sheet.closed) ST.sheet.close({ restoreFocus: false });
       ST.cardSlideId = '';
+      ptrReset(); // 拉到一半转成宽屏：收起手势和指示条，不发请求
+      ptrHide();
       if (window.LPT && LPT.mode === 'home') LPT.openNew();
     }
     if (was !== ST.narrow) {
@@ -1567,6 +1573,296 @@
     }
   }, true);
 
+  // ---- 下拉刷新（第 2 批 A4 / ML5）：手机首屏卡片流和单子进展页，已在顶部时往下拉，过了线松手才重新拉一次 ----
+  // 拉取复用现成的两条路，和首屏「刷新」按钮、切回前台补拉一样：loadFlow 拉任务列表（单子页顺带重读打开的这一单），
+  // fwLoad 拉「需要你处理」摘要。不另写请求。没过线松手、横着划、页面没在顶部，一概不管、不发请求。
+  const PTR_LINE = 56; // 指示条下移到这么多像素算「到位」（手指大约要拉 112px）
+  const PTR_MAX = 88; // 指示条最多下移这么多
+  const PTR_LIMIT_MS = 40e3; // 两次请求各自最多 15 秒，再留余量；超过就当失败收场，不让指示条一直挂着
+  const PTR = { touch: null, busy: false, el: null, hideTimer: 0, top: 0 };
+  const PTR_TEXT = { pull: '下拉刷新', ready: '松手刷新', busy: '正在刷新…', done: '已更新', fail: '没刷新成功' };
+
+  // 能接管下拉的滚动区：首屏卡片流；单子页的进展区（新任务首屏也带 lp-pad，不算）
+  function ptrScroller(target) {
+    if (!ST.narrow || typeof loadFlow !== 'function' || !target?.closest) return null;
+    if (target.closest('[data-lp-slide], .lp-sheet, dialog, textarea, input, select')) return null;
+    if (ST.slideDrag || (ST.sheet && !ST.sheet.closed) || root()?.classList?.contains('lp-open')) return null;
+    const mode = window.LPT ? LPT.mode : '';
+    if (mode === 'home') return target.closest('.lp-ph-scroll');
+    if (mode === 'task') return target.closest('.lp-pad:not(.lp-newpad)');
+    return null;
+  }
+
+  function ptrEl() {
+    if (PTR.el && PTR.el.isConnected) return PTR.el;
+    const el = document.createElement('div');
+    el.id = 'lp-ptr';
+    el.className = 'lp-ptr';
+    el.setAttribute('role', 'status');
+    el.hidden = true;
+    const ic = document.createElement('span');
+    ic.className = 'lp-ptr-ic';
+    ic.setAttribute('aria-hidden', 'true');
+    ic.textContent = '↓';
+    const tx = document.createElement('span');
+    tx.className = 'lp-ptr-t';
+    el.append(ic, tx);
+    document.body?.append?.(el);
+    PTR.el = el;
+    return el;
+  }
+
+  // state：pull / ready / busy / done / fail；y：指示条下移多少（拖动中跟手，不走过渡）
+  function ptrShow(state, y, dragging = false) {
+    const el = ptrEl();
+    clearTimeout(PTR.hideTimer);
+    PTR.hideTimer = 0;
+    el.dataset.state = state;
+    el.dataset.drag = dragging ? '1' : '';
+    el.style.setProperty?.('--lp-ptr-top', `${Math.round(PTR.top)}px`);
+    el.style.setProperty?.('--lp-ptr-y', `${Math.round(y)}px`);
+    const tx = el.querySelector?.('.lp-ptr-t');
+    if (tx && tx.textContent !== PTR_TEXT[state]) tx.textContent = PTR_TEXT[state];
+    el.hidden = false;
+  }
+
+  function ptrHide(delay = 0) {
+    clearTimeout(PTR.hideTimer);
+    PTR.hideTimer = 0;
+    const el = PTR.el;
+    if (!el) return;
+    if (!delay) { el.hidden = true; el.dataset.state = ''; return; }
+    PTR.hideTimer = setTimeout(() => { PTR.hideTimer = 0; if (!PTR.busy) { el.hidden = true; el.dataset.state = ''; } }, delay);
+  }
+
+  // 只认开始拉的那根手指；touchend 只看这次抬起的（changedTouches），别把还按着的手指当成松手
+  const ptrPoint = (list, id) => Array.from(list || []).find((t) => id === undefined || t.identifier === id) || null;
+
+  function ptrDetach() {
+    document.removeEventListener?.('touchmove', ptrMove);
+    document.removeEventListener?.('touchend', ptrEnd);
+    document.removeEventListener?.('touchcancel', ptrCancel);
+  }
+
+  // 收起手势（不发请求）。正在刷新的指示条留着，等刷新自己收场
+  function ptrReset() {
+    PTR.touch = null;
+    ptrDetach();
+    if (!PTR.busy) ptrHide();
+  }
+
+  function ptrStart(e) {
+    if (PTR.touch) ptrReset(); // 第二根手指，或上一次没收到松手：这一次都不接管
+    if (e.touches && e.touches.length > 1) return;
+    const sc = ptrScroller(e.target);
+    if (!sc || (sc.scrollTop || 0) > 0) return;
+    const p = ptrPoint(e.touches?.length ? e.touches : e.changedTouches);
+    if (!p) return;
+    const top = sc.getBoundingClientRect?.().top || 0;
+    PTR.touch = { id: p.identifier, x: p.clientX, y: p.clientY, sc, top, on: false, dist: 0 };
+    document.addEventListener('touchmove', ptrMove, { passive: false });
+    document.addEventListener('touchend', ptrEnd);
+    document.addEventListener('touchcancel', ptrCancel);
+  }
+
+  function ptrMove(e) {
+    const t = PTR.touch;
+    if (!t) return;
+    if (e.touches && e.touches.length > 1) { ptrReset(); return; } // 第二根手指上来（比如缩放）：放手不管
+    const p = ptrPoint(e.touches?.length ? e.touches : e.changedTouches, t.id);
+    if (!p) return;
+    const dx = p.clientX - t.x;
+    const dy = p.clientY - t.y;
+    if (!t.on) {
+      // 第一下就定方向：往上推、横着划、内容已经不在顶部，都还给浏览器正常滚动
+      if (dy <= 0 || Math.abs(dx) > dy || (t.sc.scrollTop || 0) > 0) { ptrReset(); return; }
+      t.on = true;
+      PTR.top = t.top;
+    }
+    // 接管后拦住浏览器自带的下拉刷新 / 回弹
+    if (e.cancelable !== false) e.preventDefault?.();
+    t.dist = Math.max(0, Math.min(PTR_MAX, dy * 0.5));
+    if (PTR.busy) { ptrShow('busy', Math.min(t.dist, PTR_LINE), true); return; }
+    if (t.dist < 4) { ptrHide(); return; }
+    ptrShow(t.dist >= PTR_LINE ? 'ready' : 'pull', t.dist, true);
+  }
+
+  function ptrEnd(e) {
+    const t = PTR.touch;
+    if (!t) return;
+    if (e?.changedTouches && !ptrPoint(e.changedTouches, t.id)) return; // 松开的是别的手指
+    const go = t.on && t.dist >= PTR_LINE && !PTR.busy;
+    PTR.touch = null;
+    ptrDetach();
+    if (PTR.busy) { ptrShow('busy', PTR_LINE); return; } // 正在刷新时再拉：不重复发请求
+    if (!go) { ptrHide(); return; } // 没拉到位：取消
+    ptrRefresh();
+  }
+
+  function ptrCancel() {
+    if (PTR.touch) ptrReset();
+  }
+
+  async function ptrRefresh() {
+    if (PTR.busy) return false;
+    PTR.busy = true;
+    ptrShow('busy', PTR_LINE);
+    let why = '';
+    let timer = 0;
+    try {
+      const jobs = [Promise.resolve(loadFlow())];
+      if (typeof fwLoad === 'function') jobs.push(Promise.resolve(fwLoad()));
+      const limit = new Promise((resolve) => { timer = setTimeout(() => resolve('timeout'), PTR_LIMIT_MS); });
+      const res = await Promise.race([Promise.allSettled(jobs), limit]);
+      if (res === 'timeout') why = '等太久没有回应';
+      else if (typeof FL === 'object' && FL && FL.loadError) why = String(FL.loadError);
+      else if (res.some((r) => r.status === 'rejected')) why = String(res.find((r) => r.status === 'rejected').reason?.message || '请求出错');
+    } catch (err) {
+      why = String(err?.message || err || '请求出错');
+    } finally {
+      clearTimeout(timer);
+      PTR.busy = false;
+    }
+    if (!ST.narrow) { ptrHide(); return !why; }
+    if (why) {
+      ptrShow('fail', PTR_LINE);
+      ptrHide(2000);
+      if (typeof toast === 'function') toast(`刷新失败：${why}`, 'err');
+      return false;
+    }
+    ptrShow('done', PTR_LINE);
+    ptrHide(700);
+    return true;
+  }
+
+  document.addEventListener('touchstart', ptrStart, { passive: true });
+
+  // ---- 第 2 批 B4（ML7）：手机输入框「+」在上方弹几个大按钮 ----
+  // 任务页、Code 页把这里现在能用的 3–4 个入口交进来（每一项的 act 就是原来那个入口，这里不另写一套），
+  // 这里只管弹出、收起和键盘：再点「+」、点空白、Esc、返回键都收起；换页、拉成宽屏、底部抽屉要出来时也顺手收掉。
+  // 只跟点按打交道，不挂 touchmove：不和底部抽屉下滑、下拉刷新、右滑批准抢手势。
+  const FAN = { el: null, btn: null, items: [] };
+  const fanOpen = () => Boolean(FAN.el && FAN.el.isConnected && !FAN.el.hidden);
+  function fanClose(focus) {
+    const el = FAN.el, btn = FAN.btn;
+    if (!el) return false;
+    FAN.el = null; FAN.btn = null; FAN.items = [];
+    el.remove?.();
+    btn?.setAttribute?.('aria-expanded', 'false');
+    if (focus && btn?.isConnected) btn.focus?.();
+    syncBack();
+    return true;
+  }
+  // 上方放不下（12-20 走查发现）：新任务页输入框在滚动列（lp-conv，overflow:auto）靠上，大按钮往上冒出滚动列的顶边会被裁掉，
+  // 头一排只露半截。量输入框到「最近那层会裁内容的祖先 / 可见区域」上下各有多少地方：
+  // 上面放得下照旧；放不下先藏说明小字变矮（data-fit="compact"）；还放不下而下面更宽，改往输入框下面弹（data-fit="below"，下面放得下就不藏字）。
+  // 只量布局（offsetHeight 不受出场位移影响），不靠 elementFromPoint。
+  function fanRoom(box) {
+    if (!box || typeof box.getBoundingClientRect !== 'function' || typeof getComputedStyle !== 'function') return null;
+    const vv = window.visualViewport;
+    let top = vv ? (vv.offsetTop || 0) : 0;
+    let bottom = top + (vv && typeof vv.height === 'number' ? vv.height : innerHeight);
+    for (let n = box.parentElement; n && n !== document.body && n !== document.documentElement; n = n.parentElement) {
+      const o = getComputedStyle(n).overflowY;
+      if (o && o !== 'visible') { const r = n.getBoundingClientRect(); top = Math.max(top, r.top); bottom = Math.min(bottom, r.bottom); break; }
+    }
+    const b = box.getBoundingClientRect();
+    return { above: b.top - 8 - top, below: bottom - b.bottom - 8 };
+  }
+  function fanFit(el, box) {
+    if (!el) return;
+    el.removeAttribute('data-fit');
+    const room = fanRoom(box), h = () => el.offsetHeight;
+    if (!room || typeof h() !== 'number' || h() <= room.above) return;
+    el.setAttribute('data-fit', 'compact');
+    if (h() <= room.above || room.below <= room.above) return;
+    el.setAttribute('data-fit', 'below');
+    if (h() > room.below) el.setAttribute('data-fit', 'below compact');
+  }
+  // 弹出来返回 true；不是窄屏、找不到输入框、没有能用的入口就返回 false，页面照原来的办法处理
+  function plusFan(btn, items) {
+    if (!btn || !ST.narrow) return false;
+    if (FAN.el && FAN.btn === btn && fanOpen()) { fanClose(true); return true; } // 再点一次「+」：收起
+    fanClose(false);
+    const list = (items || []).filter((it) => it && it.label && typeof it.act === 'function').slice(0, 4);
+    const box = btn.closest?.('.lp-box');
+    if (!list.length || !box) return false;
+    if (ST.sheet && !ST.sheet.closed) ST.sheet.close({ restoreFocus: false });
+    const el = document.createElement('div');
+    el.className = 'lp-fan';
+    el.setAttribute('id', 'lp-fan');
+    el.setAttribute('role', 'menu');
+    el.setAttribute('aria-label', '添加');
+    el.setAttribute('data-n', String(list.length));
+    list.forEach((it, i) => {
+      const b = document.createElement('button');
+      b.setAttribute('type', 'button');
+      b.className = 'lp-fan-i';
+      b.setAttribute('role', 'menuitem');
+      b.setAttribute('data-fan', String(i));
+      const ic = document.createElement('span');
+      ic.className = 'lp-fan-ic';
+      ic.setAttribute('aria-hidden', 'true');
+      if (it.ic) setHtml(ic, it.ic); // 页面自己的图标常量，不是用户内容
+      else ic.textContent = it.glyph || '';
+      const t = document.createElement('span');
+      t.className = 'lp-fan-t';
+      t.textContent = it.label;
+      b.append(ic, t);
+      if (it.sub) {
+        const s = document.createElement('small');
+        s.textContent = it.sub;
+        b.append(s);
+      }
+      el.append(b);
+    });
+    // 点了哪一项：先收起再走原入口；同一次点击里走，选文件框才弹得出来。
+    // 不再往外传：原入口可能当场弹出别的菜单，免得 Code 页「点外面就关」把它立刻关掉
+    el.addEventListener('click', (e) => {
+      const b = e.target?.closest?.('[data-fan]');
+      if (!b || FAN.el !== el) return;
+      e.preventDefault?.();
+      e.stopPropagation?.();
+      const it = FAN.items[Number(b.dataset.fan)];
+      fanClose(false);
+      it?.act();
+    });
+    // 出场：先带着起点样子（data-enter）挂上，量一下布局再摘掉，CSS 过渡就从起点走到位；减弱动效时 CSS 没有过渡，直接出现
+    el.setAttribute('data-enter', '');
+    box.append(el);
+    fanFit(el, box);
+    void el.offsetWidth;
+    el.removeAttribute('data-enter');
+    FAN.el = el; FAN.btn = btn; FAN.items = list;
+    btn.setAttribute('aria-haspopup', 'menu');
+    btn.setAttribute('aria-controls', 'lp-fan');
+    btn.setAttribute('aria-expanded', 'true');
+    el.querySelector('.lp-fan-i')?.focus?.({ preventScroll: true });
+    syncBack();
+    return true;
+  }
+  // 点空白收起（点「+」本身交给页面的点击，走上面的「再点一次收起」）
+  document.addEventListener('pointerdown', (e) => {
+    if (!FAN.el) return;
+    const t = e.target;
+    if (FAN.el.contains?.(t) || FAN.btn?.contains?.(t)) return;
+    fanClose(false);
+  }, true);
+  // 键盘：Esc 收起并回到「+」；↑↓←→ / Home / End 在几个按钮间走；Tab 收起，焦点从「+」照常往前 / 往后走
+  document.addEventListener('keydown', (e) => {
+    if (!FAN.el) return;
+    if (!fanOpen()) { fanClose(false); return; } // 输入框重画了，弹层跟着没了
+    if (e.defaultPrevented || e.isComposing || e.keyCode === 229) return;
+    if (e.key === 'Escape') { e.preventDefault(); e.stopPropagation(); fanClose(true); return; }
+    if (!FAN.el.contains(e.target)) return;
+    if (e.key === 'Tab') { fanClose(true); return; }
+    const L = [...FAN.el.querySelectorAll('.lp-fan-i')], i = L.indexOf(e.target), n = L.length;
+    const to = { ArrowDown: i + 1, ArrowRight: i + 1, ArrowUp: i - 1, ArrowLeft: i - 1, Home: 0, End: n - 1 }[e.key];
+    if (to === undefined || !n) return;
+    e.preventDefault(); e.stopPropagation();
+    L[(to + n) % n].focus();
+  }, true);
+
   // ---- 系统返回键（E2）：真手机上进了详情 / 抽屉 / 底部抽屉 / 弹窗就在历史里垫一层 ----
   // 返回键先关最上面那层、再回首屏，到了首屏再按才离开手机页。界面上自己关掉的，悄悄把垫的那层退掉，
   // 免得下一次返回「按了没反应」。只在手机壳里做，电脑窗口拖窄不碰浏览器历史。
@@ -1581,7 +1877,7 @@
   const codeChat = () => Boolean(root()?.dataset?.app === 'code' && window.lpCode?.narrowBack
     && document.getElementById?.('cm')?.dataset?.narrowView === 'chat');
   function hasLayer() {
-    return Boolean(openDialog() || (ST.sheet && !ST.sheet.closed) || root()?.classList?.contains('lp-open') || offHome() || codeChat());
+    return Boolean(fanOpen() || openDialog() || (ST.sheet && !ST.sheet.closed) || root()?.classList?.contains('lp-open') || offHome() || codeChat());
   }
   function syncBack() {
     const B = ST.back;
@@ -1595,6 +1891,7 @@
     }
   }
   function closeTopLayer() {
+    if (fanOpen()) { fanClose(true); return; } // 第 2 批 B4：「+」大按钮盖在最上面，先收它
     const dlg = openDialog();
     if (dlg) {
       // 和按 Esc 一样：弹窗自己拦了（比如有没存的内容）就不关
@@ -1670,6 +1967,8 @@
     codeDockHtml,
     sheet,
     sheetSnapState,
+    plusFan,
+    plusFanClose: fanClose,
     slider,
     slideHtml,
     slideLabel,

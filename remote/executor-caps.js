@@ -41,6 +41,7 @@ const defaults = {
     accounts: accounts('CLAUDE_CONFIG_DIR', platforms), credentialFiles: ['.credentials.json'],
     privacyEnv: { DISABLE_TELEMETRY: '1', DISABLE_ERROR_REPORTING: '1', DISABLE_BUG_COMMAND: '1' },
     settingsPrivacyFile: 'settings.json',
+    tierPolicy: { credentialFile: '.credentials.json', oauthKey: 'claudeAiOauth', subscriptionField: 'subscriptionType', rateLimitField: 'rateLimitTier' },
     tools: {
       order: 1,
       format: 'json',

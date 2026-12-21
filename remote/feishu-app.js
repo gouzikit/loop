@@ -10,7 +10,7 @@ const wsConnect = require('./ws-client.js');
 const { ymd } = require('./time.js');
 const BOARD_LIMIT = '今天的看板卡片已到上限，其余请到电脑看';
 const BOARD_STATUS = { triage: '待分拣', todo: '待办', doing: '进行中', review: '待审', blocked: '卡住', done: '完成', cancelled: '已取消' };
-const DAY = 86400e3, DESKTOP = '请到电脑控制台操作';
+const DAY = 86400e3, DESKTOP = '请到电脑控制台操作', EVENT_TRIES = 5;
 // 权限和订阅在飞书开放平台设置。两版窗口从这里取向导内容，收信也按这里的名称分发。
 const SETUP = {
   permissions: ['im:message', 'im:message:send_as_bot', 'im:message.p2p_msg:readonly'],
@@ -31,7 +31,7 @@ module.exports = function feishuApp({ CONF_DIR, flow, board, chat, events, fetch
   const file = path.join(CONF_DIR, 'feishu-app.json');
   const beats = require('./flow-beat.js')({ CONF_DIR });
   let cfg = readJson(file, {}) || {}, started = false, online = false, generation = 0, socket, retry, ping, poll;
-  let credentials = 0, attempt = 0, settings = {}, cached, loading, polling = false, chatQueue = Promise.resolve();
+  let credentials = 0, attempt = 0, settings = {}, cached, loading, polling = false, eventFails = {}, chatQueue = Promise.resolve();
   const configured = () => validCredentials(cfg.appId, cfg.secret);
   const enabled = () => configured() && cfg.enabled !== false; // 兼容已在收信的 VPS 旧配置
   // 关闭再开启时仍绑定同一个人，但旧的异步操作不能接着派单或记投递进度。
@@ -457,7 +457,7 @@ module.exports = function feishuApp({ CONF_DIR, flow, board, chat, events, fetch
         save({ challenge: c.tries > 1 ? { ...c, tries: c.tries - 1 } : null });
         return;
       }
-      save({ owner: who, binding: crypto.randomUUID(), p2pHash: chatHash(m.chat_id), challenge: null, cursor: now() });
+      save({ owner: who, binding: crypto.randomUUID(), p2pHash: chatHash(m.chat_id), challenge: null, cursor: eventsEnd() });
       return send(who, '绑定成功');
     }
     if (!claim('message:' + id)) return;
@@ -562,7 +562,7 @@ module.exports = function feishuApp({ CONF_DIR, flow, board, chat, events, fetch
       } else result = card(e.title || 'Claude 等确认', [e.msg, e.sess]);
     }
     if (result && active(binding)) {
-      const uuid = digest(JSON.stringify([binding.id, e.t, e.ev, e.sid, e.sess, e.cwd, e.slot, e.title, e.msg])).slice(0, 48);
+      const uuid = digest(JSON.stringify([binding.id, e.pos, e.t, e.ev, e.sid, e.sess, e.cwd, e.slot, e.title, e.msg])).slice(0, 48);
       await send(owner, result, 'interactive', binding, uuid);
     }
   }
@@ -574,6 +574,10 @@ module.exports = function feishuApp({ CONF_DIR, flow, board, chat, events, fetch
     const results = await Promise.allSettled([boardPolling, tickEvents()]);
     const failed = results.find(r => r.status === 'rejected');
     if (failed) throw failed.reason;
+  }
+  // 绑定时记下当前末尾，之前的旧事件不推；同步取，校验和保存之间不让出。取不到就退回旧版的时间位置
+  function eventsEnd() {
+    try { return events?.end?.() || now(); } catch { return now(); }
   }
   async function tickEvents() {
     if (polling || !cfg.owner) return;
@@ -608,14 +612,23 @@ module.exports = function feishuApp({ CONF_DIR, flow, board, chat, events, fetch
         save({ replies: cfg.replies.filter(item => item !== r) });
       }
       if (!events) return;
-      const { list } = await events(cfg.cursor, true);
-      list.sort((a, b) => a.t - b.t);
-      for (const [i, e] of list.entries()) {
+      // 按事件位置逐条投递（#22），送达一条前移一条；失败用相同 uuid 重试，同一条连败 EVENT_TRIES 次就跳过。
+      // 旧版存的是毫秒时间，读一次后换成位置。
+      const { list, next } = await events(cfg.cursor, { limit: 50 });
+      for (const e of list) {
         if (!active(binding)) return;
-        await notification(e);
-        // 同毫秒的事件全部送达再前移，失败时用相同 uuid 重试。
-        if (active(binding) && e.t !== list[i + 1]?.t) save({ cursor: e.t });
+        try {
+          await notification(e);
+        } catch (err) {
+          const n = eventFails.pos === e.pos ? eventFails.n + 1 : 1;
+          eventFails = { pos: e.pos, n };
+          if (n < EVENT_TRIES) throw err;
+          if (active(binding)) save({ cursor: e.pos });
+          throw Error(`这条提醒连续 ${n} 次没发出去，已跳过：${err.message}`);
+        }
+        if (active(binding)) save({ cursor: e.pos });
       }
+      if (!list.length && next && next !== cfg.cursor && active(binding)) save({ cursor: next }); // 换了机器 / 旧版时间位置
     } finally { polling = false; }
   }
 

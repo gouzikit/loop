@@ -2132,3 +2132,231 @@ html.lp-narrow #cm-pop2 {
 html.lp-narrow #cm-pop2 .cm-plug {
   width: auto;
 }
+
+/* ==== 第 2 批界面打磨（docs/acceptance/loop-ui-polish-2.md）：每张单只写自己那段 ==== */
+
+/* -- 第 2 批 · A1 开始 -- */
+
+/* -- 第 2 批 · A1 结束 -- */
+
+/* -- 第 2 批 · A2 开始 -- */
+
+/* -- 第 2 批 · A2 结束 -- */
+
+/* -- 第 2 批 · A3 开始 -- */
+
+/* -- 第 2 批 · A3 结束 -- */
+
+/* -- 第 2 批 · A4 开始 -- */
+/* 手机下拉刷新（ML5）：首屏卡片流和单子进展区在顶部往下拉。
+   overscroll-behavior 让这两块拉到头不再把手势传给浏览器，免得和 Chrome 自带的下拉刷新、安卓 WebView 的回弹叠在一起；
+   脚本接管后还会拦掉 touchmove，两头都挡住。 */
+html.lp-narrow .lp-ph-scroll,
+html.lp-narrow .lp-pad:not(.lp-newpad) {
+  overscroll-behavior-y: contain;
+}
+
+/* 指示条：盖在滚动区顶上的一颗小胶囊，跟手往下走；不挤动下面的内容 */
+html.lp-narrow .lp-ptr {
+  position: fixed;
+  top: var(--lp-ptr-top, 0px);
+  left: 50%;
+  z-index: 44;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  max-width: calc(100vw - 32px);
+  padding: 6px 14px;
+  border: 1px solid var(--line-2);
+  border-radius: 999px;
+  background: var(--card);
+  color: var(--text-2);
+  font-size: var(--fs-small);
+  white-space: nowrap;
+  pointer-events: none;
+  transform: translate(-50%, calc(var(--lp-ptr-y, 0px) - 100%));
+  transition: transform 160ms ease;
+}
+
+/* 手指按着拖的时候紧跟，不走过渡 */
+html.lp-narrow .lp-ptr[data-drag="1"] {
+  transition: none;
+}
+
+html.lp-narrow .lp-ptr-ic {
+  display: inline-block;
+  transition: transform 160ms ease;
+}
+
+/* 过线：箭头掉头、字和边框换强调色，告诉人「现在松手就刷新」 */
+html.lp-narrow .lp-ptr[data-state="ready"] {
+  border-color: var(--lp-accent);
+  color: var(--text);
+}
+
+html.lp-narrow .lp-ptr[data-state="ready"] .lp-ptr-ic {
+  transform: rotate(180deg);
+}
+
+html.lp-narrow .lp-ptr[data-state="busy"] .lp-ptr-ic,
+html.lp-narrow .lp-ptr[data-state="done"] .lp-ptr-ic,
+html.lp-narrow .lp-ptr[data-state="fail"] .lp-ptr-ic {
+  display: none;
+}
+
+html.lp-narrow .lp-ptr[data-state="fail"] {
+  border-color: var(--bad);
+  color: var(--bad-text);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  html.lp-narrow .lp-ptr,
+  html.lp-narrow .lp-ptr-ic {
+    transition: none;
+  }
+}
+
+/* -- 第 2 批 · A4 结束 -- */
+
+/* -- 第 2 批 · B1 开始 -- */
+
+/* -- 第 2 批 · B1 结束 -- */
+
+/* -- 第 2 批 · B2 开始 -- */
+
+/* -- 第 2 批 · B2 结束 -- */
+
+/* -- 第 2 批 · B3 开始 -- */
+/* 一划连选（视频模板多选片段）：按在选框上不让浏览器拿去滚动（按在文件名上照常滚）；
+   划的时候不选中文字、不弹长按菜单；经过的行左边画一道强调色细条，看得出这一划盖到哪。没有动画，不用管减弱动效 */
+html.lp-narrow .lp-vt-files input[type="checkbox"] {
+  touch-action: none;
+}
+html.lp-narrow .lp-vt-files.lp-vt-sweeping {
+  -webkit-user-select: none;
+  user-select: none;
+  -webkit-touch-callout: none;
+  overscroll-behavior: contain;
+}
+html.lp-narrow .lp-vt-files label.lp-vt-swept {
+  background: var(--hover);
+  box-shadow: inset 3px 0 0 var(--lp-accent);
+}
+
+/* -- 第 2 批 · B3 结束 -- */
+
+/* -- 第 2 批 · B4 开始 -- */
+/* 手机输入框「+」弹出的大按钮（ML7）：贴在输入框上方，跟着输入框走（键盘弹起也不错位）。
+   3 个排一行，2 或 4 个排两列；每个按钮至少 64px 高，比 44px 热区宽裕。
+   出场只淡入加上移 6px，160ms，不弹跳：刚挂上时带 data-enter（起点），脚本量一下布局就摘掉，走过渡；
+   减弱动效时没有过渡，直接出现。不用关键帧：本文件只放挂在 html.lp-narrow 下的规则。 */
+html.lp-narrow .lp-fan {
+  position: absolute;
+  left: 0;
+  right: 0;
+  bottom: calc(100% + 8px);
+  z-index: 30;
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 8px;
+  padding: 8px;
+  border: 1px solid var(--line-2);
+  border-radius: 16px;
+  background: var(--card);
+  box-shadow: 0 12px 32px color-mix(in srgb, var(--ov) 16%, transparent);
+  transition: opacity 160ms ease-out, transform 160ms ease-out;
+}
+html.lp-narrow .lp-fan[data-enter] {
+  opacity: 0;
+  transform: translateY(6px);
+}
+html.lp-narrow .lp-fan[data-n="3"] {
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+}
+
+html.lp-narrow .lp-fan-i {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  justify-content: center;
+  gap: 2px;
+  min-width: 0;
+  min-height: 64px;
+  padding: 10px 12px;
+  border: 1px solid var(--line);
+  border-radius: 12px;
+  background: var(--panel2);
+  color: var(--text);
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+  -webkit-tap-highlight-color: transparent;
+}
+html.lp-narrow .lp-fan-i:hover,
+html.lp-narrow .lp-fan-i:active {
+  background: var(--hover);
+}
+html.lp-narrow .lp-fan-i:focus-visible {
+  outline: 2px solid var(--focus-line);
+  outline-offset: 2px;
+}
+
+html.lp-narrow .lp-fan-ic {
+  display: inline-grid;
+  place-items: center;
+  width: 24px;
+  height: 24px;
+  color: var(--lp-accent);
+  font-family: var(--mono);
+  font-size: 17px;
+  font-weight: 600;
+  line-height: 1;
+}
+html.lp-narrow .lp-fan-ic svg {
+  width: 18px;
+  height: 18px;
+}
+html.lp-narrow .lp-fan-t {
+  font-size: 15px;
+  font-weight: 600;
+}
+html.lp-narrow .lp-fan-i small {
+  max-width: 100%;
+  color: var(--muted);
+  font-size: var(--fs-small);
+  line-height: 1.35;
+  overflow-wrap: anywhere;
+}
+
+/* 上面放不下（loop-phone.js fanFit，12-20 走查发现新任务页头一排被滚动列顶边裁掉）：
+   compact 图标和名字排一行、说明小字视觉收起（读屏照读），按钮仍 ≥ 48px 高；below 改贴在输入框下面，出场从上往下 */
+html.lp-narrow .lp-fan[data-fit~="compact"] .lp-fan-i {
+  flex-direction: row;
+  align-items: center;
+  justify-content: flex-start;
+  gap: 8px;
+  min-height: 48px;
+}
+html.lp-narrow .lp-fan[data-fit~="compact"] .lp-fan-i small {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+  clip: rect(0 0 0 0);
+  white-space: nowrap;
+}
+html.lp-narrow .lp-fan[data-fit~="below"] {
+  top: calc(100% + 8px);
+  bottom: auto;
+}
+html.lp-narrow .lp-fan[data-fit~="below"][data-enter] {
+  transform: translateY(-6px);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  html.lp-narrow .lp-fan {
+    transition: none;
+  }
+}
+
+/* -- 第 2 批 · B4 结束 -- */

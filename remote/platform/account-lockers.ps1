@@ -58,8 +58,10 @@ while ($stack.Count -and $files.Count -lt 5000) {
         elseif ($files.Count -lt 5000) { $files.Add($e.FullName) }
     }
 }
-$out = @(foreach ($id in ([AccountLockers]::Pids($files.ToArray()) | Sort-Object -Unique)) {
-    $p = Get-CimInstance Win32_Process -Filter "ProcessId=$id"
-    if ($p) { [pscustomobject]@{ pid = [int]$id; name = [string]$p.Name; path = [string]$p.ExecutablePath; cmd = [string]$p.CommandLine } }
+$ids = @([AccountLockers]::Pids($files.ToArray()) | Sort-Object -Unique)
+# 一次查完所有进程：逐个 Get-CimInstance 每个要 1 秒多，十几个 Chrome 子进程就能把整趟拖过 30 秒时限
+$procs = if ($ids.Count) { @(Get-CimInstance Win32_Process -Filter ((@($ids | ForEach-Object { "ProcessId=$([int]$_)" })) -join ' OR ')) } else { @() }
+$out = @(foreach ($p in $procs) {
+    [pscustomobject]@{ pid = [int]$p.ProcessId; name = [string]$p.Name; path = [string]$p.ExecutablePath; cmd = [string]$p.CommandLine }
 })
 [Console]::Write((ConvertTo-Json -InputObject $out -Compress -Depth 2))
