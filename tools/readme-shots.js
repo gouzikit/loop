@@ -4,10 +4,11 @@
 //   node tools/readme-shots.js            截全部，存到 docs/product/img/
 //   node tools/readme-shots.js --walk     浏览器走查：验收里要点一遍的逐条断言（不截图）
 //   node tools/readme-shots.js --probe    只打开页面，列出页面要了哪些接口、哪些没有假数据（补假数据用）
-//   node tools/readme-shots.js --only new,chat   只截这几张
+//   node tools/readme-shots.js --only new,chat   只截这几张（加 --walk 时按名字片段只跑这几条走查）
 //   node tools/readme-shots.js --size 390x844 --peek out.png [--phone] [--js "页面里先跑的一句"]
 //       按给定尺寸打开看一眼（手机窄屏走查用）：打印有没有横向滚动、挂没挂窄屏类、当前页文字，并截一张到 out.png；
 //       --phone 额外在页面加载前设 <html data-phone="1">（模拟手机壳）
+//   加 --window [--window-data <目录>]：改在真的回环窗口外壳（WebView2）里跑，--size 即窗口尺寸；--scheme dark 换深色
 // 隔离：不启动真的本机服务、不读写任何数据目录、不连 VPS、不碰真实账号——脚本自己在随机端口起一个小服务，
 // 页面文件照原样从 local/public 读（回环首页和本机服务一样用 local/loop-html.js 拼），/api/** 全部用下面的假数据应答；
 // 浏览器用无头 Edge（临时用户目录，退出即删），经 CDP 控制，截固定 1280×800。动图是几帧 PNG 拼成的 APNG（零依赖）。
@@ -29,6 +30,7 @@ const args = process.argv.slice(2);
 const PROBE = args.includes('--probe');
 const WALK = args.includes('--walk');
 const PEEK = argOf('--peek'), PEEK_JS = argOf('--js'), PHONE = args.includes('--phone');
+const REAL = args.includes('--window');
 const ONLY = (args[args.indexOf('--only') + 1] || '').split(',').filter((s) => args.includes('--only') && s);
 const MIME = { '.html': 'text/html; charset=utf-8', '.js': 'text/javascript; charset=utf-8', '.css': 'text/css; charset=utf-8', '.svg': 'image/svg+xml', '.png': 'image/png', '.woff2': 'font/woff2', '.ico': 'image/x-icon', '.json': 'application/json' };
 
@@ -72,6 +74,31 @@ function edgePath() {
   const hit = c.find((p) => fs.existsSync(p));
   if (!hit) throw new Error('没找到 Edge（msedge.exe）');
   return hit;
+}
+// --window：不用无头 Edge，起真的回环窗口外壳（product/window，WebView2）加调试口，同一套走查在真窗口里跑。
+// 窗口尺寸取 --size；--window-data <目录> 指定 WebView2 数据目录并保留（两次运行之间算「关掉再重开窗口」），不给就用临时目录、退出即删。
+async function launchWindow(base) {
+  const exe = [path.join(ROOT, '.state', 'vpsc-window.exe'), path.join(ROOT, 'product', 'window', 'target', 'release', 'vpsc-window.exe')].find((p) => fs.existsSync(p));
+  if (!exe) throw new Error('没找到窗口外壳 vpsc-window.exe（先在 product/window 里 cargo build --release）');
+  const keep = argOf('--window-data');
+  const prof = keep ? path.resolve(keep) : fs.mkdtempSync(path.join(os.tmpdir(), 'loop-win-'));
+  fs.mkdirSync(prof, { recursive: true });
+  const port = await new Promise((r) => { const s = http.createServer().listen(0, '127.0.0.1', () => { const p = s.address().port; s.close(() => r(p)); }); });
+  const child = cp.spawn(exe, ['--url', 'stdin', '--data', path.join(prof, 'webview'), '--width', String(W), '--height', String(H), '--isolate-preview'],
+    { stdio: ['pipe', 'ignore', 'ignore'], env: { ...process.env, WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS: '--remote-debugging-port=' + port } });
+  child.stdin.end(base + '/');
+  let page;
+  for (const end = Date.now() + 20000; !page && Date.now() < end; await wait(200)) {
+    try { page = (await (await fetch(`http://127.0.0.1:${port}/json/list`)).json()).find((t) => t.type === 'page' && t.url.startsWith(base)); } catch { /* 还没起来 */ }
+  }
+  if (!page) { child.kill(); throw new Error('窗口外壳没起来或调试口连不上'); }
+  const cdp = await connect(page.webSocketDebuggerUrl);
+  const close = async () => {
+    child.kill();
+    if (keep) return;
+    for (let i = 0; i < 20; i++) { try { fs.rmSync(prof, { recursive: true, force: true }); break; } catch { await wait(200); } }
+  };
+  return { cdp, close };
 }
 async function launch() {
   const prof = fs.mkdtempSync(path.join(os.tmpdir(), 'loop-shots-'));
@@ -166,7 +193,7 @@ function apng(frames) {
   return Buffer.concat(parts);
 }
 
-module.exports = { apng, crc32 };
+module.exports = { apng, crc32, serve, launchWindow, run, until, wait }; // 后几个给临时的真窗口补充检查复用
 
 // ---------------------------------------------------------------- 主流程
 async function main() {
@@ -175,15 +202,15 @@ async function main() {
   await new Promise((r) => srv.listen(0, '127.0.0.1', r));
   const base = `http://127.0.0.1:${srv.address().port}`;
   console.log('假服务：' + base);
-  const { cdp, close } = await launch();
+  const { cdp, close } = REAL ? await launchWindow(base) : await launch();
   const errors = [];
   try {
     cdp.on('Runtime.exceptionThrown', (p) => errors.push(p.exceptionDetails.exception?.description || p.exceptionDetails.text));
     cdp.on('Runtime.consoleAPICalled', (p) => { if (p.type === 'error') errors.push(p.args.map((a) => a.value ?? a.description).join(' ')); });
     await cdp.send('Runtime.enable'); await cdp.send('Page.enable');
-    await cdp.send('Emulation.setDeviceMetricsOverride', { width: W, height: H, deviceScaleFactor: 1, mobile: W < 761 });
+    if (!REAL) await cdp.send('Emulation.setDeviceMetricsOverride', { width: W, height: H, deviceScaleFactor: 1, mobile: W < 761 });
     await cdp.send('Emulation.setTimezoneOverride', { timezoneId: 'Asia/Shanghai' });
-    await cdp.send('Emulation.setEmulatedMedia', { features: [{ name: 'prefers-color-scheme', value: 'light' }, { name: 'prefers-reduced-motion', value: 'reduce' }] });
+    await cdp.send('Emulation.setEmulatedMedia', { features: [{ name: 'prefers-color-scheme', value: argOf('--scheme') === 'dark' ? 'dark' : 'light' }, { name: 'prefers-reduced-motion', value: 'reduce' }] });
     // 无头窗口默认不算「有焦点」：额度圈 / 额度状态栏只在窗口有焦点时才去查，不开这个会一直停在「读取中」
     await cdp.send('Emulation.setFocusEmulationEnabled', { enabled: true });
     // 冻住时间：相对时间（「3 分钟前」）每次截都一样
@@ -222,6 +249,7 @@ async function main() {
     if (WALK) {
       let bad = 0;
       for (const [name, fn] of FAKE.WALK) {
+        if (ONLY.length && !ONLY.some((k) => name.includes(k))) continue;
         try { await fn(ctx); console.log('  ✔ ' + name); } catch (e) { bad++; console.log('  ✘ ' + name + '：' + e.message); }
       }
       if (errors.length) { bad++; console.log('页面报错：', errors); }

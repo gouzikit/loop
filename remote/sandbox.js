@@ -62,6 +62,29 @@ function jobProxy(server) {
   };
 }
 
+// 走上游住宅代理时的目标检查：域名不在本机解析，原样交给上游远端解析（防 DNS 泄露）。
+// 只认规范的 IPv4 字面地址和带点的公网域名；IPv6 一律拒（出网禁 IPv6），内网段、本机名和发信端口也拒。
+const MAIL_PORTS = new Set([25, 465, 587]);
+function upstreamTarget(authority) {
+  const m = /^(?:\[([a-fA-F0-9:._]+)\]|([a-zA-Z0-9.-]{1,253})):(\d{1,5})$/.exec(authority);
+  const port = m && Number(m[3]);
+  if (!m || port < 1 || port > 65535) throw new Error('目标格式无效');
+  if (m[1]) throw new Error('出网不走 IPv6');
+  if (MAIL_PORTS.has(port)) throw new Error('不许直接发邮件');
+  const host = m[2].toLowerCase().replace(/\.$/, '');
+  if (net.isIPv4(host)) {
+    if (forbidden.check(host, 'ipv4')) throw new Error('只允许公网目标');
+    return { host, port };
+  }
+  // 「127.1」「2130706433」「0x7f.1」这类非规范写法上游可能当 IP 用，一律拒。
+  const labels = host.split('.');
+  if (labels.length < 2 || labels.some((l) => !/^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/.test(l)) ||
+      /^\d+$/.test(labels[labels.length - 1]) || labels.some((l) => /^0x[0-9a-f]*$/.test(l)) ||
+      /(?:^|\.)(?:localhost|local|internal|intranet|lan|home|corp|arpa)$/.test(host)) throw new Error('只允许公网目标');
+  return { host, port };
+}
+
+// dial 返回未连上的套接字（等 connect 事件），或返回 Promise（上游代理拨号：交回时已接通，失败就拒，不回落直连）。
 function outboundProxy(resolve = publicTarget, dial = net.connect) {
   const server = http.createServer((_req, res) => { res.writeHead(405, { connection: 'close' }); res.end(); });
   server.on('connect', async (req, client, head) => {
@@ -70,20 +93,32 @@ function outboundProxy(resolve = publicTarget, dial = net.connect) {
     try { target = await resolve(req.url); }
     catch { if (!client.destroyed) client.end('HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n'); return; }
     if (client.destroyed) return;
-    const up = dial(target);
-    client.once('close', () => up.destroy());
-    let established = false;
-    up.on('error', () => {
-      if (established) return client.destroy();
-      if (!client.destroyed) client.end('HTTP/1.1 502 Bad Gateway\r\nConnection: close\r\n\r\n');
-    });
-    up.once('connect', () => {
-      established = true;
+    const refuse = () => { if (!client.destroyed) client.end('HTTP/1.1 502 Bad Gateway\r\nConnection: close\r\n\r\n'); };
+    const open = (up) => {
       client.setTimeout(0);
       client.write('HTTP/1.1 200 Connection Established\r\n\r\n');
       if (head.length) up.write(head);
       client.pipe(up).pipe(client);
       up.once('close', () => client.destroy());
+    };
+    let up;
+    try { up = dial(target); } catch { return refuse(); }
+    if (typeof up?.then === 'function') {
+      try { up = await up; } catch { return refuse(); }
+      if (client.destroyed) return up.destroy();
+      client.once('close', () => up.destroy());
+      up.on('error', () => client.destroy());
+      return open(up);
+    }
+    client.once('close', () => up.destroy());
+    let established = false;
+    up.on('error', () => {
+      if (established) return client.destroy();
+      refuse();
+    });
+    up.once('connect', () => {
+      established = true;
+      open(up);
     });
   });
   return jobProxy(server);
@@ -173,7 +208,11 @@ function boxCommand(net, mounts, cwd, cmd, args, executor, executing = net === '
       if (fs.existsSync(f)) a.push('--ro-bind', f, f);
     }
   }
-  a.push(...mounts, '--remount-ro', '/', '--chdir', cwd, '--', cmd, ...args);
+  a.push(...mounts);
+  // 执行者的隐私变量（Claude：关遥测、错误上报、/bug）放在挂载参数之后，当单变量盖不掉。
+  const privacy = executing && executor ? require('./executor-caps.js').capsOf(executor).privacyEnv : null;
+  for (const [k, v] of Object.entries(privacy || {})) a.push('--setenv', k, v);
+  a.push('--remount-ro', '/', '--chdir', cwd, '--', cmd, ...args);
   if (net === 'outer') return ['/usr/bin/unshare', ['--map-current-user', '--net', '--', '/usr/bin/bwrap', ...a]];
   return ['/usr/bin/bwrap', a];
 }
@@ -218,4 +257,4 @@ function wantedDeps(setting, mode, root) {
 function depsSetting(v) {
   return v === true || v === false ? v : 'auto';
 }
-module.exports = { DEP_DIRS, RO_DEPS, DEP_CACHES, wantedDeps, depsSetting, freeProxy, FREE_PORT, opencodeConfig, cleanEnv, workerHome, boxCommand, jobProxy, publicTarget, outboundProxy };
+module.exports = { DEP_DIRS, RO_DEPS, DEP_CACHES, wantedDeps, depsSetting, freeProxy, FREE_PORT, opencodeConfig, cleanEnv, workerHome, boxCommand, jobProxy, publicTarget, upstreamTarget, outboundProxy };

@@ -2694,7 +2694,7 @@
   function pick(kind, v, b) {
     if (kind === 'env') {
       const r = envOf(v);
-      if (r.hint) { closeMenu(); return tip('VPS 要先接成节点（和接一台执行机一样），接好后会出现在这里，就能把会话放到 VPS 上跑。'); }
+      if (r.hint) { closeMenu(); if (window.lpVps?.available()) return window.lpVps.add(); return tip('VPS 要先接成节点（和接一台执行机一样），接好后会出现在这里，就能把会话放到 VPS 上跑。'); }
       if (!r.on) { closeMenu(); return tip(r.why ? `${r.name}：${r.why}` : `${r.name} 现在离线，上线后才能选它。`); }
       if (CM.env !== r.id) { CM.env = r.id; put('lp.codeEnv', r.id); CM.dir = ''; put('lp.codeDir', ''); CM.models = {}; loadCaps(true); }
       tip(''); paintPad(); paintPicks(); return renderMenu(); // 换了环境接着选文件夹，菜单不关

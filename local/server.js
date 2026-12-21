@@ -349,12 +349,29 @@ function agentReq1(p, { method = 'GET', body, timeout = 20e3, window = false } =
     r.end(data);
   });
 }
-const localNode = require('./node-console.js').controller(STATE_DIR, () => cfg.local.agent, async (route, body) => {
+// 窗口签名发给控制面。/flow/nodes 带窗口头：回环里登记、移除远端执行机要认控制台来源（W1-2）
+async function signedNodePost(route, body) {
   if (!signer) throw Error('本机窗口签名尚未就绪');
   const review = ['revert','revert-round'].includes(body.action);
-  try { return await agentReq(route, { method: 'POST', ...(review && { timeout: 0 }), window: body.action === 'node-weight', body: { ...body, windowProof: signer.sign(body) } }); }
-  catch (e) { if (review) throw e; throw Error('这台电脑没收到确认（后台服务可能还没连上）：等几秒再点一次；还不行就到「设置 → 这台电脑」看是不是显示在线'); }
-}, localControl ? { callerDir, loop: ED.loop } : null);
+  try { return await agentReq(route, { method: 'POST', ...(review && { timeout: 0 }), window: route === '/flow/nodes', body: { ...body, windowProof: signer.sign(body) } }); }
+  catch (e) {
+    if (review) throw e;
+    if (route === '/flow/nodes' && e.status && e.status < 500) throw e; // 控制面给的明确拒绝原样交给调用方
+    throw Error('这台电脑没收到确认（后台服务可能还没连上）：等几秒再点一次；还不行就到「设置 → 这台电脑」看是不是显示在线');
+  }
+}
+const localNode = require('./node-console.js').controller(STATE_DIR, () => cfg.local.agent, signedNodePost, localControl ? { callerDir, loop: ED.loop } : null);
+// 回环「执行机（VPS）」：登录框一键接入、反向隧道、开关、移除（local/vps-hosts.js）。节点在线状态每 10 秒从控制面取一次
+let vpsNodes = new Map();
+const vpsHosts = features.vpsHosts && ED.loop && localControl ? require('./vps-hosts.js').hosts(STATE_DIR, { getPort: () => cfg.local.agent, signedPost: signedNodePost,
+  nodeInfo: (name) => vpsNodes.get(name), log: (...a) => log(...a) }) : null;
+async function refreshVpsNodes() {
+  if (!vpsHosts || !tun.remote) return;
+  try { const r = await agentReq('/flow/nodes'); vpsNodes = new Map((r.list || []).map((n) => [n.name, n])); } catch { /* 控制面还没起来 */ }
+}
+if (vpsHosts) setInterval(refreshVpsNodes, 10000).unref();
+// 账号出口：本机节点的号 → Clash 端口做建议分配；真账密只在本进程里现取（local/vps-exits.js）
+const vpsExits = vpsHosts && require('./vps-exits.js').exits({ runOn: vpsHosts.exec, localConfig: () => require('./node-config.js').read(STATE_DIR) });
 // 回环「连接 GitHub」：令牌只在本进程里，不给页面、控制面、节点和执行者（docs/acceptance/loop-github-connect.md）
 const github = features.githubConnect && (() => {
   const settings = require('./node-config.js');
@@ -402,6 +419,7 @@ let pinging = false;
 async function ping() {
   if (ready && tunnelEnabled && !stopping && (!localControl || tun.remote)) {
     try { localNode.ensure(); } catch { log('本机节点未能启动，请检查配置和权限'); }
+    try { vpsHosts?.start(); } catch (e) { log('执行机隧道未能启动：' + e.message); }
   }
   if (!tun.remote || pinging) return;
   const at = generation;
@@ -808,7 +826,7 @@ async function handle(req, res, u, uploadTimer) {
       }
       if (/^\/api\/(?:flow|board)\//.test(p)) return proxyAgent(req, res, p.slice(4) + u.search);
       if (!/^\/api\/(?:vps\/(?:flow|board)\/|update\/)/.test(p) &&
-          !['/api/hello','/api/state','/api/local-node','/api/practice-folder','/api/github','/api/preview-run','/api/agy-flow','/api/quit','/api/quit-check','/api/ledger-local','/api/window-ticket','/api/loop-notify'].includes(p))
+          !['/api/hello','/api/state','/api/local-node','/api/practice-folder','/api/github','/api/vps-hosts','/api/preview-run','/api/agy-flow','/api/quit','/api/quit-check','/api/ledger-local','/api/window-ticket','/api/loop-notify'].includes(p))
         return ED.loop ? json(res, 404, { error: '没有这个功能' }) : json(res, 501, { error: '本机版不提供：' + p.slice(5) });
     }
     if (auth.cli(req) && (p.startsWith('/api/setup/') || p.startsWith('/api/update/') || p.startsWith('/api/backup') ||
@@ -840,6 +858,27 @@ async function handle(req, res, u, uploadTimer) {
       if (!/^application\/json(?:\s*;|$)/i.test(req.headers['content-type'] || '')) return json(res, 415, { error: '节点操作需要窗口 JSON 请求' });
       try { return json(res, 200, await localNode.action(await readBody(req, 1 << 20))); }
       catch (e) { return json(res, e.status || 400, { error: e.message, ...e.round }); }
+    }
+    if (p === '/api/vps-hosts' && vpsHosts) {
+      if (auth.cli(req)) return json(res, 403, { error: '请在回环窗口操作执行机' });
+      if (req.method === 'GET') { await refreshVpsNodes(); return json(res, 200, { list: vpsHosts.view() }); }
+      if (req.method !== 'POST' || !/^application\/json(?:\s*;|$)/i.test(req.headers['content-type'] || '')) return json(res, 415, { error: '执行机操作需要窗口 JSON 请求' });
+      try {
+        const b = await readBody(req, 64 << 10);
+        if (b.action === 'probe') return json(res, 200, await vpsHosts.probe({ host: b.host, port: b.port }));
+        if (b.action === 'add') return json(res, 200, vpsHosts.startAdd({ host: b.host, port: b.port, user: b.user, name: b.name, password: b.password,
+          identity: b.identity, fingerprint: b.fingerprint, timezone: b.timezone, keepPassword: b.keepPassword === true }));
+        if (b.action === 'retry') return json(res, 200, vpsHosts.startAdd({ resume: b.name }));
+        if (b.action === 'add-status') return json(res, 200, vpsHosts.addStatus(b.id));
+        if (b.action === 'toggle') return json(res, 200, { list: vpsHosts.toggle(b.name, b.on === true) });
+        if (b.action === 'update') return json(res, 200, await vpsHosts.update(b.name));
+        if (b.action === 'remove') return json(res, 200, await vpsHosts.remove(b.name, { wipe: b.wipe === true }));
+        if (b.action === 'exits-get') return json(res, 200, await vpsExits.get(b.name));
+        if (b.action === 'exits-import') return json(res, 200, vpsExits.importClash());
+        if (b.action === 'exits-test') return json(res, 200, await vpsExits.test(b.name, b.assign));
+        if (b.action === 'exits-save') return json(res, 200, await vpsExits.save(b.name, b.assign, { allowDirect: b.allowDirect === true, ack: typeof b.ack === 'string' ? b.ack : '' }));
+        return json(res, 400, { error: '没有这个操作' });
+      } catch (e) { return json(res, e.status || 400, { error: e.message }); }
     }
     if (ED.loop && p === '/api/loop-notify') {
       // 回环窗口在后台时的「做完了 / 等你确认」系统通知（loop-notify.js）。只收窗口发的 JSON，标题正文截短
@@ -1139,6 +1178,7 @@ function shutdown() {
   if (localControl) {
     clearTimeout(tun.retry);
     localNode.stop();
+    vpsHosts?.stop();
     if (tun.proc?.pid) platform.killTree(tun.proc.pid);
   } else {
     opsHandle.disconnect();

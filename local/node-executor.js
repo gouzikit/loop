@@ -10,7 +10,7 @@ const platform = require('../remote/platform/index.js');
 const { parseLine, answer } = require('../remote/node-output.js');
 const actMod = require('../remote/exec-act.js');
 const { claudeSettings } = require('./node-claude-permission.js');
-const { cleanEnv, hasSlotProxy, executorProxy, proxyEnv, proxyName } = require('./node-config.js');
+const { cleanEnv, hasSlotProxy, executorProxy, boxUpstream, proxyEnv, proxyName } = require('./node-config.js');
 const { assertProxyReady } = require('./slot-proxy.js');
 
 async function run(bin, args, opts = {}, { boxCommand, limits = platform, launch = spawnRun } = {}) {
@@ -327,7 +327,12 @@ async function execute({ spec, project, cwd, dir, config, prompt, state, emit, s
     Object.assign(env, vars);
     if (box) box = { ...box, vars: { ...box.vars, ...vars }, gatewaySocket: gateway.socket };
   }
-  if (box?.kind !== 'bwrap') {
+  if (box?.kind === 'bwrap') {
+    // Linux 沙箱：出网只走本单代理，上游按这一轮的号取（中途换号跟着换）；上游连不上就拦截启动，不回落直连。
+    const upstream = boxUpstream(config, spec.executor, spec.accountSlot);
+    if (upstream) await assertProxyReady(upstream, { slot: spec.accountSlot || 'default' });
+    box = { ...box, upstream };
+  } else {
     const slotProxy = hasSlotProxy(config, spec.executor, spec.accountSlot);
     if (slotProxy) await assertProxyReady(slotProxy, { slot: spec.accountSlot || 'default' });
     if (box) box = { ...box, includeProxy: true };

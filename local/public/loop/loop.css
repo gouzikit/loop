@@ -2506,3 +2506,18 @@ html:not(.lp-narrow) .lp-side .lp-job:is(:hover, :focus-visible) .lp-jmd { max-w
 /* -- 第 2 批 · B4 开始 -- */
 
 /* -- 第 2 批 · B4 结束 -- */
+/* 执行机（VPS）：登录框、指纹、进度、账号出口（loop-vps.js） */
+.lp-vps-d { width: min(680px, 94vw); }
+.lp-vps-f { display: grid; grid-template-columns: repeat(auto-fit, minmax(200px, 1fr)); gap: 0 14px; }
+.lp-vps-d .field small { display: block; margin-top: 2px; font-size: var(--fs-small, 12px); }
+.lp-vps-fp { font-size: 15px; padding: 10px 12px; border: 1px solid var(--line-2); border-radius: var(--radius-card); background: var(--panel); word-break: break-all; margin: 0 0 12px; }
+.lp-vps-steps { margin: 0 0 12px; padding-left: 1.4em; font-size: var(--fs-ui); color: var(--muted); line-height: 1.8; max-height: 40vh; overflow: auto; }
+.lp-vps-steps li:last-child { color: var(--text); }
+.lp-vps-xl { margin: 10px 0; }
+.lp-vps-xr .lps-pn { flex: 0 0 9.5em; }
+.lp-vps-xr > .mono { flex: 1 1 12em; min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.lp-vps-xr .lps-sel { flex: 0 1 230px; max-width: 100%; margin-left: auto; }
+.lp-vps-xr .lps-in { flex: 1 1 100%; }
+.lp-vps-add { margin: 0 0 10px; }
+.lp-vps-direct { margin: 4px 0 0; }
+.lp-vps-li .lps-acts { align-items: center; }

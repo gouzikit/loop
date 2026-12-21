@@ -7,8 +7,11 @@
 
 ## 上机顺序
 
-1. **装机**（root，一次）：`CONTROL=dev@<控制面> CONTROL_HOSTKEY='<known_hosts 那行>' bash install.sh`
-   装 Node、bwrap 放行、防火墙、隧道服务 `flow-tunnel`、节点服务 `flow-node`（只装不启）。
+1. **装机**（root，可重复跑）：回环「设置 → 执行机（VPS）→ 添加」会自动完成下面全部步骤；手动时：
+   `TUNNEL_PUBKEY='<回环的隧道公钥>' TIMEZONE=America/New_York DISABLE_PASSWORD=1 bash install.sh`
+   装 Node、bwrap 放行、防火墙（只重建自己的 `inet flowworker` 表，放行 sshd 实际端口）、节点服务 `flow-node`（只装不启，限额按内存和核数自动算，可用 `NODE_MEM_GB` / `NODE_CPU_PCT` / `NODE_TASKS` 覆盖）。
+   隧道由回环发起：回环用只能反向转发的钥匙登 `flowtunnel`，`ssh -R` 把执行机的 `127.0.0.1:17690` 接到回环控制面；执行机不存回环的地址和钥匙。旧版「执行机连控制面」的 `flow-tunnel` 服务重跑时会被删掉。
+   `DISABLE_PASSWORD=1` 关 SSH 密码登录（关过一次重跑也保持关）；先确认管理钥匙能登 root 再给。
 2. **放代码**（root，每次更新）：代码只读放在 `/opt/vps-console`，worker 改不了。在 Windows 仓库里：
 
    ```

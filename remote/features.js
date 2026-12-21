@@ -68,6 +68,8 @@ const table = {
   phoneRelay: { ...feature('手机接力（扫码配对，手机看改动和批单）', true, ['remote/phone-relay.js', 'remote/phone-push.js', 'remote/phone-tiers.js', 'local/phone-access.js', 'local/phone-local.js', 'local/phone-channel.js', 'local/phone-direct.js', 'local/public/loop/qr.js'], '/flow/relay'), personal: false, product: false, cloud: true },
   // 连接 GitHub：用户自己的 GitHub App 设备码登录，列授权仓库、克隆到本机并登记成项目；令牌只在本机窗口服务进程里
   githubConnect: { ...feature('连接 GitHub（设备码登录、克隆授权仓库并登记成项目）', true, ['local/github-connect.js', 'local/public/loop/loop-github.js'], '/api/github'), personal: false, product: false },
+  // 回环执行机（VPS）：登录框一键接入、反向隧道、开关、账号出口、自动更新；只在本机回环窗口（W1，docs/executor-migration-plan.md）
+  vpsHosts: { ...feature('执行机（VPS）一键接入、反向隧道和账号出口', true, ['local/vps-hosts.js', 'local/vps-exits.js', 'remote/platform/vps-remote.js', 'local/public/loop/loop-vps.js'], '/api/vps-hosts'), personal: false, product: false },
   // 回环萌宠（第 1 版）：浮窗、状态联动、动作包导入（导入的包存数据目录 control/pets）；只给本机窗口，手机页不带
   loopPet: { ...feature('回环萌宠浮窗（跟着单子和 Code 会话换状态，可导入动作包）', true, ['local/pet.js', 'local/public/loop/pet/pet-core.js', 'local/public/loop/pet/pet-zip.js', 'local/public/loop/pet/pet.js', 'local/public/loop/pet/pet.css', 'local/public/loop/pet/packs'], '/api/pet'), personal: false, product: false },
 };

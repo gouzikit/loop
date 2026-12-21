@@ -626,6 +626,7 @@ const WALK = [
     c.state.fresh = false;
   }],
   ['主控对话 Ctrl+F：计数、上下绕回、折起来的步骤里也找得到并自动展开、Esc 关掉', async (c) => {
+    c.state.fresh = false; // 要有项目、单子和对话的假数据，不靠前面哪条先跑过（--only 单跑也成立）
     await open(c, flowLs({ 'lp.mode': 'chat', 'lp.chat': 'c1' }), () => document.querySelectorAll('#lp-pad .lp-ask').length > 4);
     await c.run(() => document.getElementById('lp-pad').focus());
     await findType(c, '读取 src/db.js');
@@ -645,6 +646,7 @@ const WALK = [
     await c.until(() => !document.querySelector('.lp-find') && !CSS.highlights.has('lp-find'), 'Esc 关掉查找条并清掉高亮');
   }],
   ['跳点器：点刻度跳到那一轮；窗口变窄收起', async (c) => {
+    c.state.fresh = false; // 要有项目、单子和对话的假数据，不靠前面哪条先跑过（--only 单跑也成立）
     await open(c, flowLs({ 'lp.mode': 'chat', 'lp.chat': 'c1' }), () => document.querySelector('.lp-rail .lp-tick'));
     await c.run(() => document.querySelectorAll('.lp-rail .lp-tick')[0].click());
     await c.wait(300);
@@ -656,6 +658,7 @@ const WALK = [
     await c.until(() => document.querySelector('.lp-rail'), '变宽又出来');
   }],
   ['选的文件夹没开放给回环：弹窗写清原因和路径，提醒只加工作文件夹、之后去哪移除，点「把它加成项目」就加上；别的报错不拦', async (c) => {
+    c.state.fresh = false; // 要有项目、单子和对话的假数据，不靠前面哪条先跑过（--only 单跑也成立）
     const dir = 'D:\\.MOTOR\\SG_test0923_generator5.5kw';
     await c.run((d) => { window.__dirP = window.lpDirNotOpen(new Error('这个文件夹还没开放给回环：' + d + '\n在「设置 → 这台电脑」把它添加成项目再试；主目录（C:\\Users\\me）里的文件夹不用添加。')); }, dir);
     await c.until(() => document.getElementById('dlg').open && document.getElementById('dlg-ok').textContent === '把它加成项目', '弹出「把它加成项目」');
@@ -669,6 +672,7 @@ const WALK = [
     if ((await c.run(() => window.lpDirNotOpen(new Error('别的错')))) !== null) throw new Error('别的报错也被拦了');
   }],
   ['批准卡：验收命令不在允许清单时不给必败的「允许」，命令原文摆出来，点「加进允许清单并开跑」先加再批', async (c) => {
+    c.state.fresh = false; // 要有项目、单子和对话的假数据，不靠前面哪条先跑过（--only 单跑也成立）
     const cmd = 'node -e "require(\'fs\').statSync(\'CODE_MANUAL.md\')"';
     await c.run(async (v) => {
       const start = { id: 'j-allow', project: 'todo-api', prompt: '编写项目代码说明书', mode: 'write', executor: 'codex', model: '', effort: '', verify: v, retries: 1, redVerify: [] };
@@ -686,6 +690,7 @@ const WALK = [
     await c.run(() => document.getElementById('walk-card').remove());
   }],
   ['Code 会话：第一次进先出一次性引导（弹着时 Ctrl+F 不接），点「知道了」关掉并记住；跳点器出现，Ctrl+F 能找、Esc 只关查找条', async (c) => {
+    c.state.fresh = false; // 要有项目、单子和对话的假数据，不靠前面哪条先跑过（--only 单跑也成立）
     await open(c, { 'lp.appMode': 'code', 'lp.codeSess': SESS.id }, () => document.querySelector('#cm-pad .lp-msg') && document.querySelector('.lp-rail .lp-tick'));
     // open() 清了本地记录，所以这是「第一次进 Code」：引导是模态框，开着时查找不接（loop-find.js：弹着确认框时不接）
     await c.until(() => document.querySelector('#cm-guide[open]'), '第一次进 Code 的引导');
@@ -702,6 +707,7 @@ const WALK = [
     if (c.state.log.some((x) => /stop|interrupt|cancel/.test(x))) throw new Error('Esc 漏到了「停止这一轮」');
   }],
   ['标题行元信息（主控对话、单子页）：和标题文字对齐；悬停才展开、移到标题上不展开；展开时整块重画不闪回收起', async (c) => {
+    c.state.fresh = false; // 要有项目、单子和对话的假数据，不靠前面哪条先跑过（--only 单跑也成立）
     for (const [name, ls] of [['主控对话', { 'lp.mode': 'chat', 'lp.chat': 'c1' }], ['单子页', { 'lp.mode': 'task', 'lp.job': 'j-r4' }]]) {
       await open(c, flowLs(ls), () => document.querySelector('.lp-titlerow > .lp-mfold'));
       const off = await misalign(c);
@@ -713,6 +719,7 @@ const WALK = [
     }
   }],
   ['设置页「改过」圆点：Tab 能到并浮出「恢复默认」，回车只恢复这一项、焦点不掉到页面开头', async (c) => {
+    c.state.fresh = false; // 要有项目、单子和对话的假数据，不靠前面哪条先跑过（--only 单跑也成立）
     await open(c, flowLs({ 'lp.mode': 'new' }));
     await c.run(() => window.go('settings'));
     await c.until(() => document.querySelector('.lps-dot'), '设置页有改过的项');
@@ -729,6 +736,7 @@ const WALK = [
     if (after.body) throw new Error('恢复后焦点掉到页面开头');
   }],
   ['Code 文件树：合上的文件夹重开窗口还合着；「折叠所有」后按钮改叫「展开所有」、装着改动的文件夹亮小点，重开仍全合', async (c) => {
+    c.state.fresh = false; // 要有项目、单子和对话的假数据，不靠前面哪条先跑过（--only 单跑也成立）
     const ready = () => document.querySelector('#cm-pad .lp-msg');
     await open(c, { 'lp.appMode': 'code', 'lp.codeSess': SESS.id, 'lp.codeGuide': '1' }, ready);
     await openFiles(c);
@@ -747,6 +755,7 @@ const WALK = [
     if (all.some((x) => x.endsWith(':true'))) throw new Error('折叠所有后重开没保持全合：' + all.join(' '));
   }],
   ['单子详情改动文件树：分支线对准每层箭头中线；合上的文件夹重开窗口还合着，全开后不留记录', async (c) => {
+    c.state.fresh = false; // 要有项目、单子和对话的假数据，不靠前面哪条先跑过（--only 单跑也成立）
     const ready = () => document.querySelector('#lp-ftree.tree .lp-td');
     await open(c, flowLs({ 'lp.mode': 'task', 'lp.job': 'j-a2' }), ready);
     // 线画在 层级×14 + 8 处（loop.css B2 段）：和每个文件夹箭头的实际中线比

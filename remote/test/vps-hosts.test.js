@@ -1,0 +1,214 @@
+'use strict';
+// 回环「添加执行机」（local/vps-hosts.js）：用假 ssh 走完整流程，核对顺序、密码不落盘、失败时不把人锁在外面。
+const test = require('node:test');
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const os = require('node:os');
+const path = require('node:path');
+const { EventEmitter } = require('node:events');
+const { PassThrough } = require('node:stream');
+const { hosts, validate, fingerprintOf } = require('../../local/vps-hosts.js');
+
+const HOSTKEY = 'ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIH3HWzCtTKvYg5iMxZNsTmzoMObmBxxxxxxxxxxxxxxxx';
+const FP = fingerprintOf(HOSTKEY);
+const SECRET = "pa ss'\"%word";
+
+function fakeSsh(script = {}) {
+  const calls = [];
+  const spawn = (cmd, args, opts) => {
+    const p = new EventEmitter();
+    p.stdout = new PassThrough(); p.stderr = new PassThrough(); p.stdin = new PassThrough();
+    let input = '';
+    p.stdin.on('data', (d) => { input += d; });
+    const call = { cmd: path.basename(cmd), args, env: opts.env, input: () => input, killed: false };
+    calls.push(call);
+    p.kill = () => { call.killed = true; setImmediate(() => p.emit('close', null)); };
+    const finish = (out = '', code = 0, err = '') => setImmediate(() => { p.stdout.end(out); p.stderr.end(err); setImmediate(() => p.emit('close', code)); });
+    p.stdin.on('finish', () => {
+      if (call.cmd === 'ssh-keygen') {
+        const f = args[args.indexOf('-f') + 1];
+        fs.writeFileSync(f, 'PRIVATE'); fs.writeFileSync(f + '.pub', 'ssh-ed25519 AAAA' + path.basename(f).replace(/\W/g, '') + ' c');
+        return finish();
+      }
+      const joined = args.join(' ');
+      if (args.includes('PreferredAuthentications=none')) {
+        const kh = /UserKnownHostsFile="([^"]+)"/.exec(joined)[1];
+        fs.writeFileSync(kh, '1.2.3.4 ' + (script.hostKey || HOSTKEY) + '\n');
+        return finish('', 255, 'Permission denied');
+      }
+      if (args.includes('-N')) return; // 隧道：一直开着，直到 kill
+      if (args.includes('-l')) return script.boot ? script.boot(call, finish) : finish('VPSC_BOOT_OK\n');
+      const command = args[args.length - 1];
+      if (command === 'id -u') return finish('0\n');
+      if (/cat > \/root\/vpsc-install.sh/.test(command)) return finish();
+      if (/bash \/root\/vpsc-install.sh/.test(command)) return script.install ? script.install(call, finish) : finish('== 1/9 系统包\n== 9/9 节点服务\n');
+      if (/flow-fw-undo/.test(command)) return finish('ok\n');
+      if (/VPSC_CODE_OK|node -e/.test(command) && !/node-cli/.test(command)) return finish('VPSC_CODE_OK\n');
+      if (/node-cli.js join/.test(command)) return script.join ? script.join(call, finish) : finish('VPSC_JOIN_OK\n');
+      if (/VPSC_RM_OK/.test(command)) return finish('VPSC_RM_OK\n');
+      finish('', 1, 'unexpected: ' + command);
+    });
+    return p;
+  };
+  return { spawn, calls };
+}
+function setup(t, script, extra = {}) {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'vps-hosts-'));
+  t.after(() => { h.stop(); fs.rmSync(dir, { recursive: true, force: true }); });
+  const ssh = fakeSsh(script), posts = [], online = new Set();
+  const signedPost = async (route, body) => {
+    posts.push(body);
+    if (body.action === 'add') { online.add(body.name); return { name: body.name, token: 'a'.repeat(64) }; }
+    online.delete(body.name); return { ok: true };
+  };
+  const installScript = path.join(dir, 'install.sh'); fs.writeFileSync(installScript, '#!/bin/sh\n');
+  const h = hosts(dir, { getPort: () => 37690, signedPost, spawn: ssh.spawn, plat: 'linux', installScript, wait: async () => {},
+    archive: () => ({ version: 'v', bytes: Buffer.from('gz'), sha256: 'b'.repeat(64) }), nodeInfo: (n) => ({ online: online.has(n) }), ...extra });
+  return { dir, h, ssh, posts, online };
+}
+const base = { host: '1.2.3.4', port: 22, user: 'root', name: 'exec-a', password: SECRET, fingerprint: FP, timezone: 'America/New_York' };
+function allFiles(dir) {
+  const out = [];
+  for (const e of fs.readdirSync(dir, { withFileTypes: true })) {
+    const f = path.join(dir, e.name);
+    if (e.isDirectory()) out.push(...allFiles(f)); else out.push(f);
+  }
+  return out;
+}
+
+test('输入核对：IP、端口、用户名、名字、时区', () => {
+  assert.throws(() => validate({ host: 'a b', name: 'x' }), /IP/);
+  assert.throws(() => validate({ host: '1.2.3.4', port: 0, name: 'x' }), /端口/);
+  assert.throws(() => validate({ host: '1.2.3.4', user: 'Root;rm', name: 'x' }), /用户名/);
+  assert.throws(() => validate({ host: '1.2.3.4', name: 'local-pc' }), /名字/);
+  assert.throws(() => validate({ host: '1.2.3.4', name: 'x', timezone: 'x;y' }), /时区/);
+  validate({ host: 'vps.example.com', port: 2222, user: 'ubuntu', name: 'exec-1', timezone: 'America/New_York' });
+});
+
+test('root + 密码：一路走完；密码只给登录那一步的环境，不落盘；装机带隧道公钥、时区、关密码；隧道 -R 到控制面', async (t) => {
+  const { dir, h, ssh, posts } = setup(t);
+  const steps = [];
+  const r = await h.add({ ...base }, (s) => steps.push(s));
+  assert.equal(r.online, true);
+  assert.ok(steps.some((s) => /装机 1\/9/.test(s)), '装机进度要转给页面');
+  const withSecret = ssh.calls.filter((c) => c.env?.VPSC_ASKPASS_SECRET);
+  assert.equal(withSecret.length, 1, '只有登录那一次带密码');
+  assert.equal(withSecret[0].env.VPSC_ASKPASS_SECRET, SECRET);
+  assert.ok(withSecret[0].args.includes('PubkeyAuthentication=no'));
+  assert.equal(withSecret[0].input(), '', 'root 不用 sudo，标准输入不给密码');
+  for (const f of allFiles(dir)) assert.ok(!fs.readFileSync(f, 'utf8').includes(SECRET), '密码不能出现在 ' + f);
+  const install = ssh.calls.find((c) => /bash \/root\/vpsc-install.sh/.test(c.args.at(-1))).args.at(-1);
+  assert.match(install, /TUNNEL_PUBKEY='ssh-ed25519 AAAAexecatunnel c'/);
+  assert.match(install, /TIMEZONE='America\/New_York'/);
+  assert.match(install, /DISABLE_PASSWORD=1/);
+  // 先确认管理钥匙能登 root，再装机（装机会关密码）
+  const order = ssh.calls.map((c) => c.args.at(-1));
+  assert.ok(order.indexOf('id -u') < order.findIndex((x) => /vpsc-install.sh/.test(x)));
+  assert.deepEqual(posts.map((p) => [p.action, p.remote]), [['add', true]]);
+  const join = ssh.calls.find((c) => /node-cli.js join/.test(c.args.at(-1)));
+  assert.equal(JSON.parse(join.input()).token, 'a'.repeat(64));
+  const tunnel = ssh.calls.find((c) => c.cmd.startsWith('ssh') && c.cmd !== 'ssh-keygen' && c.cmd !== 'ssh-keygen.exe' && c.args.includes('-N'));
+  assert.ok(tunnel.args.includes('127.0.0.1:17690:127.0.0.1:37690'));
+  assert.equal(tunnel.args.at(-1), 'vpsc-exec-a-tunnel');
+  const cfg = fs.readFileSync(h.sshConfig(), 'utf8');
+  assert.match(cfg, /Host vpsc-exec-a\n[\s\S]*User root[\s\S]*StrictHostKeyChecking yes/);
+  assert.match(cfg, /Host vpsc-exec-a-tunnel\n[\s\S]*User flowtunnel[\s\S]*ExitOnForwardFailure yes/);
+  assert.match(fs.readFileSync(path.join(dir, 'vps', 'known_hosts'), 'utf8'), /^vpsc-exec-a ssh-ed25519 /);
+  const [v] = h.view();
+  assert.deepEqual([v.name, v.enabled, v.pending, v.online, v.fingerprint], ['exec-a', true, false, true, FP]);
+});
+
+test('主机指纹和人确认的不一致：直接停，不留记录和钥匙', async (t) => {
+  const { dir, h, ssh } = setup(t, { hostKey: 'ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOTHERKEYOTHERKEYOTHERKEYOTHERKEYOTHERKEY' });
+  await assert.rejects(h.add({ ...base }, () => {}), /指纹/);
+  assert.deepEqual(h.view(), []);
+  assert.ok(!ssh.calls.some((c) => c.env?.VPSC_ASKPASS_SECRET), '没登录就停');
+  assert.ok(!fs.readdirSync(path.join(dir, 'vps')).some((f) => /exec-a\.(admin|tunnel)/.test(f)));
+});
+
+test('登录被拒：不留记录；装机失败（管理钥匙已能登）：留钥匙标没装完，重试成功', async (t) => {
+  {
+    const { h } = setup(t, { boot: (c, finish) => finish('', 255, 'Permission denied (password).') });
+    await assert.rejects(h.add({ ...base }, () => {}), /密码或私钥不对/);
+    assert.deepEqual(h.view(), []);
+  }
+  let fail = true;
+  const { dir, h, posts } = setup(t, { install: (c, finish) => fail ? finish('== 1/9 系统包\n', 1, 'apt 挂了') : finish('== 9/9\n') });
+  await assert.rejects(h.add({ ...base }, () => {}), /装机没成功/);
+  const [v] = h.view();
+  assert.equal(v.pending, true); assert.match(v.error, /装机没成功/);
+  assert.ok(fs.existsSync(path.join(dir, 'vps', 'exec-a.admin')), '管理钥匙必须留着，不然关了密码人就进不去');
+  assert.deepEqual(posts, [], '没到登记那步');
+  fail = false;
+  const { id } = h.startAdd({ resume: 'exec-a' });
+  for (let i = 0; i < 200 && !h.addStatus(id).done; i++) await new Promise((r) => setTimeout(r, 10));
+  assert.equal(h.addStatus(id).error, '');
+  assert.equal(h.view()[0].pending, false);
+  assert.equal(h.view()[0].error, undefined);
+});
+
+test('节点导入失败：撤销控制面登记；非 root 账户的 sudo 密码从标准输入第一行给', async (t) => {
+  const { h, ssh, posts } = setup(t, { join: (c, finish) => finish('', 1, '这台已经登记过') });
+  await assert.rejects(h.add({ ...base, user: 'ubuntu' }, () => {}), /节点导入失败/);
+  assert.deepEqual(posts.map((p) => p.action), ['add', 'remove']);
+  const boot = ssh.calls.find((c) => c.env?.VPSC_ASKPASS_SECRET);
+  assert.equal(boot.args[boot.args.indexOf('-l') + 1], 'ubuntu');
+  assert.equal(boot.input(), SECRET + '\n');
+  assert.equal(h.view()[0].pending, true);
+});
+
+test('开关断隧道；移除撤登记、清执行机（可连账号数据）、撤自己的管理钥匙、删本机钥匙', async (t) => {
+  const { dir, h, ssh, posts } = setup(t);
+  await h.add({ ...base }, () => {});
+  const tunnel = ssh.calls.find((c) => c.cmd.startsWith('ssh') && c.cmd !== 'ssh-keygen' && c.cmd !== 'ssh-keygen.exe' && c.args.includes('-N'));
+  h.toggle('exec-a', false);
+  assert.equal(tunnel.killed, true);
+  assert.equal(h.view()[0].tunnel.state, 'off');
+  const r = await h.remove('exec-a', { wipe: true });
+  assert.equal(r.remoteCleaned, true);
+  assert.deepEqual(posts.map((p) => p.action), ['add', 'remove']);
+  const script = ssh.calls.at(-1).args.at(-1);
+  assert.match(script, /disable --now flow-node/);
+  assert.match(script, /rm -rf \/home\/worker\/\.vpsc-node /);
+  assert.match(script, /grep -vF 'AAAAexecaadmin'/);
+  assert.deepEqual(h.view(), []);
+  assert.ok(!fs.readdirSync(path.join(dir, 'vps')).some((f) => /exec-a\./.test(f)));
+  assert.doesNotMatch(fs.readFileSync(h.sshConfig(), 'utf8'), /exec-a/);
+});
+
+test('回环更新后执行机代码落后：空闲时经自管 ssh_config 送新代码；忙就一分钟后再看；传送没开始就失败要放回预留', async (t) => {
+  let info = { online: true }, busy = true, sent = [], fail = false;
+  const actions = [];
+  const signedPost = async (route, body) => {
+    actions.push(body.action);
+    if (body.action === 'add') return { name: body.name, token: 'a'.repeat(64) };
+    if (body.action === 'update-begin') { if (busy) throw Error('执行机尚未空闲或不支持此更新'); return { updateId: 'u1', version: 'v' }; }
+    if (body.action === 'update-status') return { ready: true };
+    return { ok: true };
+  };
+  const transfer = async (host, req, opts) => { if (fail) throw Error('传送断了'); sent.push({ host, req, opts }); };
+  let clock = 1000;
+  const { h } = setup(t, {}, { signedPost, transfer, nodeInfo: () => info, now: () => clock });
+  await h.add({ ...base }, () => {});
+  const settle = async () => { for (let i = 0; i < 500 && (i < 2 || h.view()[0].updating); i++) await new Promise((r) => setImmediate(r)); };
+  h.sync(); await settle();
+  assert.equal(actions.filter((a) => a === 'update-begin').length, 0, '版本一致不动');
+  info = { online: true, codeMismatch: true, canUpdate: true };
+  h.sync(); await settle();
+  assert.match(h.view()[0].updateError, /空闲/);
+  h.sync(); await settle();
+  assert.equal(actions.filter((a) => a === 'update-begin').length, 1, '一分钟内不重试');
+  busy = false; clock += 61000;
+  h.sync(); await settle();
+  assert.equal(sent.length, 1);
+  assert.equal(sent[0].host, 'vpsc-exec-a');
+  assert.equal(sent[0].opts.config, h.sshConfig());
+  assert.equal(sent[0].req.id, 'u1');
+  assert.equal(h.view()[0].updateError, undefined);
+  // 传送中途失败：不调 update-end（执行机那头会自己完成或回退）
+  fail = true; clock += 30 * 60000;
+  const before = actions.length;
+  h.sync(); await settle();
+  assert.deepEqual(actions.slice(before), ['update-begin', 'update-status']);
+  assert.match(h.view()[0].updateError, /传送断了/);
+});

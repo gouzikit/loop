@@ -1132,6 +1132,7 @@ const procCpu = require('./proc-cpu.js');
       const dir = getAi?.()?.homeOf?.(ex, slot);
       return !dir || fs.existsSync(dir);
     },
+    crossNode: edition === 'loop',
     beat: (ok, why) => beatMod.beat('account-pick', ok, why) });
   async function chooseAccount(j, claim = false, switching = false, preferred) {
     if (j.exam && !capsOf(j.executor).providerCredentials && !picking) throw Error('无法核对订阅额度');
@@ -4637,7 +4638,7 @@ const procCpu = require('./proc-cpu.js');
     if (!nodeOnly) return b;
     const node = b.node ?? cfg.defaultNode;
     if (node === 'vps') throw Error(nodeOnlyError);
-    if (!nodeRegistry.validName(node) || localControl && node !== cfg.defaultNode) throw Error('请选择本机节点');
+    if (!nodeRegistry.validName(node) || localControl && node !== cfg.defaultNode && !nodes.isRemote(node)) throw Error('请选择本机节点或已登记的执行机');
     const info = nodes.describe(node);
     let project = b.project;
     if (!project) {
@@ -5936,7 +5937,9 @@ const procCpu = require('./proc-cpu.js');
       if (claude) return [403, { error: '请在窗口管理节点' }];
       try {
         const b = await body0();
-        if (localControl && b.action !== 'node-weight') return [403, { error: '本机节点由本机控制台登记' }];
+        // 回环：本机节点由本机控制台直接登记；远端 Linux 执行机走本机窗口签名的登记、移除、登录、更新（flow-nodes 的 .remote 标记）。
+        if (localControl && b.action !== 'node-weight' && !(source === 'console' && b.name !== cfg.defaultNode &&
+            (b.action === 'add' ? b.remote === true : nodes.isRemote(b.name)))) return [403, { error: '本机节点由本机控制台登记' }];
         if (b.action === 'node-weight' && source !== 'console') return [403, { error: '请在控制台窗口修改档位' }];
         if (!['node-weight', 'add', 'remove', 'login-codex', 'login-status', 'login-browser', 'update-begin', 'update-status', 'update-end'].includes(b.action) || b.id !== undefined && b.id !== b.name) throw Error('节点签名字段无效');
         verifyWindow(b);

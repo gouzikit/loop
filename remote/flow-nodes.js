@@ -60,6 +60,18 @@ module.exports = function nodes({ dir, catalogIds, onNominate, onListNominations
       return { active: assigned.filter(executing).length, waiting: assigned.some(j => j.status === 'queued') };
     },
   });
+  // 回环（onlyNode）只认两类节点：本机节点（逐单窗口批准），和本机窗口登记的远端 Linux 执行机（有 .remote 标记，
+  // 必须报 bwrap 沙箱、免逐单批准）。标记只由本机窗口签名的 add 写入，节点自己造不出来。
+  const remoteFile = name => path.join(root, name + '.remote');
+  function remoteNode(name) {
+    if (!onlyNode || name === onlyNode || !validName(name)) return false;
+    try { return fs.lstatSync(remoteFile(name)).isFile(); } catch { return false; }
+  }
+  function admits(name, info) {
+    if (!onlyNode) return true;
+    if (name === onlyNode) return info?.requiresApproval === true && (!info.sandboxed || edition === 'loop' && info.sandboxed === 'account');
+    return remoteNode(name) && info?.platform === 'linux' && info.sandboxed === 'bwrap' && info.requiresApproval !== true;
+  }
   function names() {
     let registered = [];
     try {
@@ -67,7 +79,7 @@ module.exports = function nodes({ dir, catalogIds, onNominate, onListNominations
         registered = fs.readdirSync(root).filter(n => n.endsWith('.token') && validName(n.slice(0, -6))).map(n => n.slice(0, -6));
       }
     } catch { /* 节点目录不存在或不可读 */ }
-    if (onlyNode) registered = registered.filter(name => name === onlyNode);
+    if (onlyNode) registered = registered.filter(name => name === onlyNode || remoteNode(name));
     const present = new Set(registered);
     for (const name of tokens.keys()) if (!present.has(name)) tokens.delete(name);
     return registered;
@@ -114,7 +126,7 @@ module.exports = function nodes({ dir, catalogIds, onNominate, onListNominations
   function savedSession(name) {
     const info = validName(name) && readJson(path.join(root, name + '.json'), null);
     // 旧的免签登记不能在本机模式下恢复，等真正的节点重新 hello。
-    if (onlyNode && (name !== onlyNode || info?.requiresApproval !== true || info?.sandboxed && !(edition === 'loop' && info.sandboxed === 'account'))) return null;
+    if (onlyNode && !admits(name, info)) return null;
     return info;
   }
   const controlVersion = require('./node-code.js').codeVersion();
@@ -466,7 +478,8 @@ module.exports = function nodes({ dir, catalogIds, onNominate, onListNominations
   }
   async function register(b) {
     const name = b.name;
-    if (onlyNode && name !== onlyNode) throw fault('请选择本机节点');
+    if (onlyNode && name !== onlyNode && !remoteNode(name) && !(b.action === 'add' && b.remote === true)) throw fault('请选择本机节点');
+    if (onlyNode && name === onlyNode && b.remote === true) throw fault('远端执行机不能用本机节点的名字');
     if (!validName(name)) throw fault('name 字段无效');
     if (b.action === 'node-weight') {
       if (!token(name) || !weights.includes(b.weight)) throw fault('节点未登记或调度档位无效');
@@ -525,6 +538,10 @@ module.exports = function nodes({ dir, catalogIds, onNominate, onListNominations
       if (!writeJson(path.join(root, name + '.owner'), b.windowProof?.key || null)) {
         fs.unlinkSync(file); throw fault('节点窗口登记失败');
       }
+      if (onlyNode && b.remote === true) {
+        try { privateWrite(remoteFile(name), JSON.stringify({ kind: 'linux-bwrap', since: now() }), { exclusive: true }); } // guard:ok 远端执行机标记，只在窗口签名登记时独占创建
+        catch { fs.unlinkSync(file); fs.rmSync(path.join(root, name + '.owner'), { force: true }); throw fault('远端执行机登记失败'); }
+      }
       tokens.delete(name); presence.register(name);
       return { name, token: secret };
     }
@@ -536,7 +553,7 @@ module.exports = function nodes({ dir, catalogIds, onNominate, onListNominations
     for (const [id, c] of codeReads) if (c.name === name) { codeReads.delete(id); c.reject(fault('节点已移除', 409)); }
     try { await codeBridge?.onDisconnect?.(name, '节点已移除'); } catch (err) { console.error(err.message); }
     cancelListChecks(name, () => true);
-    fs.rmSync(path.join(root, name + '.owner'), { force: true }); fs.unlinkSync(file); sessions.delete(name); fs.rmSync(path.join(root, name + '.json'), { force: true }); wake(name);
+    fs.rmSync(path.join(root, name + '.owner'), { force: true }); fs.rmSync(remoteFile(name), { force: true }); fs.unlinkSync(file); sessions.delete(name); fs.rmSync(path.join(root, name + '.json'), { force: true }); wake(name);
     tokens.delete(name); logins.delete(name); fs.rmSync(updateFile(name), { force: true });
     fs.rmSync(path.join(root, name + '.offline'), { force: true });
     for (const c of verifyChecks.values()) if (c.name === name) c.resolve({ offline: true });
@@ -959,7 +976,7 @@ module.exports = function nodes({ dir, catalogIds, onNominate, onListNominations
     }
     if (route === '/node/hello') {
       proto.checkHello(b);
-      if (onlyNode && (b.node !== onlyNode || !b.requiresApproval || b.sandboxed && !(edition === 'loop' && b.sandboxed === 'account'))) throw fault('本机节点需要逐单窗口批准');
+      if (onlyNode && !admits(b.node, b)) throw fault(b.node === onlyNode ? '本机节点需要逐单窗口批准' : '远端执行机必须开 bwrap 沙箱');
       if (b.node !== name) throw fault('node 身份不匹配', 403);
       const versions = { ...b.executorVersions };
       for (const e of b.executors) {
@@ -1371,7 +1388,7 @@ module.exports = function nodes({ dir, catalogIds, onNominate, onListNominations
       if (e.message === 'body 超过大小上限') console.warn('拒收节点消息：body 超过大小上限');
     }
   }
-  return { probeNode, probeStatus, isRegistered: name => !!token(name), catalogInventory, flushPresence: presence.flush, awayNeeds, peaksForJob, pickTagged, center, http, turnView, checkRegistered, verifyProject, apply, hold, trustedStart, approve, list, describe, identify, containsSecret, redactSecrets, register, handle, target, missingLock, requireReviewNode, revert, dropOutputs, view, file, fileEdit, fileList, toolsRequest, tick, wake, waited, online, setCodeBridge, codeRead, CODE_POLL_MS };
+  return { probeNode, probeStatus, isRegistered: name => !!token(name), isRemote: name => remoteNode(name) && !!token(name), catalogInventory, flushPresence: presence.flush, awayNeeds, peaksForJob, pickTagged, center, http, turnView, checkRegistered, verifyProject, apply, hold, trustedStart, approve, list, describe, identify, containsSecret, redactSecrets, register, handle, target, missingLock, requireReviewNode, revert, dropOutputs, view, file, fileEdit, fileList, toolsRequest, tick, wake, waited, online, setCodeBridge, codeRead, CODE_POLL_MS };
 };
 module.exports.remote = remote;
 module.exports.validName = validName;

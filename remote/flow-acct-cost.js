@@ -32,7 +32,9 @@ function median(xs, fallback) {
   xs.sort((a, b) => a - b);
   return (xs[(xs.length - 1) >> 1] + xs[xs.length >> 1]) / 2;
 }
-module.exports = function accounts({ file, getAi, listClaude, usage, state, exists, duplicates, fixedSlot, nodeRows, beat, clock = Date.now }) {
+// crossNode：回环里各台机器同执行者同槽位名是同一个号（执行机的槽位按本机槽位映射过去，连住宅 IP 都一样），
+// 一个号同一时间只在一台机器上跑；别的机器上占着就当冷却一分钟再看，不判失败。
+module.exports = function accounts({ file, getAi, listClaude, usage, state, exists, duplicates, fixedSlot, nodeRows, beat, crossNode = false, clock = Date.now }) {
   const samples = readJson(file, {}) || {}, active = new Map(), ended = new Map();
   const removed = new Map();
   let removal = 0;
@@ -122,6 +124,10 @@ module.exports = function accounts({ file, getAi, listClaude, usage, state, exis
       if (j.exam && !capsOf(j.executor).providerCredentials && !r.disabled) {
         if (r.bad || !Number.isFinite(r.week?.left)) r.disabled = '查不到有效周额度';
         else if (r.week.left - r.reserved.week < 40) r.disabled = '扣除预留后周剩余不足 40%';
+      }
+      if (crossNode && scope) {
+        const other = [...active].find(([job, x]) => job !== j && !x.released && x.scope && x.scope !== scope && x.tool === j.executor && x.slot === r.slot);
+        if (other) { r.until = Math.max(r.until || 0, now + 60000); r.busyOn = other[1].scope; }
       }
       if (exclude.length && (exclude.includes(r.slot) || r.until > now || r.five?.left <= 0 || r.week?.left <= 0)) r.disabled = '本单已试过、额度触顶或在冷却';
     }

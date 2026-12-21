@@ -27,7 +27,7 @@ function rank(rows, { cost, current, now, wait = false }) {
         if (cost.week > 0) short = Math.min(short, Math.max(0, left - floor.week) * cost.five / cost.week);
       }
     }
-    if (r.until > now) { retry = Math.max(retry, r.until); why.unshift('额度冷却中'); }
+    if (r.until > now) { retry = Math.max(retry, r.until); why.unshift(r.busyOn ? '这个号正在 ' + r.busyOn + ' 上跑' : '额度冷却中'); }
     if (r.disabled) why.unshift(r.disabled);
     return { slot: r.slot, fit: !retry && !r.disabled, reason: why.join('，') || '额度未知，按默认估算', disabled: r.disabled, cooled: r.until > now,
       retry, spare, unknown: r.quotaUnknown, score: short + weekly, ahead: weekly < 0 };

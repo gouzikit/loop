@@ -216,6 +216,8 @@ module.exports = Object.freeze({
   'POST /api/practice-folder': 'pc',
   'GET /api/github': 'pc',
   'POST /api/github': 'pc',
+  'GET /api/vps-hosts': 'pc',
+  'POST /api/vps-hosts': 'pc',
   'POST /api/preview-run': 'pc',
   'POST /api/loop-notify': 'pc', // 回环后台系统通知（Windows 弹窗），手机有自己的推送，loop-notify.js 在手机页不调
   // 回环萌宠：只在电脑窗口里出现，手机页不带萌宠脚本

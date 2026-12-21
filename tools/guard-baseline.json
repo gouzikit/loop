@@ -97,9 +97,7 @@
     "agent-claude-cli": {},
     "ssh-send-env": {},
     "empty-catch": {},
-    "test-hard-wait": {
-      "remote/test/code-node.test.js": 5
-    },
+    "test-hard-wait": {},
     "phone-direct-network": {},
     "voice-isolation": {},
     "loop-innerhtml": {

@@ -82,6 +82,14 @@ function executorProxy(config, id, slot) {
   if (!ex) return '';
   return hasSlotProxy(config, id, slot) || ex.proxy || '';
 }
+// Linux 沙箱（bwrap）出网的上游代理。节点设了 requireSlotProxy 时只认该号自己的专属代理：没配就拦截启动，
+// 不回落执行者公共代理，更不回落机房直连（一号一住宅 IP）。没设时与本人身份运行一致：专属代理 > 执行者代理 > 直连。
+function boxUpstream(config, id, slot) {
+  if (config?.requireSlotProxy !== true) return executorProxy(config, id, slot);
+  const own = hasSlotProxy(config, id, slot);
+  if (!own) throw Error(`账号 ${slot || 'default'} 没配专属代理；本节点要求一号一住宅 IP，已拦截启动`);
+  return own;
+}
 function proxySummary(proxyUrl) {
   try {
     const u = new URL(String(proxyUrl || ''));
@@ -249,6 +257,7 @@ function validate(value, dir, profiles, keepPaths = false) {
   if (value.tags !== undefined) require('../remote/node-proto.js').checkTags(value.tags);
   if (value.diskGiB !== undefined && (!Number.isFinite(value.diskGiB) || value.diskGiB <= 0 || value.diskGiB > 1048576)) throw Error('磁盘阈值无效');
   if (value.diskGuard !== undefined && typeof value.diskGuard !== 'boolean') throw Error('磁盘开关无效');
+  if (value.requireSlotProxy !== undefined && typeof value.requireSlotProxy !== 'boolean') throw Error('专属代理开关无效');
   const isolation = value.isolation === undefined ? 'off' : value.isolation;
   // bwrap 只用于 Linux 执行节点（每单一次性 bubblewrap，见 linux-box.js）。
   if (!['off', 'account', 'bwrap'].includes(isolation) || isolation === 'bwrap' && process.platform !== 'linux') throw Error('执行者隔离无效');
@@ -302,6 +311,7 @@ function validate(value, dir, profiles, keepPaths = false) {
     ...(value.diskGiB !== undefined && { diskGiB: value.diskGiB }),
     ...(isolation === 'bwrap' && value.resourceLimits && { resourceLimits: platform.resourceLimits(value.resourceLimits) }),
     ...(value.preventIdleSleep === false && { preventIdleSleep: false }),
+    ...(isolation === 'bwrap' && value.requireSlotProxy === true && { requireSlotProxy: true }),
     isolation, name: value.name, concurrency: value.concurrency, executors, projects };
 }
 function read(dir) {
@@ -361,4 +371,4 @@ function trustedStart(cfg, project) {
   const root = project?.parent ? cfg.projects.find(p => p.id === project.parent) : project;
   return root?.trusted === true;
 }
-module.exports = { trustedStart, autoCap, capOf, MAX_RUN, nameOK, minimumDisk, searchDirs, extraBins, validProxyUrl, hasSlotProxy, executorProxy, executorProxyUrls, proxySummary, proxyEnv, proxyGuard, publicConfig, proxyName, helloProject, ids, defaults, validate, read, revision, save, update, cleanEnv, gitBinary, useOwnGit, projectRoot, projectInfo, folderRoot };
+module.exports = { trustedStart, autoCap, capOf, MAX_RUN, nameOK, minimumDisk, searchDirs, extraBins, validProxyUrl, hasSlotProxy, executorProxy, boxUpstream, executorProxyUrls, proxySummary, proxyEnv, proxyGuard, publicConfig, proxyName, helloProject, ids, defaults, validate, read, revision, save, update, cleanEnv, gitBinary, useOwnGit, projectRoot, projectInfo, folderRoot };

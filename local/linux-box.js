@@ -8,7 +8,7 @@ const os = require('os');
 const path = require('path');
 const { execFile } = require('child_process');
 const { inside } = require('../remote/platform/paths.js');
-const { DEP_CACHES, cleanEnv, workerHome, boxCommand, outboundProxy } = require('../remote/sandbox.js');
+const { DEP_CACHES, cleanEnv, workerHome, boxCommand, outboundProxy, upstreamTarget } = require('../remote/sandbox.js');
 
 const WORK = '/work';
 const BWRAP = '/usr/bin/bwrap';
@@ -74,12 +74,13 @@ function opencodeDeps(owner = os.homedir()) {
     .flatMap(name => ['--ro-bind', path.join(dir, name), path.posix.join(workerHome, '.config/opencode', name)]);
 }
 
-async function prepare({ state, executor, jobDir, work, home, read, sensitive, vars, resourceLimits, roDeps = [], binds = [] }) {
+// upstream：该号的上游住宅代理（http:// 或 socks5h://）。给了就所有出网都经它，连不上直接拒，不回落本机直连。
+async function prepare({ state, executor, jobDir, work, home, read, sensitive, vars, resourceLimits, roDeps = [], binds = [], upstream = '' }) {
   // getpwuid 查到的也应是沙箱里的 worker，不能借主机 passwd 找到节点账户的真实家目录。
   const uid = process.getuid(), gid = process.getgid();
   await fsp.writeFile(path.join(jobDir, 'passwd'), `worker:x:${uid}:${gid}::${workerHome}:/bin/sh\n`, { mode: 0o600 }); // guard:ok 本单沙箱的临时 passwd
   await fsp.writeFile(path.join(jobDir, 'group'), `worker:x:${gid}:\n`, { mode: 0o600 }); // guard:ok 本单沙箱的临时 group
-  const job = { kind: 'bwrap', state, executor, jobDir, work, home, read, sensitive, vars, roDeps, resourceLimits, binds };
+  const job = { kind: 'bwrap', state, executor, jobDir, work, home, read, sensitive, vars, roDeps, resourceLimits, binds, upstream };
   job.inner = p => innerPath(job, p);
   return job;
 }
@@ -131,7 +132,9 @@ async function command(job, bin, args, { cwd, verify = false } = {}) {
   // 沙箱断网，出网只走本单代理：短路径放套接字，避免超过 108 字节上限。
   const tmp = await fsp.mkdtemp(path.join(os.tmpdir(), 'vpsc-'));
   const socket = path.join(tmp, 'e.sock');
-  const proxy = outboundProxy();
+  const proxy = job.upstream
+    ? outboundProxy(upstreamTarget, (t) => require('./slot-proxy.js').connectThroughProxy(job.upstream, t.host, t.port, 15000))
+    : outboundProxy();
   try { await proxy.listen(socket); }
   catch (e) { await fsp.rm(tmp, { recursive: true, force: true }); throw e; }
   if (job.gatewaySocket) base.push('--ro-bind', job.gatewaySocket, '/run/vpsc-gateway.sock');
@@ -169,7 +172,7 @@ module.exports = { WORK, RUNTIME, supported, probe, prepare, command, innerPath,
 
 // Code 是交互式长进程。异步准备好本轮代理和固定的程序前缀后，驱动的同步探测、
 // ACP 和 app-server 也必须经过同一层 bwrap；只允许在程序名之后追加参数。
-async function codeTurn({ state, owner, spec, work, refs, imgDir, bin, resourceLimits, spawn, execFileSync }) {
+async function codeTurn({ state, owner, spec, work, refs, imgDir, bin, resourceLimits, spawn, execFileSync, upstream = '' }) {
   const { executor, slot = 'default' } = spec;
   const { protocol } = require('../remote/code-driver.js').DRIVERS[executor];
   const { limitCommand } = require('../remote/platform/linux.js');
@@ -193,7 +196,7 @@ async function codeTurn({ state, owner, spec, work, refs, imgDir, bin, resourceL
     login = require('./win-box/job-home.js').prepare(state, { executor, accountSlot: slot || 'default' },
       home, loginOptions(home, profile));
     await login.start();
-    const job = await prepare({ state, executor, jobDir, work, home, read: spec.permMode === 'plan', vars: login.vars, resourceLimits });
+    const job = await prepare({ state, executor, jobDir, work, home, read: spec.permMode === 'plan', vars: login.vars, resourceLimits, upstream });
     const mounts = job.codeMounts = [];
     const git = path.join(work, '.git'), stat = fs.lstatSync(git, { throwIfNoEntry: false });
     if (stat) {

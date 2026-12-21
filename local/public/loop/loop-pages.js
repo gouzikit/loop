@@ -830,6 +830,7 @@
     const html = `<div class="lpx lps"><h1>设置</h1>
       <div class="lps-grp-h">常用</div>
       <section class="lps-sec"><div class="lps-l"><h2>这台电脑</h2><p>任务在这台电脑上跑，用的是你已经装好、自己登录的官方 Claude / Codex 等程序。</p>${nodeLab}</div>${node}</section>
+      ${window.lpVps?.available() ? '<section class="lps-sec"><div class="lps-l"><h2>执行机（VPS）</h2><p>电脑关机时单子也能在自己的服务器上接着跑。每个号走自己的住宅 IP，账号数据只在那台服务器上。</p></div><div id="lps-vps"></div></section>' : ''}
       <section class="lps-sec"><div class="lps-l">${withDot('theme', '<h2>外观</h2>')}<p>默认跟着系统的深浅色走；工作流各页一起换。</p></div>
         <div class="lps-panel"><div class="lp-seg" role="group" aria-label="深浅色">${seg}</div></div></section>
       <section class="lps-sec"><div class="lps-l">${withDot('sendkey', '<h2>输入</h2>')}<p>用中文输入法常按回车选词的，选 Ctrl+Enter 发送更不容易误发半句。</p></div>
@@ -877,6 +878,7 @@
     document.getElementById('lps-loopdata')?.append(loopDataPanel);
     if (window.flowProducts) document.getElementById('lps-products')?.append(window.flowProducts.panel);
     if (window.examPanel) document.getElementById('lps-exam')?.append(window.examPanel);
+    if (window.lpVps?.available()) { document.getElementById('lps-vps')?.append(window.lpVps.panel); window.lpVps.kick(); }
     if (window.pluginSettings) document.getElementById('lps-plugins')?.append(window.pluginSettings.panel);
     if (hadSkel) page.querySelectorAll('.lp-skel-g').forEach(x => x.classList.add('now'));
     for (const field of drafts) {

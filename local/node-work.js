@@ -15,7 +15,7 @@ const protection = require('../remote/node-protection.js');
 const jobHome = require('./win-box/job-home.js');
 const { DEP_DIRS, RO_DEPS, wantedDeps } = require('../remote/sandbox.js');
 const { execute: executeRound, run } = require('./node-executor.js');
-const { projectRoot, projectInfo, gitBinary, cleanEnv, executorProxy, proxyGuard, proxyEnv } = require('./node-config.js');
+const { projectRoot, projectInfo, gitBinary, cleanEnv, executorProxy, boxUpstream, proxyGuard, proxyEnv } = require('./node-config.js');
 const flowFile = require('../remote/flow-file.js');
 const hybridMod = require('./node-hybrid.js');
 const rounds = require('../remote/flow-view.js');
@@ -532,7 +532,8 @@ async function runJob({ dir, spec, project, config, signal, gateway, proxySource
         const binds = hybrid ? [{ src: hybrid.root, ro: true }] : [];
         if (out) binds.push({ src: out, ro: false });
         box = await linuxBox.prepare({ state: dir, executor: spec.executor, jobDir, work, home, binds,
-          resourceLimits: config.resourceLimits, read: spec.mode === 'read', sensitive: outputExact, vars, roDeps });
+          resourceLimits: config.resourceLimits, read: spec.mode === 'read', sensitive: outputExact, vars, roDeps,
+          upstream: boxUpstream(config, spec.executor, spec.accountSlot) });
       } else {
         box = { dir, sensitive: outputExact, vars };
         await require('./win-box/account.js').grant(home);

@@ -1,7 +1,7 @@
 'use strict';
 // 回环版首页：在共用的 index.html 上换品牌名、挂回环样式和脚本。本机服务（server.js）和 README 截图工具（tools/readme-shots.js）共用，
 // 两边拿到的页面一模一样。omitted = 本版不带的文件（features.js excluded）
-const SCRIPTS = ['loop-shell', 'loop-ux', 'loop-templates', 'loop-media', 'loop-shots', 'loop-task', 'loop-find', 'loop-code', 'loop-composer', 'qr', 'loop-pages', 'loop-search', 'loop-sched', 'loop-tools', 'loop-phone', 'loop-github', 'loop-keys', 'loop-notify', 'loop-policy', 'pet/pet-core', 'pet/pet-zip', 'pet/pet'];
+const SCRIPTS = ['loop-shell', 'loop-ux', 'loop-templates', 'loop-media', 'loop-shots', 'loop-task', 'loop-find', 'loop-code', 'loop-composer', 'qr', 'loop-pages', 'loop-search', 'loop-sched', 'loop-tools', 'loop-phone', 'loop-github', 'loop-vps', 'loop-keys', 'loop-notify', 'loop-policy', 'pet/pet-core', 'pet/pet-zip', 'pet/pet'];
 
 function loopIndex(html, { title, omitted = new Set() }) {
   // 窗口和执行端共用模板选项。只带展示和选择要用的字段，不把处理命令放进页面。

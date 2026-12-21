@@ -27,14 +27,16 @@ function loginTerminal(host, id, executor) {
     else proc.once('spawn', () => { proc.unref(); resolve(); });
   });
 }
-function transfer(host, request) {
+// config：回环「执行机」自管的 ssh_config（local/vps-hosts.js），host 是其中的别名；不传则用用户自己的 SSH 配置
+function transfer(host, request, { config } = {}) {
   if (!validHost(host)) throw Error('请输入已配置的 SSH 主机别名');
+  if (config !== undefined && (typeof config !== 'string' || !path.isAbsolute(config) || !fs.existsSync(config))) throw Error('SSH 配置文件无效');
   const source = fs.readFileSync(path.join(__dirname, 'worker-update.js'), 'utf8');
   const command = '/opt/node22/bin/node -e ' + "'" +
     (source + '\nreceiveUpdate().catch(() => { process.exitCode = 1; });').replace(/'/g, "'\\''") + "'";
   const ssh = process.platform === 'win32' ? path.join(process.env.SystemRoot || 'C:\\Windows', 'System32/OpenSSH/ssh.exe') : '/usr/bin/ssh';
   return new Promise((resolve, reject) => {
-    const child = spawn(ssh, ['-T','-o','BatchMode=yes','-o','StrictHostKeyChecking=yes','-o','ClearAllForwardings=yes',
+    const child = spawn(ssh, [...(config ? ['-F', config] : []), '-T','-o','BatchMode=yes','-o','StrictHostKeyChecking=yes','-o','ClearAllForwardings=yes',
       '-o','ConnectTimeout=10','-l','root','--',host,command], { stdio: ['pipe','ignore','ignore'], windowsHide: true, timeout: 240000, env: sshEnv() });
     child.stdin.on('error', () => {});
     child.once('error', () => reject(Error('无法启动 SSH 客户端')));

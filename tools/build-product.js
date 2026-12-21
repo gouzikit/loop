@@ -78,6 +78,8 @@ if (signKey) omit.add('remote/plugins'); // 仅放入下方实际签过的文件
 if (loop) omit.add('remote/test');
 for (const folder of ['local','remote'])
   copyDir(path.join(ROOT, folder), path.join(STAGE, 'app', folder), file => omit.has(file));
+// 回环「添加 VPS」要把装机脚本传到执行机（local/vps-hosts.js 按 app/tools/worker/install.sh 读）；tools 目录其余不进安装包
+if (loop) { fs.mkdirSync(path.join(STAGE, 'app', 'tools', 'worker'), { recursive: true }); fs.copyFileSync(path.join(ROOT, 'tools', 'worker', 'install.sh'), path.join(STAGE, 'app', 'tools', 'worker', 'install.sh')); }
 fs.writeFileSync(path.join(STAGE, 'app', 'VERSION'), VERSION + '\n');
 if (signKey) {
   require('./publish-plugin.js').stageBuiltins(path.join(STAGE, 'app', 'remote'), VERSION, { signKey, pubkey });
@@ -126,11 +128,12 @@ fs.copyFileSync(path.join(WDIR, 'target', 'release', 'vpsc-window.exe'), path.jo
 const rid = crypto.createHash('sha256');
 rid.update(fs.readFileSync(nodeExe));
 for (const f of ['src/main.rs', 'build.rs']) rid.update(fs.readFileSync(path.join(LDIR, f)));
-rid.update(fs.readFileSync(toml, 'utf8').replace(/^version = ".*"$/m, ''));
+// toml 先统一成 LF：12-21 改版本号时工具把 CRLF 写成了 LF，指纹跟着变，老用户白下了一次完整安装包（1.2.42）
+rid.update(fs.readFileSync(toml, 'utf8').replace(/\r\n/g, '\n').replace(/^version = ".*"$/m, ''));
 for (const f of ['src/main.rs', 'build.rs']) rid.update(fs.readFileSync(path.join(WDIR, f)));
 // Cargo.lock 里有窗口程序自己的版本号（每版都变），去掉它，只看依赖
 rid.update(fs.readFileSync(path.join(WDIR, 'Cargo.lock'), 'utf8').replace(/\r\n/g, '\n').replace(/(name = "vpsc-window"\n)version = ".*"/, '$1'));
-rid.update(fs.readFileSync(wtoml, 'utf8').replace(/^version = ".*"$/m, ''));
+rid.update(fs.readFileSync(wtoml, 'utf8').replace(/\r\n/g, '\n').replace(/^version = ".*"$/m, ''));
 rid.update(fs.readFileSync(ICON));
 rid.update(fs.readFileSync(path.join(ROOT, 'product', 'installer.nsi')));
 if (loop) rid.update('edition:loop'); // 启动器按版本编进不同名字；发行版指纹保持原样
@@ -170,6 +173,8 @@ console.log(`\n完成：${OUT}`);
 console.log(`  大小 ${(buf.length / 1048576).toFixed(1)} MB  sha256 ${sha256}`);
 
 // 更新包：latest.json（签名）+ 完整安装包 + 程序包，整个 dist/update 目录传到更新源
+let prev = null; // 上次打包的清单：用来照实说指纹变没变（老用户下程序包还是完整安装包）
+try { prev = JSON.parse(fs.readFileSync(path.join(UPD, 'latest.json'), 'utf8')); } catch { /* 第一次打包 */ }
 fs.rmSync(UPD, { recursive: true, force: true });
 fs.mkdirSync(UPD, { recursive: true });
 const file = `${loop ? 'Loop' : 'VPSConsole'}-Setup-${VERSION}.exe`;
@@ -190,4 +195,6 @@ m.sig = crypto.sign(null, Buffer.from(signedText(m)), signKey).toString('base64'
 m.sigV2 = crypto.sign(null, Buffer.from(releaseText(m)), signKey).toString('base64');
 fs.writeFileSync(path.join(UPD, 'latest.json'), JSON.stringify(m, null, 2));
 console.log(`  更新包 ${UPD}（latest.json + ${file} + ${appFile} ${(pkg.length / 1024).toFixed(0)} KB）${notes ? '' : '  ⚠ 没写更新说明 ' + path.relative(ROOT, notesFile)}`);
-console.log(`  运行环境指纹 ${runtimeId}：和上一版相同的老用户只下程序包`);
+if (!prev?.runtime) console.log(`  运行环境指纹 ${runtimeId}（没有上次打包的清单可比）`);
+else if (prev.runtime === runtimeId) console.log(`  运行环境指纹 ${runtimeId}：和上次打包（${prev.version}）相同，从它升级的老用户只下程序包`);
+else console.log(`  ⚠ 运行环境指纹 ${runtimeId}：和上次打包（${prev.version}，${prev.runtime}）不同，老用户要下完整安装包（内置 Node、启动器 / 窗口源码、图标或安装脚本变了）`);

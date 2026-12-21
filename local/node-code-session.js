@@ -536,7 +536,8 @@ function createNodeCodeSessions({
         if (!bin) throw Error(reason);
         const [cmd, args] = driver.directCommand(bin, []);
         entry.box = await box.codeTurn({ state: dir, owner, spec, work: cwd, refs: refDirs, imgDir,
-          bin: { cmd, args }, resourceLimits: cfg.resourceLimits, spawn: codeSpawn, execFileSync: codeExecFileSync });
+          bin: { cmd, args }, resourceLimits: cfg.resourceLimits, spawn: codeSpawn, execFileSync: codeExecFileSync,
+          upstream: configFile.boxUpstream(cfg, spec.executor, spec.slot || 'default') });
         runCwd = box.WORK;
         refDirs = entry.box.refDirs;
         turnDriver = entry.boxDriver = createCodeDriver({ ...driverOptions, ...entry.box.driverOptions, redact: cleanText });
@@ -647,7 +648,9 @@ function createNodeCodeSessions({
     }
 
     if (entry.run.stopped) return stopped();
-    const slotProxy = configFile.hasSlotProxy(cfg, spec.executor, spec.slot || 'default');
+    // Linux 沙箱按 boxUpstream 取上游（要求专属代理的节点没配就拦）；其余模式只查专属代理。
+    const slotProxy = entry.mode === 'bwrap' ? configFile.boxUpstream(cfg, spec.executor, spec.slot || 'default')
+      : configFile.hasSlotProxy(cfg, spec.executor, spec.slot || 'default');
     if (slotProxy) await assertProxyReady(slotProxy, { slot: spec.slot || 'default' });
     step('启动执行者');
     const allows = new Set(Array.isArray(spec.sessionAllows) ? spec.sessionAllows : []);

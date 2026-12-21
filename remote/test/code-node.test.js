@@ -6,6 +6,7 @@ const http = require('node:http');
 const os = require('node:os');
 const path = require('node:path');
 const { setTimeout: delay } = require('node:timers/promises');
+const { waitFor } = require('./helpers/wait-for.js');
 
 const createCodeSession = require('../code-session.js');
 const codeDriver = require('../code-driver.js');
@@ -647,7 +648,7 @@ test('批准与提问往返不超时放行、缩短会话中 poll 间隔、禁�
   });
 
   // 确认会话进行中长轮询超时已缩短到 CODE_POLL_MS（3000ms）
-  await delay(10);
+  await waitFor(() => observedWaitMs, '节点长轮询没进入等待');
   assert.equal(observedWaitMs, h.nodes.CODE_POLL_MS);
   assert.equal(observedWaitMs, 3000);
   assert.equal((await h.get('/flow/code/session', { id: b.id }))[1].pendingApproval.aid, aid);
@@ -1138,8 +1139,10 @@ test('红线：控制面重启标被打断并发 obsolete、并发排队与合�
   assert.equal(r1Dup.dup, true);
 
   // 第一条结束后第二条自动出队，poll 领到 turnN=2 seq=2
-  await delay(30);
-  const p2 = await h.nodePost('worker', 'poll', { running: [] });
+  const p2 = await waitFor(async () => {
+    const p = await h.nodePost('worker', 'poll', { running: [] });
+    return p.codeTurns?.length ? p : null;
+  }, '第二条排队没有自动出队');
   assert.equal(p2.codeTurns.length, 1);
   assert.equal(p2.codeTurns[0].turnN, 2);
   assert.equal(p2.codeTurns[0].seq, 2);
@@ -1148,10 +1151,9 @@ test('红线：控制面重启标被打断并发 obsolete、并发排队与合�
   // 控制面在 turn 2 运行中重启 -> 标被打断、不重放、且向节点发 obsolete 取消
   // 先等第二轮「运行中」真写进会话文件（出队后异步落盘，机器忙时 30ms 不一定够）
   const sessFile = path.join(h.conf, 'flow', 'code-sessions', b1.id + '.json');
-  for (let k = 0; k < 200; k++) {
-    try { const d = JSON.parse(fs.readFileSync(sessFile, 'utf8')); if (d.status === 'running' && d.turns?.at(-1)?.n === 2) break; } catch { /* 写到一半，再等 */ }
-    await delay(20);
-  }
+  await waitFor(() => {
+    try { const d = JSON.parse(fs.readFileSync(sessFile, 'utf8')); return d.status === 'running' && d.turns?.at(-1)?.n === 2; } catch { return false; /* 写到一半，再等 */ }
+  }, { timeout: 10000, message: '第二轮「运行中」没写进会话文件' });
   await h.restartCs();
   const [, afterBoot] = await h.get('/flow/code/session', { id: b1.id });
   assert.equal(afterBoot.running, false);
@@ -1400,12 +1402,10 @@ test('UX-C ①a 新节点：按轮快照随结果回来，撤销 / 回到这里 
   const A = 'a'.repeat(40), B = 'b'.repeat(40), C = 'c'.repeat(40), D = 'd'.repeat(40), E = 'e'.repeat(40);
   // 控制面发起一个要节点做的操作 → 节点 poll 领到 → 回包
   async function viaNode(promise, kind, data, check = () => {}) {
-    let p;
-    for (let i = 0; i < 100; i++) {
-      await delay(20);
-      p = await h.nodePost('worker', 'poll', { running: [] });
-      if (p.codeReads?.length) break;
-    }
+    const p = await waitFor(async () => {
+      const r = await h.nodePost('worker', 'poll', { running: [] });
+      return r.codeReads?.length ? r : null;
+    }, { timeout: 5000, step: 20, message: () => `节点没领到 ${kind}` });
     assert.equal(p.codeReads?.[0]?.kind, kind);
     check(p.codeReads[0]);
     await h.nodePost('worker', 'code-read', { id: p.codeReads[0].id, ok: true, data });
@@ -1524,12 +1524,10 @@ test('UX-C ①b 节点会话从此处分叉：节点建独立副本、复制引�
   await h.registerNode('old', {});
   const A = 'a'.repeat(40), B = 'b'.repeat(40), C = 'c'.repeat(40);
   async function nextRead(kind) {
-    let p;
-    for (let i = 0; i < 150; i++) {
-      await delay(20);
-      p = await h.nodePost('worker', 'poll', { running: [] });
-      if (p.codeReads?.length) break;
-    }
+    const p = await waitFor(async () => {
+      const r = await h.nodePost('worker', 'poll', { running: [] });
+      return r.codeReads?.length ? r : null;
+    }, { timeout: 5000, step: 20, message: () => `节点没领到 ${kind}` });
     assert.equal(p.codeReads?.[0]?.kind, kind);
     return p.codeReads[0];
   }

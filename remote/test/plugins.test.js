@@ -799,6 +799,7 @@ test('发行版和回环暂存包按同一发行根签内置清单，只带列�
   const { tmp } = fixture(t), root = path.join(tmp, 'source');
   fs.mkdirSync(path.join(root, 'local'), { recursive: true });
   save(root, 'remote/plugins/unlisted.js', '不应打包');
+  save(root, 'tools/worker/install.sh', '#!/bin/bash\n'); // 回环版要带的装机脚本（添加 VPS 用）
   const build = require.resolve('../../tools/build-product.js'), load = require('node:module').createRequire(build);
   const run = vm.compileFunction(fs.readFileSync(build, 'utf8').replace(/^#![^\n]*/, ''), ['require', '__dirname', 'process', 'console']);
   const keyPath = path.join(tmp, 'in-memory'), pubPath = path.join(root, 'product', 'update-pubkey.pem');
@@ -821,6 +822,7 @@ test('发行版和回环暂存包按同一发行根签内置清单，只带列�
     const m = manifest.verifyPluginManifest(manifest.readManifest(dir), key);
     assert.equal(m.runtime, 'builtin');
     assert.equal(manifest.verifiedFiles(dir, m).has(m.entry), true);
+    assert.equal(fs.existsSync(path.join(app, 'tools', 'worker', 'install.sh')), edition === 'loop', '装机脚本只进回环版');
   }
   assert.equal(fs.existsSync(keyPath), false);
 });

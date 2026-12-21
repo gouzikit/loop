@@ -70,12 +70,19 @@ async function main(argv, out = s => process.stdout.write(s + '\n')) {
     case 'browser-login':
       return officialLogin(dir, rest[0]);
     case 'join': {
-      if (!rest[0]) throw Error('用法：join <登记文件>');
+      if (!rest[0]) throw Error('用法：join <登记文件 | - 读标准输入>');
       if (fs.existsSync(tokenFile)) throw Error('这台已经登记过；要换名先在窗口工作流页移除旧节点，再删 ' + tokenFile);
-      const j = JSON.parse(fs.readFileSync(rest[0], 'utf8').replace(/^﻿/, ''));
+      // '-'：直接读继承来的 fd 0。runuser 降权后再 open('/dev/stdin') 会 EACCES（管道属 root，12-21 exec-la 真机验收）
+      const j = JSON.parse(fs.readFileSync(rest[0] === '-' ? 0 : rest[0], 'utf8').replace(/^﻿/, ''));
       if (j?.v !== 1 || typeof j.name !== 'string' || !/^[a-f0-9]{64}$/.test(j.token || '')) throw Error('登记文件格式无效');
       // 先写配置再交令牌：节点程序看到令牌时配置已经齐了。沙箱只在 Linux 上开。
-      update({ name: j.name, enabled: true, isolation: process.platform === 'linux' ? 'bwrap' : 'off' });
+      // 预先放好的 node.json（例如回环先写了账号出口）可能只有部分字段：缺的按默认补齐，已有的（代理、开关）原样保留
+      update(cur => {
+        const d = settings.defaults(dir);
+        const executors = Object.fromEntries(Object.entries(d.executors).map(([id, ex]) => [id, { ...ex, ...(cur.executors?.[id] || {}) }]));
+        return { concurrency: cur.concurrency ?? d.concurrency, projects: cur.projects ?? d.projects, executors,
+          name: j.name, enabled: true, isolation: process.platform === 'linux' ? 'bwrap' : 'off' };
+      });
       platform.privateWrite(tokenFile, j.token);
       out('已导入 ' + j.name + '。请删掉登记文件：' + path.resolve(rest[0]));
       return;
