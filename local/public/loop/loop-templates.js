@@ -270,6 +270,7 @@
     function sweepStop(commit) {
       const s = sweep; sweep = null;
       if (!s) return;
+      if (s.raf) { cancelAnimationFrame(s.raf); s.raf = 0; }
       s.list.classList.remove('lp-vt-sweeping');
       s.rows.forEach(row => row.classList.remove('lp-vt-swept'));
       const live = commit && s.token === seq && data && d.open && !sending;
@@ -307,8 +308,14 @@
         s.moved = true;
         s.list.classList.add('lp-vt-sweeping');
       }
+      s.py = p.clientY;
+      sweepAt(s);
+      sweepEdge(s);
+    }, { passive: false });
+    // 手指此刻压着哪一行，算出经过的行再画一遍（划动时、边缘自动滚动后都调）
+    function sweepAt(s) {
       // 手指移出列表也只算到列表边上那一行（看不见的行不碰）
-      const r = s.list.getBoundingClientRect(), y = Math.min(Math.max(p.clientY, r.top + 1), r.bottom - 1);
+      const r = s.list.getBoundingClientRect(), y = Math.min(Math.max(s.py, r.top + 1), r.bottom - 1);
       const at = s.rows.findIndex(row => { const b = row.getBoundingClientRect(); return y >= b.top && y < b.bottom; });
       if (at < 0) return; // 落在行缝里，保持上一次
       // 起点到手指之间的行都算经过（划得快时会跳行），离开范围的退出，新经过的接在后面
@@ -318,7 +325,27 @@
       for (const i of span) if (!s.passed.includes(i)) s.passed.push(i);
       s.full = false;
       sweepPaint(s);
-    }, { passive: false });
+    }
+    // 划到列表上 / 下边缘（离边不到 36px，或已经划出去）：列表自己往那边滚，越靠边越快（每帧 2–14px），
+    // 手指不动也一直滚；滚过来的行照样算经过。离开边缘、滚到头、松手或作废就停
+    const EDGE = 36, STEP = 14;
+    function sweepEdge(s) {
+      if (s.raf) return;
+      const tick = () => {
+        s.raf = 0;
+        if (sweep !== s || !s.moved) return;
+        const r = s.list.getBoundingClientRect();
+        // 只朝手指在划的方向滚：从贴边那一行起划、往里划时不会反着滚
+        const dist = s.py < r.top + EDGE && s.py < s.y ? s.py - (r.top + EDGE) : s.py > r.bottom - EDGE && s.py > s.y ? s.py - (r.bottom - EDGE) : 0;
+        if (!dist) return;
+        const before = s.list.scrollTop;
+        s.list.scrollTop = before + Math.sign(dist) * Math.max(2, Math.round(Math.min(1, Math.abs(dist) / EDGE) * STEP));
+        if (s.list.scrollTop === before) return; // 已经滚到头
+        sweepAt(s);
+        s.raf = requestAnimationFrame(tick);
+      };
+      s.raf = requestAnimationFrame(tick);
+    }
     const sweepEnd = e => {
       const s = sweep;
       if (!s || !touchOf(e, s.id)) return;

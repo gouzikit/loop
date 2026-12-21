@@ -133,8 +133,11 @@ test('样式：展开不改行高、不加动画、不藏字；底子样式和�
   // 底子样式原样
   assert.match(css, /\.lp-titlerow h1 \{ flex: 0 1 auto; min-width: 0; max-width: 60%;/);
   assert.match(css, /\.lp-meta \{ flex: 1 1 0; min-width: 0; text-align: right;/);
-  assert.match(css, /\.lp-jmd \{ display: none; flex: none; max-width: 84px;/);
-  assert.match(css, /@container \(min-width: 300px\) \{ \.lp-jmd \{ display: block; \} \}/);
+  // 左栏模型短签：默认宽度视觉收起但读屏读得到（不用 display:none），拉宽后原样露出
+  assert.match(css, /\.lp-jmd \{ position: absolute; width: 1px; height: 1px; flex: none; max-width: 84px; overflow: hidden; clip: rect\(0 0 0 0\);/);
+  assert.match(css, /@container \(min-width: 300px\) \{ \.lp-jmd \{ position: static; width: auto; height: auto; clip: auto; \} \}/);
+  assert.doesNotMatch(css, /\.lp-jmd \{[^}]*display: none/, '读屏要读得到模型名');
+  assert.match(source('loop/loop-shell.js'), /<span class="lp-jmd"><span class="lp-sr">，模型 <\/span>\$\{esc\(md\)\}<span class="lp-sr">，<\/span><\/span>/, '读出来是「标题，模型 xx，时间」，不和后面的时间粘成一串');
   // B1 的类只出现在自己那段
   assert.doesNotMatch(css.slice(0, a) + css.slice(b), /lp-mfold|lp-mfk\b/);
   const phone = source('loop/loop-phone.css');

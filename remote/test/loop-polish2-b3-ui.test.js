@@ -52,7 +52,8 @@ const videos = ['a.mp4', 'b.mp4', 'c.mp4', 'd.mp4', 'e.mp4', 'f.mp4'];
 const ROW = 40, TOP = 100;
 const rowY = (i) => TOP + i * ROW + ROW / 2;
 
-async function env({ narrow = true, max } = {}) {
+// view：列表一屏露几行（默认全露、不能滚）；露不全时 scrollTop 照浏览器那样夹在 0 到能滚的最大值之间，行跟着往上挪
+async function env({ narrow = true, max, view = videos.length } = {}) {
   const tpl = RECIPES.map(({ id, title, desc, files, options }) => ({ id, title, desc, files: id === 'concat' && max ? [2, max] : files, options }));
   const h = fixture({
     Element: class {},
@@ -83,21 +84,24 @@ async function env({ narrow = true, max } = {}) {
   // 照弹窗真实画出的选片列表搭 DOM：列表 > 行 label > 选框 + 文件名
   const html = part('[data-source]').innerHTML;
   const list = node('div', 'lp-vt-files');
-  list.rect = { top: TOP, bottom: TOP + videos.length * ROW, left: 16, right: 374 };
+  list.rect = { top: TOP, bottom: TOP + view * ROW, left: 16, right: 374 };
   const rows = [...html.matchAll(/<label><input type="checkbox" name="video" data-index="(\d+)"( checked)?><span>/g)].map(([, i, on]) => {
-    const n = Number(i);
     const label = node('label');
-    label.rect = { top: TOP + n * ROW, bottom: TOP + (n + 1) * ROW, left: 16, right: 374 };
     const input = node('input');
     input.type = 'checkbox';
-    input.setAttribute('data-index', n);
+    input.setAttribute('data-index', Number(i));
     input.checked = Boolean(on);
-    input.rect = { top: label.rect.top + 10, bottom: label.rect.top + 30, left: 26, right: 46 };
-    const span = node('span');
-    span.rect = { ...label.rect, left: 56 };
-    label.append(input, span);
+    label.append(input, node('span'));
     return label;
   });
+  let st = 0;
+  const layout = () => rows.forEach((label, n) => {
+    label.rect = { top: TOP + n * ROW - st, bottom: TOP + (n + 1) * ROW - st, left: 16, right: 374 };
+    label.children[0].rect = { top: label.rect.top + 10, bottom: label.rect.top + 30, left: 26, right: 46 };
+    label.children[1].rect = { ...label.rect, left: 56 };
+  });
+  layout();
+  Object.defineProperty(list, 'scrollTop', { get: () => st, set: (v) => { st = Math.min(Math.max(0, (rows.length - view) * ROW), Math.max(0, Math.round(v))); layout(); } });
   assert.equal(rows.length, videos.length, '选片列表应按真实 HTML 画出每一段');
   list.append(...rows);
   d.append(list);
@@ -259,4 +263,70 @@ test('样式只在窄屏生效，写在 B3 自己那段；touchmove 监听不是
   assert.match(seg, /html\.lp-narrow \.lp-vt-files label\.lp-vt-swept\s*\{/);
   for (const rule of seg.match(/^[^\s/*}][^{}]*\{/gm) || []) assert.match(rule, /^html\.lp-narrow /, '每条规则都挂在窄屏下：' + rule);
   assert.doesNotMatch(source('loop/loop.css'), /lp-vt-swe/);
+});
+
+// 手动推帧：requestAnimationFrame 排进队列，frame() 跑一帧
+function frames(t) {
+  let n = 0;
+  const q = new Map();
+  t.h.ctx.requestAnimationFrame = (fn) => { q.set(++n, fn); return n; };
+  t.h.ctx.cancelAnimationFrame = (id) => { q.delete(id); };
+  return { frame() { const L = [...q.values()]; q.clear(); L.forEach((fn) => fn()); }, pending: () => q.size };
+}
+
+test('划到列表下边缘：手指不动列表也往下滚，滚上来的行照样算经过；滚到底就停，松手全算数', async () => {
+  const t = await env({ view: 3 }); // 一屏露 3 行（100–220），还能往下滚 3 行
+  const f = frames(t);
+  t.sweep(0, [rowY(1), 215]); // 划到离下沿 5px：进了边缘区
+  assert.deepEqual(t.checked(), [true, true, true, false, false, false]);
+  assert.equal(t.list.scrollTop, 0, '下一帧才开始滚');
+  f.frame();
+  const first = t.list.scrollTop;
+  assert.ok(first >= 2 && first <= 14, '每帧滚 2–14px：' + first);
+  for (let i = 0; i < 40 && f.pending(); i++) f.frame();
+  assert.equal(t.list.scrollTop, 120, '一直滚到底');
+  assert.equal(f.pending(), 0, '滚到头就不再排帧');
+  assert.deepEqual(t.checked(), [true, true, true, true, true, true], '滚上来的行都算经过');
+  t.touch.end(t.box(0), 215);
+  assert.deepEqual(t.chosen(), videos);
+  assert.match(t.status(), /这一划选上了 5 段/);
+});
+
+test('边缘自动滚：越靠边越快；手指离开边缘就停；只朝手指在划的方向滚；松手或被打断后不再滚', async () => {
+  const t = await env({ view: 3 });
+  const f = frames(t);
+  // 越靠边越快：刚进边缘区慢，划出列表外最快
+  t.sweep(0, [rowY(1), 186]);
+  f.frame();
+  const slow = t.list.scrollTop;
+  t.touch.move(t.box(0), 400);
+  f.frame();
+  assert.ok(slow >= 2 && t.list.scrollTop - slow === 14, `刚进边缘 ${slow}px，划出列表 ${t.list.scrollTop - slow}px`);
+  // 离开边缘：这一帧不滚，也不再排下一帧
+  t.touch.move(t.box(0), 160);
+  const at = t.list.scrollTop;
+  f.frame();
+  assert.equal(t.list.scrollTop, at);
+  assert.equal(f.pending(), 0);
+  t.touch.cancel(t.box(0), 160);
+
+  // 列表已往下滚了 40px：从贴着上沿的第 2 行起往下划，手指还在上沿区里但在往下走，不往上滚
+  const u = await env({ view: 3 });
+  const g = frames(u);
+  u.list.scrollTop = 40;
+  u.touch.start(u.box(1), 120);
+  u.touch.move(u.box(1), 132);
+  g.frame();
+  assert.equal(u.list.scrollTop, 40, '往下划时不往上滚');
+  // 掉头往上划进上沿区：往上滚，滚出来的第 1 行算经过（起点没勾，一路取消）
+  u.touch.move(u.box(1), 104);
+  for (let i = 0; i < 20 && g.pending(); i++) g.frame();
+  assert.equal(u.list.scrollTop, 0);
+  assert.deepEqual(u.checked(), [false, false, false, false, false, false]);
+  // 被打断：排着的帧作废，列表不再动，勾选全部恢复
+  u.list.scrollTop = 40;
+  u.touch.cancel(u.box(1), 104);
+  g.frame();
+  assert.equal(u.list.scrollTop, 40);
+  assert.deepEqual(u.checked(), [true, false, false, false, false, false]);
 });

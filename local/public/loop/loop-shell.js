@@ -217,7 +217,7 @@
       const ic = kid ? '' : ex && !j.byRecipe && window.LPUX ? `<span class="lp-fam-ic" data-ex="${esc(j.executor)}" aria-hidden="true">${esc(LPUX.actMark(j.executor, ex))}</span>` : '<span class="lp-fam-ic lp-fam-none" aria-hidden="true"></span>';
       const at = a && a.t0 ? '' : window.LPUX ? LPUX.sideAt(j) : '';
       return `<button class="lp-row lp-job${kid ? ' lp-kid' : ''}${st.fresh ? ' lp-fresh' : ''}${a ? ' lp-job-act tone-' + a.tone : ''}" data-lp-job="${esc(j.id)}" aria-current="${Boolean(curJob && curJob === j.id)}" title="${esc(tip)}">${mark(st.dot, st.rank === 0)}`
-        + `<span class="lp-l1">${ic}<span class="t">${esc(nm(j))}</span>${md ? `<span class="lp-jmd">${esc(md)}</span>` : ''}<time class="lp-ago" data-at="${Number(at) || ''}"></time></span>`
+        + `<span class="lp-l1">${ic}<span class="t">${esc(nm(j))}</span>${md ? `<span class="lp-jmd"><span class="lp-sr">，模型 </span>${esc(md)}<span class="lp-sr">，</span></span>` : ''}<time class="lp-ago" data-at="${Number(at) || ''}"></time></span>`
         + (a ? `<span class="m"><span class="lp-job-step">${esc(a.step)}</span>${a.t0 ? ` · <span class="lp-clock" data-t0="${Number(a.t0)}"></span>` : ''}</span>` : '') + '</button>';
     };
     const taken = new Set();
@@ -253,7 +253,7 @@
       const fold = more > 0 ? `<button type="button" class="lp-fam-more" data-lp-fam="${esc(f.chat)}" aria-expanded="false" title="展开这个主控对话派出的其余 ${more} 单">+${more}</button>`
         : open && f.kids.length > FAM_SHOWN ? `<button type="button" class="lp-fam-more" data-lp-fam="${esc(f.chat)}" aria-expanded="true">收起</button>` : '';
       return `<div class="lp-famg" role="group" aria-label="${esc('主控对话：' + name)}"><button class="lp-row lp-job lp-famh${f.fresh ? ' lp-fresh' : ''}" data-lp-chat="${esc(f.chat)}" aria-current="${curChat === f.chat}" title="${esc('主控对话 · ' + name + ' · 派出 ' + f.kids.length + ' 单' + (f.fresh ? '，有做完还没看的' : ''))}">${mark(f.st.dot, f.st.rank === 0)}`
-        + `<span class="lp-l1"><span class="lp-fam-ic lp-fam-chat" aria-hidden="true">${ICON.chat}</span><span class="t">${esc(name)}</span><span class="lp-jmd">${f.kids.length} 单</span><time class="lp-ago" data-at="${Number(f.at) || ''}"></time></span></button>`
+        + `<span class="lp-l1"><span class="lp-fam-ic lp-fam-chat" aria-hidden="true">${ICON.chat}</span><span class="t">${esc(name)}</span><span class="lp-jmd"><span class="lp-sr">，</span>${f.kids.length} 单<span class="lp-sr">，</span></span><time class="lp-ago" data-at="${Number(f.at) || ''}"></time></span></button>`
         + shown.map((j) => row(j, true)).join('') + fold + '</div>';
     };
     // 每组里：单独的单 + 落在这组的家，按状态优先级（做完没看的在前）、再按新旧排；组头数字只数摆在这组、状态也属于这组的单

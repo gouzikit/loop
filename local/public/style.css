@@ -1639,3 +1639,12 @@ html[data-phone="1"] [data-agv="rules"] { display: none; }
 .lpv-foot { display: flex; align-items: center; gap: 8px; padding-top: 10px; border-top: 1px solid var(--line); }
 .lpv-foot .grow { flex: 1; }
 @media (max-width: 520px) { .lpv-words th:nth-child(3), .lpv-words td:nth-child(3) { display: none; } }
+/* 旧 Flow 页详情的分体批准按钮（flow.js flSplitHtml，和回环 .lp-apv 同一套）：左边主动作、右边 ▾，菜单沿用 .menu 的样子，靠右往下弹 */
+.fl-apv { position: relative; display: inline-flex; align-items: stretch; vertical-align: middle; }
+.fl-apv > .fl-apv-main { border-top-right-radius: 0; border-bottom-right-radius: 0; }
+.fl-apv > .fl-apv-tg { padding: 0 8px; border-left-color: color-mix(in srgb, var(--on-accent) 30%, var(--accent-2)); border-top-left-radius: 0; border-bottom-left-radius: 0; }
+.fl-apv.open > .fl-apv-tg > span { display: inline-block; transform: rotate(180deg); }
+.fl-apv > .fl-apv-menu { left: auto; right: 0; min-width: 220px; max-width: min(320px, calc(100vw - 32px)); }
+.fl-apv-menu button { align-items: center; color: inherit; }
+.fl-apv-menu button[aria-checked="false"] .fl-apv-ck { visibility: hidden; }
+.fl-apv-menu button:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }

@@ -177,7 +177,7 @@ const PROJ = [{ id: 'todo-api', label: 'todo-api', path: CWD, verify: ['npm test
 // 这台电脑上能派单的项目：示范项目 + 走查里就地加的文件夹（加完后界面会重读节点列表，看到它才算加成）
 const projects = (state) => [...(state.fresh ? [] : PROJ), ...(state.added || [])];
 function localNode(state) {
-  return { config: { enabled: true, name: 'local-pc', concurrency: 2, autoResources: false, preventIdleSleep: true, isolation: 'off',
+  return { config: { enabled: true, name: 'local-pc', concurrency: 2, autoResources: false, preventIdleSleep: true, isolation: 'off', ...state.nodeCfg,
     executors: { claude: { bin: '' }, codex: { bin: '' }, agy: { bin: '' }, opencode: { bin: '' } }, projects: projects(state) },
   effective: { n: 2, reason: 'cap', detail: '按设置的上限', memFree: null, cpu: null }, gateway: { state: 'unconfigured' }, platform: 'win32',
   registered: true, online: true, direct: true, profileLogin: true, issues: [],
@@ -256,6 +256,8 @@ function route(state, method, p, q, body) {
     (state.nodeActs = state.nodeActs || []).push(body.action === 'approve' ? 'approve:' + body.start.id : 'allow:' + body.project + ':' + body.cmds.join('|'));
     return body.action === 'approve' ? { ok: true } : localNode(state);
   }
+  // 设置页保存 / 「恢复默认」：记下来，重读时照着回（不然圆点恢复了又冒回来）
+  if (p === '/api/local-node' && method === 'POST' && body && body.action === 'save') { state.nodeCfg = { ...state.nodeCfg, ...body.config }; return localNode(state); }
   if (p === '/api/local-node') return method === 'POST' && body && body.action === 'gateway' ? { state: 'unconfigured' } : localNode(state);
   // 需求单看板（board.js 读 list）：示范项目没建需求单
   if (p === '/api/vps/board/tickets' && method === 'GET') return { list: [] };
@@ -342,6 +344,7 @@ function route(state, method, p, q, body) {
     case 'tools/nominations': return q.get('count') === '1' ? { mine: 0, review: 0, reports: 0 } : [];
     case 'tools/catalog/icons': return { v: '1', icons: {} };
     case 'code/commands': return { executor: 'claude', commands: [], termCommands: [] };
+    case 'code/files': return { files: ['src/app.js', 'src/db.js', 'src/middleware/error.js', 'src/middleware/auth.js', 'src/routes/todos.js', 'src/lib/paginate.js', 'test/error.test.js', 'test/todos.test.js', 'CHANGELOG.md', 'package.json'].map((path) => ({ path, size: 100 })), changedPaths: ['src/app.js'] };
     default: return undefined;
   }
 }
@@ -468,6 +471,51 @@ async function openAdv(c) {
   await c.run(() => { const d = document.getElementById('lps-adv'); if (!d.open) d.querySelector('summary').click(); });
   await c.until(() => document.getElementById('lps-adv')?.open && localStorage.getItem('lp.setAdv') === '1', '点开「高级」');
 }
+// 不清本机存储、原样重开（看「重开窗口后还记得」）
+async function reloadKeep(c, ready) {
+  await c.cdp.send('Page.reload', { ignoreCache: true });
+  await c.until(() => !document.body.hidden && document.querySelector('#page-lp.on'), '回环界面出来');
+  if (ready) await c.until(ready, '这一屏的内容出来');
+  await c.wait(600);
+}
+const mouse = (c, x, y) => c.cdp.send('Input.dispatchMouseEvent', { type: 'mouseMoved', x, y });
+const center = (c, sel) => c.run((s) => { const r = document.querySelector(s).getBoundingClientRect(); return [r.x + Math.min(20, r.width / 2), r.y + r.height / 2]; }, sel);
+// 标题行元信息：悬停展开后整块重画（内容一变就会这样），逐帧看展开状态有没有掉回收起（第 2 批 B1：重画时闪一下）
+async function hoverRepaint(c) {
+  const [x, y] = await center(c, '.lp-titlerow > .lp-mfold');
+  await mouse(c, x, y); await c.wait(300);
+  const open = () => getComputedStyle(document.querySelector('.lp-titlerow > .lp-mfold > span')).maxWidth === 'none';
+  if (!(await c.run(open))) throw new Error('悬停在元信息上没展开');
+  const frames = await c.run(() => new Promise((res) => {
+    const read = () => (getComputedStyle(document.querySelector('.lp-titlerow > .lp-mfold > span')).maxWidth === 'none' ? 'open' : 'shut');
+    const el = document.getElementById('lp-col'), out = [];
+    el.innerHTML = el.innerHTML; // 模拟整块重画
+    out.push(read());
+    let n = 0; const tick = () => { out.push(read()); if (++n < 6) requestAnimationFrame(tick); else res(out); };
+    requestAnimationFrame(tick);
+  }));
+  if (frames.slice(2).some((f) => f !== 'open')) throw new Error('悬停中整块重画后第 2 帧起掉回收起：' + frames.join(' '));
+}
+// 标题文字和元信息文字中线差多少像素
+const misalign = (c) => c.run(() => {
+  const row = document.querySelector('.lp-titlerow');
+  const mid = (e) => { const r = e.getBoundingClientRect(); return r.top + r.height / 2; };
+  const h = mid(row.querySelector('h1'));
+  return Math.max(...[...row.querySelector('.lp-mfold').children].map((s) => Math.abs(mid(s) - h)));
+});
+// Code 会话侧栏打开「文件」标签（没有就从「+」菜单加）
+async function openFiles(c) {
+  await c.run(() => { if (!document.querySelector('#cm-side:not([hidden])')) document.querySelector('[data-cm="side-toggle"]').click(); });
+  await c.wait(400);
+  const tabs = await c.run(() => [...document.querySelectorAll('[data-cm="tab"]')].map((b) => b.dataset.v));
+  if (tabs.includes('files')) await c.run(() => document.querySelector('[data-cm="tab"][data-v="files"]').click());
+  else {
+    await c.run(() => document.querySelector('[data-cm="tab-new"]').click()); await c.wait(300);
+    await c.run(() => [...document.querySelectorAll('[role=menuitem]')].find((x) => /文件/.test(x.textContent))?.click());
+  }
+  await c.until(() => document.querySelector('[data-cm="f-dir"]'), '文件树出来');
+}
+const fileDirs = (c) => c.run(() => [...document.querySelectorAll('[data-cm="f-dir"]')].map((b) => b.dataset.v + ':' + b.getAttribute('aria-expanded')));
 const WALK = [
   ['设置页云端账号：收在「高级」里、默认收起；没登录写明用电脑和手机扫码都不用登录、要自动接收业务消息再登录；点登录出登录码并打开网页；网页确认后自动接上，显示邮箱、额度、信号源；换密钥只给一次；失效后提示重新登录', async (c) => {
     c.state.cloud = { mode: 'out', posts: [] };
@@ -652,6 +700,73 @@ const WALK = [
     await esc(c);
     await c.until(() => !document.querySelector('.lp-find'), 'Esc 关掉查找条');
     if (c.state.log.some((x) => /stop|interrupt|cancel/.test(x))) throw new Error('Esc 漏到了「停止这一轮」');
+  }],
+  ['标题行元信息（主控对话、单子页）：和标题文字对齐；悬停才展开、移到标题上不展开；展开时整块重画不闪回收起', async (c) => {
+    for (const [name, ls] of [['主控对话', { 'lp.mode': 'chat', 'lp.chat': 'c1' }], ['单子页', { 'lp.mode': 'task', 'lp.job': 'j-r4' }]]) {
+      await open(c, flowLs(ls), () => document.querySelector('.lp-titlerow > .lp-mfold'));
+      const off = await misalign(c);
+      if (off > 2) throw new Error(name + '：标题和元信息文字中线差 ' + off.toFixed(1) + 'px');
+      await hoverRepaint(c);
+      const [hx, hy] = await center(c, '.lp-titlerow > h1');
+      await mouse(c, hx, hy); await c.wait(250);
+      if (await c.run(() => getComputedStyle(document.querySelector('.lp-titlerow > .lp-mfold .lp-mfk')).position === 'static')) throw new Error(name + '：鼠标移到标题上也展开了');
+    }
+  }],
+  ['设置页「改过」圆点：Tab 能到并浮出「恢复默认」，回车只恢复这一项、焦点不掉到页面开头', async (c) => {
+    await open(c, flowLs({ 'lp.mode': 'new' }));
+    await c.run(() => window.go('settings'));
+    await c.until(() => document.querySelector('.lps-dot'), '设置页有改过的项');
+    await c.wait(500);
+    await c.run(() => { const d = document.querySelector('.lps-dot'); const all = [...document.querySelectorAll('button, input, select, a[href], [tabindex]:not([tabindex="-1"])')].filter((e) => e.offsetParent); all[all.indexOf(d) - 1].focus(); });
+    await key(c, { key: 'Tab', code: 'Tab', windowsVirtualKeyCode: 9 });
+    const fv = await c.run(() => { const d = document.activeElement; return { dot: d.classList.contains('lps-dot'), name: d.getAttribute('aria-label') || '', tip: d.classList.contains('lps-dot') && getComputedStyle(d.querySelector('span')).display }; });
+    if (!fv.dot || fv.tip !== 'block' || !fv.name) throw new Error('Tab 到圆点没浮出「恢复默认」或没有读屏名：' + JSON.stringify(fv));
+    const k = await c.run(() => document.activeElement.dataset.k);
+    await key(c, { key: 'Enter', code: 'Enter', windowsVirtualKeyCode: 13, text: '\r' });
+    await c.wait(1200);
+    const after = await c.run((kk) => ({ same: Boolean(document.querySelector(`.lps-dot[data-k="${kk}"]`)), body: document.activeElement === document.body }), k);
+    if (after.same) throw new Error('回车后「' + k + '」的圆点还在');
+    if (after.body) throw new Error('恢复后焦点掉到页面开头');
+  }],
+  ['Code 文件树：合上的文件夹重开窗口还合着；「折叠所有」后按钮改叫「展开所有」、装着改动的文件夹亮小点，重开仍全合', async (c) => {
+    const ready = () => document.querySelector('#cm-pad .lp-msg');
+    await open(c, { 'lp.appMode': 'code', 'lp.codeSess': SESS.id, 'lp.codeGuide': '1' }, ready);
+    await openFiles(c);
+    const d0 = (await fileDirs(c))[0].split(':')[0];
+    await c.run((d) => document.querySelector(`[data-cm="f-dir"][data-v="${d}"]`).click(), d0);
+    await c.wait(300);
+    await reloadKeep(c, ready); await openFiles(c);
+    const kept = await c.run((d) => document.querySelector(`[data-cm="f-dir"][data-v="${d}"]`).getAttribute('aria-expanded'), d0);
+    if (kept !== 'false') throw new Error('重开后「' + d0 + '」没保持合上：' + kept);
+    await c.run(() => document.querySelector('[data-cm="f-foldall"]').click());
+    await c.wait(300);
+    const st = await c.run(() => ({ label: document.querySelector('[data-cm="f-foldall"]').getAttribute('aria-label'), src: Boolean(document.querySelector('[data-cm="f-dir"][data-v="src"] .cm-dotc')), test: Boolean(document.querySelector('[data-cm="f-dir"][data-v="test"] .cm-dotc')) }));
+    if (st.label !== '展开所有文件夹' || !st.src || st.test) throw new Error('全合后按钮名或文件夹小点不对：' + JSON.stringify(st));
+    await reloadKeep(c, ready); await openFiles(c);
+    const all = await fileDirs(c);
+    if (all.some((x) => x.endsWith(':true'))) throw new Error('折叠所有后重开没保持全合：' + all.join(' '));
+  }],
+  ['单子详情改动文件树：分支线对准每层箭头中线；合上的文件夹重开窗口还合着，全开后不留记录', async (c) => {
+    const ready = () => document.querySelector('#lp-ftree.tree .lp-td');
+    await open(c, flowLs({ 'lp.mode': 'task', 'lp.job': 'j-a2' }), ready);
+    // 线画在 层级×14 + 8 处（loop.css B2 段）：和每个文件夹箭头的实际中线比
+    const off = await c.run(() => Math.max(...[...document.querySelectorAll('#lp-ftree .lp-td')].map((b) => {
+      const d = Number(getComputedStyle(b).getPropertyValue('--d')) || 0, a = b.querySelector('svg').getBoundingClientRect();
+      return Math.abs(a.left + a.width / 2 - b.getBoundingClientRect().left - (d * 14 + 8));
+    })));
+    if (off > 0.5) throw new Error('分支线和箭头中线差 ' + off.toFixed(2) + 'px');
+    const line = await c.run(() => { const r = [...document.querySelectorAll('#lp-ftree .lp-fw')].find((x) => Number(x.style.getPropertyValue('--d')) > 0); return r && getComputedStyle(r, '::before').backgroundImage; });
+    if (!line || !/gradient/.test(line)) throw new Error('深一层的文件行没画分支线：' + line);
+    const dir = await c.run(() => document.querySelector('#lp-ftree .lp-td').dataset.dir);
+    const exp = () => c.run((d) => [...document.querySelectorAll('#lp-ftree .lp-td')].find((b) => b.dataset.dir === d)?.getAttribute('aria-expanded'), dir);
+    const click = () => c.run((d) => [...document.querySelectorAll('#lp-ftree .lp-td')].find((b) => b.dataset.dir === d).click(), dir);
+    await click(); await c.wait(200);
+    await reloadKeep(c, ready);
+    if ((await exp()) !== 'false') throw new Error('重开后「' + dir + '」没保持合上');
+    await click(); await c.wait(200);
+    if ((await exp()) !== 'true') throw new Error('再点没展开');
+    const left = await c.run(() => localStorage.getItem('lp.jobFold'));
+    if (left) throw new Error('全开了还留着记录：' + left);
   }],
 ];
 

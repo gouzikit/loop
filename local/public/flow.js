@@ -1001,6 +1001,71 @@ function flRiskBadge(d) {
   if (n) return `<span class="badge off">${n} 个风险项</span>`;
   return d.status !== 'conflict' && d.verify && d.verifyResult?.code === 0 && !d.hardBlock ? '<span class="badge ok">没有风险项</span>' : '';
 }
+// 分体批准按钮（和回环第 2 批 A1 同一套）：宽屏「批准并合并」旁边还能「合并并提交」时合成一个按钮——左边一点即发，右边 ▾ 换另一种。
+// 选过的记成这台电脑的默认（本机 lp.split.merge，和回环共用一个）；两个动作的 data-act / data-a 跟原来的两个按钮一样，
+// 请求只从左边主按钮发（菜单里选了就把主按钮换成它再点一下），能不能批、走哪个接口全照旧
+const FL_SPLIT = {
+  approve: { act: 'fl-do', a: 'approve', label: '批准并合并', note: '把改动合进项目目录' },
+  appc: { act: 'fl-appc', label: '合并并提交', note: '合进去后再记一笔 git 提交' },
+};
+const FL_SPLIT_KEY = 'lp.split.merge';
+const flSplitTip = (k) => '更多批准方式，现在默认：' + FL_SPLIT[k].label;
+const flSplitAttrs = (k, id, sha) => `data-act="${FL_SPLIT[k].act}"${FL_SPLIT[k].a ? ` data-a="${FL_SPLIT[k].a}"` : ''} data-id="${esc(id)}" data-sha256="${esc(sha)}"`;
+function flSplitHtml(keys, id, sha) {
+  let k = ''; try { k = localStorage.getItem(FL_SPLIT_KEY) || ''; } catch { /* 读不了就用第一个 */ }
+  const cur = keys.includes(k) ? k : keys[0];
+  if (keys.length < 2) return `<button class="btn primary sm" ${flSplitAttrs(cur, id, sha)}>${esc(FL_SPLIT[cur].label)}</button>`; // 只有一个动作：跟原来的按钮一样
+  const items = keys.map((x) => `<button type="button" role="menuitemradio" tabindex="-1" aria-checked="${x === cur}" data-apv-pick="${x}"><span>${esc(FL_SPLIT[x].label)}<br><small>${esc(FL_SPLIT[x].note)}</small></span><span class="fl-apv-ck" aria-hidden="true">✓</span></button>`).join('');
+  return `<span class="fl-apv" role="group" aria-label="批准" data-keys="${keys.join(' ')}">`
+    + `<button class="btn primary sm fl-apv-main" ${flSplitAttrs(cur, id, sha)} data-apv-main="${cur}">${esc(FL_SPLIT[cur].label)}</button>`
+    + `<button type="button" class="btn primary sm fl-apv-tg" data-apv-tg="1" aria-haspopup="menu" aria-expanded="false" aria-label="${esc(flSplitTip(cur))}" title="更多批准方式"><span aria-hidden="true">▾</span></button>`
+    + `<span class="menu fl-apv-menu" role="menu" aria-label="更多批准方式" hidden>${items}</span></span>`;
+}
+// 开合菜单、换默认、键盘（▾ 上按上下键打开；菜单里上下 / Home / End 换项，回车确认，Esc 收起回到 ▾，Tab 出去或点别处就收起）
+(function flSplitWire() {
+  if (typeof document === 'undefined' || typeof document.addEventListener !== 'function') return;
+  const boxOf = (el) => el?.closest?.('.fl-apv') || null;
+  const items = (box) => [...box.querySelectorAll('[data-apv-pick]')];
+  const busy = (box) => { const m = box.querySelector('[data-apv-main]'); return !m || m.disabled || m.classList.contains('pending'); };
+  function show(box, on, focus) {
+    const tg = box.querySelector('[data-apv-tg]'), m = box.querySelector('[role="menu"]');
+    if (!tg || !m) return;
+    m.hidden = !on; tg.setAttribute('aria-expanded', String(on)); box.classList.toggle('open', on);
+    if (on) { const L = items(box); (focus === 'last' ? L[L.length - 1] : L.find((x) => x.getAttribute('aria-checked') === 'true') || L[0])?.focus(); }
+    else if (focus) tg.focus();
+  }
+  function choose(box, k) {
+    const main = box.querySelector('[data-apv-main]'), o = FL_SPLIT[k];
+    if (!main || !o || busy(box) || !String(box.dataset.keys || '').split(' ').includes(k)) return;
+    try { localStorage.setItem(FL_SPLIT_KEY, k); } catch { /* 存不了就只管这一次 */ }
+    main.dataset.act = o.act; if (o.a) main.dataset.a = o.a; else delete main.dataset.a;
+    main.dataset.apvMain = k; main.textContent = o.label;
+    box.querySelector('[data-apv-tg]')?.setAttribute('aria-label', flSplitTip(k));
+    for (const it of items(box)) it.setAttribute('aria-checked', String(it.dataset.apvPick === k));
+    show(box, false); main.focus();
+    main.click();
+  }
+  document.addEventListener('click', (e) => {
+    for (const b of document.querySelectorAll('.fl-apv.open')) if (!b.contains(e.target)) show(b, false); // 点到别处就收起
+    const box = boxOf(e.target); if (!box) return;
+    if (e.target.closest('[data-apv-tg]')) { if (!busy(box)) show(box, box.querySelector('[role="menu"]')?.hidden !== false); return; }
+    const it = e.target.closest('[data-apv-pick]');
+    if (it) choose(box, it.dataset.apvPick);
+    else if (e.target.closest('[data-apv-main]')) show(box, false); // 菜单开着直接点左边：照常发，菜单收起
+  }, true);
+  document.addEventListener('keydown', (e) => {
+    const box = boxOf(e.target); if (!box || e.isComposing) return;
+    const open = box.querySelector('[role="menu"]')?.hidden === false, L = items(box), i = L.indexOf(e.target);
+    if (e.key === 'Escape' && open) { e.preventDefault(); e.stopPropagation(); show(box, false, true); return; }
+    if (e.target.closest('[data-apv-tg]') && (e.key === 'ArrowDown' || e.key === 'ArrowUp')) {
+      e.preventDefault(); e.stopPropagation(); if (!busy(box)) show(box, true, e.key === 'ArrowUp' ? 'last' : ''); return;
+    }
+    if (i < 0) return;
+    const to = { ArrowDown: i + 1, ArrowUp: i - 1, Home: 0, End: L.length - 1 }[e.key];
+    if (to !== undefined) { e.preventDefault(); e.stopPropagation(); L[(to + L.length) % L.length].focus(); return; }
+    if (e.key === 'Tab') show(box, false);
+  }, true);
+})();
 function flDetailHtml(id) {
   const d = FL.detail[id];
   if (!d) return '<p class="muted">读取中…</p>';
@@ -1017,8 +1082,8 @@ function flDetailHtml(id) {
           acts.push(mkSlide({ label: '批准并合并', act: 'fl-do', a: 'approve', id, sha256: d.sha256 }));
           if (d.git && d.files && !(typeof window !== 'undefined' && window.lpPhone?.inPhone())) acts.push(mkSlide({ label: '合并并提交', act: 'fl-appc', id, sha256: d.sha256, compact: true }));
         } else {
-          acts.push(`<button class="btn primary sm" data-act="fl-do" data-a="approve" data-id="${id}" data-sha256="${esc(d.sha256)}">批准并合并</button>`);
-          if (d.git && d.files && !(typeof window !== 'undefined' && window.lpPhone?.inPhone())) acts.push(`<button class="btn sm" data-act="fl-appc" data-id="${id}" data-sha256="${esc(d.sha256)}">合并并提交</button>`);
+          const appc = d.git && d.files && !(typeof window !== 'undefined' && window.lpPhone?.inPhone());
+          acts.push(flSplitHtml(appc ? ['approve', 'appc'] : ['approve'], id, d.sha256));
         }
       } else {
         acts.push('<span class="lp-phone-block">这一步要到电脑上做</span>');

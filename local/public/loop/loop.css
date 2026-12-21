@@ -169,8 +169,9 @@ html[data-loop]:has(:is(#page-lp, #page-claude, #page-settings).on) .lp-head { d
 .lp-fam-chat, .lp-fam-none { border: 0; }
 .lp-fam-chat svg { width: 14px; height: 14px; fill: none; stroke: currentColor; stroke-width: 2; stroke-linecap: round; stroke-linejoin: round; }
 /* 左栏任务行的模型名 / 单数小标签。别叫 lp-md：那是对话正文的类，1.2.26 撞名把所有消息正文都藏了 */
-.lp-jmd { display: none; flex: none; max-width: 84px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font: 11px/1.4 var(--mono); color: var(--muted); }
-@container (min-width: 300px) { .lp-jmd { display: block; } }
+/* 左栏默认宽度下不露模型短签（标题不挤），但不能 display:none：读屏要读得到用的哪个模型，所以按 lp-sr 的办法只在视觉上收起 */
+.lp-jmd { position: absolute; width: 1px; height: 1px; flex: none; max-width: 84px; overflow: hidden; clip: rect(0 0 0 0); text-overflow: ellipsis; white-space: nowrap; font: 11px/1.4 var(--mono); color: var(--muted); }
+@container (min-width: 300px) { .lp-jmd { position: static; width: auto; height: auto; clip: auto; } }
 .lp-ago { flex: none; min-width: 2.6em; text-align: right; font-size: 11.5px; line-height: 1.4; color: var(--meta); font-variant-numeric: tabular-nums; white-space: nowrap; }
 /* 做完了还没看：绿点 + 标题加粗；点开就恢复成灰点、正常字重（出错没看：红点 + 加粗） */
 .lp-dot.new { background: var(--ok); }
@@ -2491,6 +2492,10 @@ html:not(.lp-narrow) .lp-side .lp-job:is(:hover, :focus-visible) .lp-jmd { max-w
 .cm-ftree :is(.lp-td, .cm-fr) { position: relative; }
 .cm-ftree :is(.lp-td, .cm-fr)::before { content: ""; position: absolute; top: -1px; bottom: 0; left: 0; width: calc(var(--d, 0) * 14px); pointer-events: none;
   background: repeating-linear-gradient(to right, transparent 0 9.5px, var(--line-2) 9.5px 10.5px, transparent 10.5px 14px); }
+/* 单子详情的改动文件树（#lp-ftree）同样画分支线：这里文件夹行左内边距是 层级×14+2、箭头 12px 宽，箭头中线落在每层 8px 处 */
+#lp-ftree.tree :is(.lp-td, .lp-fw) { position: relative; }
+#lp-ftree.tree :is(.lp-td, .lp-fw)::before { content: ""; position: absolute; top: -1px; bottom: 0; left: 0; width: calc(var(--d, 0) * 14px); pointer-events: none;
+  background: repeating-linear-gradient(to right, transparent 0 7.5px, var(--line-2) 7.5px 8.5px, transparent 8.5px 14px); }
 
 /* -- 第 2 批 · B2 结束 -- */
 

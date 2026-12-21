@@ -1,6 +1,6 @@
 'use strict';
 const { gitRepo } = require('./helpers/git-fixture.js');
-const { test } = require('node:test');
+const { test, after } = require('node:test');
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const os = require('node:os');
@@ -20,9 +20,14 @@ const write = (d, n, data) => {
   fs.writeFileSync(f, data);
 };
 
-function makeRepo(t) {
-  const root = fs.realpathSync.native(fs.mkdtempSync(path.join(process.platform === 'win32' ? os.homedir() : os.tmpdir(), 'np2-')));
-  t.after(() => fs.rmSync(root, { recursive: true, force: true, maxRetries: 3 }));
+// 临时目录整个文件跑完再删：t.after 按注册顺序跑，在这里注册会先于后面的 saveNow 等收尾执行，目录还被占着（Windows EBUSY）
+const roots = [];
+after(() => { for (const r of roots) fs.rmSync(r, { recursive: true, force: true, maxRetries: 5 }); });
+
+function makeRepo() {
+  const base = process.env.VPSC_TEST_TMP || (process.platform === 'win32' ? os.homedir() : os.tmpdir());
+  const root = fs.realpathSync.native(fs.mkdtempSync(path.join(base, 'np2-')));
+  roots.push(root);
   const repo = path.join(root, 'repo');
   const home = path.join(root, 'home');
   const conf = path.join(root, 'conf');
@@ -167,7 +172,7 @@ test('第1项：节点报模型列表与能力标记，自动选档、级联升�
   await a.step();
   assert.equal(hellos.length, 2);
   assert.deepEqual(hellos[1].executors[0].models, ['gpt-5-mini', 'gpt-5-pro']);
-  a.stop();
+  await a.stop(); // 等节点停干净（含 tools/bin 写完）再收尾
 });
 
 test('第2项：节点写单开工前附项目规矩与现状（顺序同 VPS），有 AGENTS.md 不附，且不越出副本止步目录', async t => {
@@ -738,7 +743,7 @@ test('第7项：OpenCode 免费模型每日体检扩到节点，结果和冷却�
     },
   });
   await a.step();
-  a.stop();
+  await a.stop(); // 等节点停干净（含 tools/bin 写完）再收尾
 
   // 节点 A 本机落盘 free-health.json 与 node-cooldown.json，且不含假 key
   const localReport = JSON.parse(fs.readFileSync(path.join(nodeADir, 'free-health.json'), 'utf8'));
@@ -891,7 +896,7 @@ test('边界2：新旧控制面/节点兼容（旧控制面不收 freeHealth/sum
     },
   });
   await a.step();
-  a.stop();
+  await a.stop(); // 等节点停干净（含 tools/bin 写完）再收尾
   assert.equal(seenPoll.freeHealth, undefined);
 });
 

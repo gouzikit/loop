@@ -7,7 +7,7 @@
 // 本机官方 claude + 用户自己登录的账号）；这个对话派出的单（job.chat）插在对话里，点了进任务详情。
 (() => {
   // ff / ffJob：改动页的文件筛选（按单记）；fold：收起的目录（单号\n目录）；emp：没改动的单被点开了改动 / 文件页（UX-C ⑤）
-  const T = { mode: null, version: 0, form: {}, job: null, ws: true, tab: 'diff', closed: new Set(), closedStack: [], html: {}, restored: false, fill: null, chat: null, chats: [], compEnd: 0, ff: '', ffJob: '', fold: new Set(), emp: '', edit: null };
+  const T = { mode: null, version: 0, form: {}, job: null, ws: true, tab: 'diff', closed: new Set(), closedStack: [], html: {}, restored: false, fill: null, chat: null, chats: [], compEnd: 0, ff: '', ffJob: '', fold: new Set(), foldIn: new Set(), emp: '', edit: null };
   const UX = window.LPUX; // 纯函数（loop-ux.js）：发送键、路径链接、下一个待处理、草稿
   const sendKey = () => UX.sendMode((() => { try { return localStorage.getItem('lp.sendKey'); } catch { return ''; } })());
   const chatAttachments = new Map();
@@ -645,7 +645,30 @@
   const view = () => UX.viewGet();
   const wrapOn = () => { const w = flDiffPref().wrap; return w ? w === 'wrap' : true; }; // 和改动工具条的「自动换行」是同一个设置
   const fnum = (f) => (f.bin ? '二进制' : `<span class="lp-add">+${f.add || 0}</span> <span class="lp-del">−${f.del || 0}</span>`);
+  // 第 2 批 B2 补：单子详情的改动文件树也记住合上的文件夹，重开窗口、切走再回来照旧。
+  // 本机 lp.jobFold：{ 单号: { x: [合上的文件夹], t } }；默认全开，全开了就删这条；只留最近用过的几十单
+  const JFOLD = 'lp.jobFold', JFOLD_MAX = 60;
+  function jfoldAll() {
+    let o = null; try { o = JSON.parse(get(JFOLD, '{}')); } catch { /* 坏了就当没记过 */ }
+    return o && typeof o === 'object' && !Array.isArray(o) ? o : {};
+  }
+  function jfoldLoad(id) { // 每单第一次画文件树时读一次，之后以这次窗口里的为准
+    if (T.foldIn.has(id)) return;
+    T.foldIn.add(id);
+    const x = jfoldAll()[id]?.x;
+    if (Array.isArray(x)) for (const dir of x) if (typeof dir === 'string') T.fold.add(id + '\n' + dir);
+  }
+  function jfoldSave(id) {
+    const all = jfoldAll(), pre = id + '\n';
+    delete all[id];
+    const x = [...T.fold].filter((k) => k.startsWith(pre)).map((k) => k.slice(pre.length));
+    if (x.length) all[id] = { x, t: Date.now() };
+    const keep = Object.entries(all).sort((p, q) => (q[1]?.t || 0) - (p[1]?.t || 0)).slice(0, JFOLD_MAX);
+    if (keep.length) put(JFOLD, JSON.stringify(Object.fromEntries(keep)));
+    else { try { localStorage.removeItem(JFOLD); } catch { /* 存不了就只管这一次 */ } }
+  }
   function ftreeHtml(id, d) {
+    jfoldLoad(id);
     const all = d.fileList || [], seen = flSeenSet(id, flParse(d.patch || '')), q = T.ff.trim(), files = UX.fileFilter(all, q), tree = view().tree && !q;
     // ② 已合并的单：每个文件能单独撤（会先确认），撤过的标「已撤销」
     const undone = new Set(d.revertedFiles || []), canUndo = d.revertFile && !d.reverted && !d.reverting && d.status === 'applied' && pCan('POST', '/flow/action', 'revert');
@@ -2786,6 +2809,7 @@
     if (a === 'f-diff') return jumpDiff(b.dataset.path);
     if (a === 'f-dir') { // 目录开合：只换文件清单，焦点留在这一行
       const k = T.job + '\n' + b.dataset.dir; if (T.fold.has(k)) T.fold.delete(k); else T.fold.add(k);
+      jfoldSave(T.job);
       treeRefresh();
       const again = [...sec.querySelectorAll('.lp-td')].find((x) => x.dataset.dir === b.dataset.dir); if (again) again.focus();
       return;

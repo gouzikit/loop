@@ -9,7 +9,8 @@ const { EventEmitter } = require('events');
 
 function harness(t, extra = {}) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'vpsc-chatl-'));
-  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  // 先把防抖里待写的对话落盘再删：不然 300ms 定时器可能正好在删 conf 时写进去（VPS 上偶发 ENOTEMPTY），或删完又建回来
+  t.after(() => { chat.flush(); fs.rmSync(dir, { recursive: true, force: true, maxRetries: 3 }); });
   const home = fs.realpathSync(fs.mkdtempSync(path.join(dir, 'home-')));
   const proj = fs.realpathSync(fs.mkdtempSync(path.join(dir, 'proj-')));
   const other = fs.realpathSync(fs.mkdtempSync(path.join(dir, 'other-')));

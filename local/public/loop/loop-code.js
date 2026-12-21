@@ -59,6 +59,7 @@
     code: svg('<path d="m16 18 6-6-6-6M8 6l-6 6 6 6"/>'),
     dup: svg('<rect x="8" y="8" width="13" height="13" rx="2"/><path d="M16 8V5a2 2 0 0 0-2-2H5a2 2 0 0 0-2 2v9a2 2 0 0 0 2 2h3"/>'),
     fold: svg('<path d="M12 3v6M9 6l3 3 3-3M12 21v-6M9 18l3-3 3 3M4 12h16"/>'),
+    unfold: svg('<path d="M12 3v6M9 6l3-3 3 3M12 21v-6M9 18l3 3 3-3M4 12h16"/>'),
     tree: svg('<path d="M10 6h10M10 12h10M10 18h10M4 6h2M4 12h2M4 18h2"/>'),
     max: svg('<path d="M15 3h6v6M9 21H3v-6M21 3l-7 7M3 21l7-7"/>'),
     min: svg('<path d="M4 14h6v6M20 10h-6V4M14 10l7-7M3 21l7-7"/>'),
@@ -2362,8 +2363,10 @@
     else if (qx) tree = shown.slice(0, 300).map((f) => fileRow(f, f.path, 0, changed)).join('');
     else {
       const shut = (dir) => F.fold.has(dir);
+      // 合着的文件夹里有本会话改过的文件：文件夹这一行也亮小点（展开时文件行自己有点，不重复）
+      const hasChg = (dir) => [...changed].some((x) => x.startsWith(dir + '/'));
       tree = UX.fileTree(shown).filter((r) => !r.up.some(shut)).slice(0, 1500).map((r) => (r.file ? fileRow(r.file, r.label, r.depth, changed)
-        : `<button type="button" class="lp-td" data-cm="f-dir" data-v="${esc(r.dir)}" aria-expanded="${!shut(r.dir)}" style="--d:${r.depth}">${I.right}<span class="mono t">${esc(r.label)}</span><span class="mono m">${r.n}</span></button>`)).join('');
+        : `<button type="button" class="lp-td" data-cm="f-dir" data-v="${esc(r.dir)}" aria-expanded="${!shut(r.dir)}" style="--d:${r.depth}">${I.right}<span class="mono t">${esc(r.label)}</span>${shut(r.dir) && hasChg(r.dir) ? '<span class="cm-dotc" title="里面有本会话改过的文件" aria-hidden="true"></span><span class="lp-sr">，里面有本会话改过的文件</span>' : ''}<span class="mono m">${r.n}</span></button>`)).join('');
     }
     const p = F.path, f = F.file, can = /\.(md|markdown|html?|svg)$/i.test(p) ? 'both' : 'one', mode = F.mode[p] || 'view';
     const crumbs = p ? p.split('/').map((x, i, a) => `<span${i === a.length - 1 ? ' class="cur"' : ''}>${esc(x)}</span>`).join('<span class="sep">/</span>') : '';
@@ -2372,7 +2375,7 @@
       + (p && can === 'both' ? `<span class="cm-seg" role="group" aria-label="怎么看">${btn('pv-mode', I.eye, '预览', `data-v="view" aria-pressed="${mode === 'view'}"`)}${btn('pv-mode', I.code, '源码', `data-v="code" aria-pressed="${mode === 'code'}"`)}</span>` : '')
       + (p && changed.has(p) ? `<button type="button" class="btn sm ghost" data-cm="vjump" data-v="${esc(p)}">看改动</button>` : '')
       + (p ? btn('f-copy', I.dup, '复制文件内容') : '') + '<span class="cm-vsep" aria-hidden="true"></span>'
-      + btn('f-foldall', I.fold, '折叠所有文件夹') + btn('f-tree', I.tree, (FP.tree ? '隐藏' : '显示') + '文件树 Ctrl+Shift+Y', `aria-pressed="${FP.tree}"`)
+      + (foldedAll(F) ? btn('f-foldall', I.unfold, '展开所有文件夹') : btn('f-foldall', I.fold, '折叠所有文件夹')) + btn('f-tree', I.tree, (FP.tree ? '隐藏' : '显示') + '文件树 Ctrl+Shift+Y', `aria-pressed="${FP.tree}"`)
       + btn('f-more', I.dots, '更多', 'aria-haspopup="menu" aria-expanded="false"') + '</div>';
     return `<div class="cm-pvwrap">${head}<div class="cm-pv" id="cm-pv" data-path="${esc(p)}">${p ? (f ? '' : UX.skel('lines', '正在读取文件…')) : `<p class="lp-none">${fpref().tree ? '在文件树里选一个文件' : '打开文件树后选一个文件'}</p>`}</div></div>
       <div class="cm-tree"><input type="search" id="cm-ff" class="lp-ff" value="${esc(F.q)}" placeholder="筛选文件…" aria-label="筛选文件：空格分开多个词" autocomplete="off" spellcheck="false">
@@ -3759,9 +3762,11 @@
     if (Object.keys(CM.foldMem).length) put(FOLD_KEY, JSON.stringify(CM.foldMem));
     else { try { localStorage.removeItem(FOLD_KEY); } catch { /* 存不了就只管这一次 */ } }
   }
+  // 全都合着：「折叠所有」这时按下去是全部展开，按钮和菜单都改叫「展开所有文件夹」
+  const foldedAll = (F) => { const dirs = treeDirs(F.list); return dirs.length > 0 && dirs.every((d) => F.fold.has(d)); };
   function foldAll() {
     const F = CM.files, dirs = treeDirs(F.list);
-    const all = dirs.length && dirs.every((d) => F.fold.has(d));
+    const all = foldedAll(F);
     F.fold = all ? new Set() : new Set(dirs);
     // B2：每个文件夹单独记住的开合一起清掉，只留「全合」（再点一次「全开」就是默认，连这条也删）
     if (dirs.length) foldSave(F, S0(), all ? 'open' : 'fold');
@@ -3778,7 +3783,7 @@
       { label: '显示文件树', keys: 'Ctrl+Shift+Y', check: P.tree, act: () => fset({ tree: !P.tree }) },
       { label: '文件树位置', desc: { auto: '自动', left: '左侧', right: '右侧' }[P.pos], sub: () => [['auto', '自动'], ['left', '左侧'], ['right', '右侧']].map(([v, l]) => ({ label: l, check: P.pos === v, act: () => fset({ pos: v, tree: true }) })) },
       { sep: 1 },
-      { label: '折叠所有文件夹', act: foldAll },
+      { label: foldedAll(CM.files) ? '展开所有文件夹' : '折叠所有文件夹', act: foldAll },
       { sep: 1 },
       { label: '自动换行', check: P.wrap, act: () => fset({ wrap: !P.wrap }) },
       { label: '制表符宽度', desc: String(P.tab), sub: () => [2, 4, 8].map((n) => ({ label: String(n), check: P.tab === n, act: () => fset({ tab: n }) })) },

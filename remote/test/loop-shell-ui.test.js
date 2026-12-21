@@ -622,7 +622,7 @@ test('左栏「做完了还没看」：绿点 + 加粗，点开即清；统一�
   assert.doesNotMatch(rowOf('old'), /lp-fresh|lp-dot new/, '升级（第一次用）之前做完的算看过');
   assert.ok(html.indexOf('data-lp-job="bad1"') < html.indexOf('data-lp-job="ok1"') && html.indexOf('data-lp-job="ok1"') < html.indexOf('data-lp-job="old"'), '已结束里：出错没看 > 做完没看 > 其余');
   // 固定列：家图标 + 标题 + 模型短签 + 右对齐短时间（时间由 tickTimes 填字，不进 HTML）
-  assert.match(rowOf('ok1'), /<span class="lp-l1"><span class="lp-fam-ic" data-ex="codex" aria-hidden="true">Cx<\/span><span class="t">刚做完<\/span><span class="lp-jmd">GPT-6.2 Sol<\/span><time class="lp-ago" data-at="\d+"><\/time><\/span>/);
+  assert.match(rowOf('ok1'), /<span class="lp-l1"><span class="lp-fam-ic" data-ex="codex" aria-hidden="true">Cx<\/span><span class="t">刚做完<\/span><span class="lp-jmd"><span class="lp-sr">，模型 <\/span>GPT-6.2 Sol<span class="lp-sr">，<\/span><\/span><time class="lp-ago" data-at="\d+"><\/time><\/span>/);
   assert.equal(h.ctx.LPUX.shortAgo(ago(5)), '5分'); assert.equal(h.ctx.LPUX.shortAgo(Date.now() - 3 * 36e5), '3小时'); assert.equal(h.ctx.LPUX.shortAgo(Date.now() - 10e3), '刚刚');
   assert.equal(h.doc.title, '(3) 回环', '等批准 1 + 做完没看 2');
   // 点开（任务页打开这一单）就清：小点消掉、标题数字跟着减

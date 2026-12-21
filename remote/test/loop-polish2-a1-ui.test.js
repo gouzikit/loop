@@ -156,7 +156,9 @@ function env({ vpsAction, ask } = {}) {
     return e;
   };
   const menu = () => q('[role="menu"]');
-  return { ...h, ...page, doc, posts, render, q, click, press, menu };
+  // 旧 Flow 页（flow.js）的详情：画出来挂成小 DOM；它的监听挂在 document 上，document.querySelectorAll 也指到这一块
+  const mount = (html) => { col = parse(html); doc.querySelectorAll = (sel) => col.querySelectorAll(sel); return col; };
+  return { ...h, ...page, doc, posts, render, q, click, press, menu, mount, parse };
 }
 
 test('A1 落点：能合并并提交的单合成分体按钮；只能批准的单、手机窄屏都保持原样', () => {
@@ -350,4 +352,57 @@ test('A1 样式只写在 loop.css 的 A1 段里，减弱动效时不转箭头', 
   assert.match(mine, /prefers-reduced-motion: reduce[^}]*lp-apv-tg svg \{ transition: none; \}/);
   for (const m of mine.matchAll(/transition: transform \.(\d+)s/g)) assert.ok(Number('0.' + m[1]) <= 0.2, '动效不超过 200ms');
   assert.doesNotMatch(mine, /box-shadow|backdrop-filter|keyframes|#[0-9a-f]{3,8}\b/i, '只用现有配色变量，不加投影、毛玻璃、弹跳');
+});
+
+test('旧 Flow 页详情：宽屏同样合成分体按钮、和回环共用本机默认；▾ 开合、Esc 回到 ▾、点别处收起；选「合并并提交」记默认并只发一次', async () => {
+  const h = env();
+  h.FL.detail.j1 = job('j1');
+  const html = h.ctx.flDetailHtml('j1');
+  assert.equal((html.match(/class="btn primary sm fl-apv-main"/g) || []).length, 1);
+  assert.doesNotMatch(html, /<button class="btn sm" data-act="fl-appc"/, '不再单独摆「合并并提交」');
+  assert.match(html, /fl-apv-main" data-act="fl-do" data-a="approve" data-id="j1" data-sha256="[0-9a-f]{64}" data-apv-main="approve">批准并合并</);
+  assert.match(html, /aria-haspopup="menu" aria-expanded="false" aria-label="更多批准方式，现在默认：批准并合并"/);
+  assert.match(html, /data-act="fl-do" data-a="reject"/, '拒绝还在，不进菜单');
+  const menuHtml = html.slice(html.indexOf('role="menu"'), html.indexOf('</span></span>', html.indexOf('role="menu"')));
+  assert.doesNotMatch(menuHtml, /data-act=/, '请求只从主按钮出去');
+  // 不是 git 目录：就是原来那个按钮
+  h.FL.detail.j1 = job('j1', { git: false });
+  assert.match(h.ctx.flDetailHtml('j1'), /<button class="btn primary sm" data-act="fl-do" data-a="approve" data-id="j1" data-sha256="[0-9a-f]{64}">批准并合并<\/button>/);
+  // 回环里选过的默认，这里也认
+  h.FL.detail.j1 = job('j1');
+  h.ctx.localStorage.setItem('lp.split.merge', 'appc');
+  assert.match(h.ctx.flDetailHtml('j1'), /fl-apv-main" data-act="fl-appc" data-id="j1"/);
+  h.ctx.localStorage.removeItem('lp.split.merge');
+
+  const root = h.mount(h.ctx.flDetailHtml('j1'));
+  const q = (s) => root.querySelector(s), menu = () => q('[role="menu"]'), main = q('[data-apv-main]'), tg = q('[data-apv-tg]');
+  h.click(tg);
+  assert.equal(menu().hidden, false); assert.equal(tg.getAttribute('aria-expanded'), 'true');
+  assert.equal(h.doc.activeElement, q('[data-apv-pick="approve"]'), '打开后焦点落在当前默认那项');
+  h.press('ArrowDown');
+  assert.equal(h.doc.activeElement, q('[data-apv-pick="appc"]'));
+  h.press('Escape');
+  assert.equal(menu().hidden, true); assert.equal(h.doc.activeElement, tg, 'Esc 收起回到 ▾');
+  h.press('ArrowUp');
+  assert.equal(menu().hidden, false); assert.equal(h.doc.activeElement, q('[data-apv-pick="appc"]'), '▾ 上按上键打开、落在最后一项');
+  h.click(h.parse('<p>别处</p>').querySelector('p'));
+  assert.equal(menu().hidden, true, '点别处收起');
+  assert.equal(h.posts.length, 0);
+
+  h.click(tg);
+  h.click(q('[data-apv-pick="appc"]'));
+  assert.equal(h.ctx.localStorage.getItem('lp.split.merge'), 'appc');
+  assert.equal(main.dataset.act, 'fl-appc'); assert.equal(main.dataset.a, undefined); assert.equal(main.textContent, '合并并提交');
+  assert.equal(tg.getAttribute('aria-label'), '更多批准方式，现在默认：合并并提交');
+  await pause(); await pause();
+  assert.equal(h.posts.length, 1);
+  assert.deepEqual({ ...h.posts[0], commit: Boolean(h.posts[0].commit) }, { id: 'j1', action: 'approve', sha256: sha, commit: true });
+});
+
+test('旧 Flow 页分体按钮的样式写在 style.css（旧页只加载它），菜单沿用 .menu、靠右；勾只在当前项', () => {
+  const css = source('style.css');
+  assert.match(css, /\.fl-apv \{ position: relative; display: inline-flex;/);
+  assert.match(css, /\.fl-apv > \.fl-apv-menu \{ left: auto; right: 0;/);
+  assert.match(css, /\.fl-apv-menu button\[aria-checked="false"\] \.fl-apv-ck \{ visibility: hidden; \}/);
+  assert.match(source('flow.js'), /class="menu fl-apv-menu" role="menu"/);
 });

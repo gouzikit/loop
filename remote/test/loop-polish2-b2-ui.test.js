@@ -328,14 +328,14 @@ const FILES = [
 const DIRS = ['docs', 'docs/img', 'src', 'src/lib'];
 const detail = (id, cwd) => ({ id, cwd, msgs: [], turns: [], queue: [], executor: 'codex' });
 
-function treeEnv({ store, cwd = 'G:\\work\\proj', sid = 'csB2one', files = FILES, storage } = {}) {
+function treeEnv({ store, cwd = 'G:\\work\\proj', sid = 'csB2one', files = FILES, storage, changed = [] } = {}) {
   const caps = { executors: [{ id: 'codex', available: true }] }, envs = { list: [{ id: 'local', supported: true, online: true }] };
   let list = files;
   const h = fixture({
     LPT: { mode: 'code', page() {}, showPage() {} },
     vps: (url) => {
       const key = url.slice('/flow/code/'.length);
-      if (key.startsWith('files?')) return Promise.resolve({ files: list, changedPaths: [] });
+      if (key.startsWith('files?')) return Promise.resolve({ files: list, changedPaths: changed });
       return Promise.resolve({ envs, caps, sessions: { list: [] } }[key]);
     },
     ResizeObserver: class { observe() {} unobserve() {} disconnect() {} },
@@ -444,6 +444,42 @@ test('B2 文件树：「折叠所有」清掉每个文件夹的记录，只留�
   assert.equal(t2.rec(), null);
 });
 
+test('B2 文件树：全都合着时按钮和 ⋯ 菜单都改叫「展开所有文件夹」，点了全开后改回「折叠所有」', async () => {
+  const t = treeEnv();
+  await t.open();
+  const fb = () => t.side.querySelector('[data-cm="f-foldall"]');
+  assert.equal(fb().getAttribute('aria-label'), '折叠所有文件夹');
+  fb().click();
+  assert.equal(fb().getAttribute('aria-label'), '展开所有文件夹', '全合以后再按就是全开，名字跟着改');
+  assert.equal(fb().title, '展开所有文件夹');
+  t.dirBtn('src').click(); // 开了一个：又能「折叠所有」
+  assert.equal(fb().getAttribute('aria-label'), '折叠所有文件夹');
+  t.dirBtn('src').click(); // 手动一个个合到全合，也算全合
+  assert.equal(fb().getAttribute('aria-label'), '展开所有文件夹');
+  fb().click();
+  assert.deepEqual(t.expanded(), DIRS);
+  assert.equal(fb().getAttribute('aria-label'), '折叠所有文件夹');
+  // ⋯ 菜单里那一项用同一个判断
+  const src = require('fs').readFileSync(require('path').join(__dirname, '../../local/public/loop/loop-code.js'), 'utf8');
+  assert.match(src, /label: foldedAll\(CM\.files\) \? '展开所有文件夹' : '折叠所有文件夹', act: foldAll/);
+});
+
+test('B2 文件树：合着的文件夹里有本会话改过的文件，文件夹行亮小点并读出来；展开后点回到文件行上，不重复', async () => {
+  const t = treeEnv({ changed: ['src/lib/a.js'] });
+  await t.open();
+  const dot = (d) => Boolean(t.dirBtn(d)?.querySelector('.cm-dotc'));
+  assert.deepEqual(DIRS.filter(dot), [], '都开着：只有文件行自己的点');
+  t.side.querySelector('[data-cm="f-foldall"]').click();
+  assert.deepEqual(['docs', 'src'].filter(dot), ['src'], '全合：只有装着改动的 src 亮');
+  assert.equal(t.dirBtn('src').querySelector('.cm-dotc').getAttribute('aria-hidden'), 'true');
+  assert.match(t.dirBtn('src').querySelector('.lp-sr').textContent, /里面有本会话改过的文件/, '读屏读得到');
+  t.dirBtn('src').click();
+  assert.deepEqual(['src', 'src/lib'].filter(dot), ['src/lib'], '开了 src：点挪到还合着的 src/lib');
+  t.dirBtn('src/lib').click();
+  assert.deepEqual(DIRS.filter(dot), [], '全开：文件夹都不亮');
+  assert.ok(t.side.querySelector('.cm-fr[data-v="src/lib/a.js"] .cm-dotc'), '文件行的点照旧');
+});
+
 test('B2 文件树：本机存储用不了（隐私模式 / 被禁）也不报错，这次窗口里照样记着', async () => {
   const boom = () => { throw Error('存储被禁'); };
   const t = treeEnv({ storage: { getItem: boom, setItem: boom, removeItem: boom } });
@@ -478,10 +514,23 @@ test('B2 样式只写在本单分段里：实线 / 虚线切换、分支线用 -
   assert.match(seg, /\.lp-filedrag-on \.lp-dropmask \{ border-style: solid;/);
   assert.match(seg, /\.lp-filedrag-on \.lp-dropmask \.lp-dm-go \{ display: none; \}/);
   assert.match(seg, /\.cm-ftree :is\(\.lp-td, \.cm-fr\)::before \{[^}]*width: calc\(var\(--d, 0\) \* 14px\);[^}]*transparent 0 9\.5px, var\(--line-2\) 9\.5px 10\.5px/);
+  // 单子详情的改动文件树：文件夹行内边距 层级×14+2、箭头 12px，线落在每层 8px（浏览器走查量过箭头中线）
+  assert.match(seg, /#lp-ftree\.tree :is\(\.lp-td, \.lp-fw\)::before \{[^}]*width: calc\(var\(--d, 0\) \* 14px\);[^}]*transparent 0 7\.5px, var\(--line-2\) 7\.5px 8\.5px/);
+  assert.match(css, /\.lp-td \{[^}]*padding: 3px 6px 3px calc\(var\(--d, 0\) \* 14px \+ 2px\);/, '线的位置按这个内边距算的，改了要一起改');
   assert.doesNotMatch(seg, /animation|transition|keyframes|box-shadow|backdrop-filter|#[0-9a-f]{3,8}\b/i, '不加动画、光晕、写死的颜色');
   const rest = css.slice(0, a) + css.slice(b);
   assert.doesNotMatch(rest, /lp-filedrag-on|lp-dm-go|lp-dm-on/, '别的分段里没有 B2 的样式');
   // 原来的虚线遮罩没动
   assert.match(css, /\.lp-dropmask \{ display: none; position: absolute; inset: -1px; z-index: 2; border: 2px dashed var\(--lp-accent\);/);
   assert.match(css, /\.lp-filedrag \.lp-dropmask \{ display: grid; \}/);
+});
+
+test('B2 单子详情改动文件树：点开合时存本机 lp.jobFold，画树时按单读回；全开删条目、只留最近几十单', () => {
+  const src = source('loop/loop-task.js');
+  assert.match(src, /const JFOLD = 'lp\.jobFold', JFOLD_MAX = 60;/);
+  assert.match(src, /function ftreeHtml\(id, d\) \{\s*jfoldLoad\(id\);/, '画树前先读回这一单记住的');
+  assert.match(src, /if \(T\.fold\.has\(k\)\) T\.fold\.delete\(k\); else T\.fold\.add\(k\);\s*jfoldSave\(T\.job\);/, '点了就存');
+  assert.match(src, /if \(x\.length\) all\[id\] = \{ x, t: Date\.now\(\) \};/, '全开（没有合上的）就不留这条');
+  assert.match(src, /\.slice\(0, JFOLD_MAX\)/);
+  assert.match(src, /catch \{ \/\* 坏了就当没记过 \*\/ \}/, '存的东西坏了不报错');
 });

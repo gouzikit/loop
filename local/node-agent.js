@@ -525,6 +525,7 @@ function agent({ dir, token, publicKey, post = transport(token), inspect = capab
     recovery ||= Promise.resolve(leases.recover()).finally(() => { recovery = null; });
     await recovery;
   }
+  let toolsPrep = null; // 正在往 tools/bin 放 node.exe（跨盘是复制，要几秒）：停机要等它写完，不然调用方紧接着删目录会 EBUSY
   function stop() {
     closing = true; abort.abort(); offGit();
     for (const item of checksRunning.values()) item.controller.abort();
@@ -532,7 +533,7 @@ function agent({ dir, token, publicKey, post = transport(token), inspect = capab
     const codeStop = Promise.resolve(codeSessions.stop()).catch(() => { /* 忽略 Code 会话停机清理异常 */ });
     Promise.allSettled([...[...active.values()].map(j => j.task), ...codeSessions.tasks(), codeStop]).then(() => gateway.stop());
     // 派单收尾照旧在后台（CM-B 之前 stop 不等派单）；调用方只等 Code 会话停干净（进程已杀）
-    return Promise.allSettled([...codeSessions.tasks(), codeStop]).then(() => {});
+    return Promise.allSettled([...codeSessions.tasks(), codeStop, toolsPrep]).then(() => {});
   }
   function readConfig() {
     if (!registrationCurrent()) { stop(); return; }
@@ -833,7 +834,7 @@ function agent({ dir, token, publicKey, post = transport(token), inspect = capab
       locksRecovered = true;
       try { const n = require('./node-hybrid.js').recover(dir); if (n) log(`解开了上次没解的原片只读（${n} 单）`); } catch { log('原片只读解除失败，下次启动再试'); }
       // N2 ④-2：AI 用的自带 node / npm 目录（Code 会话不经 runJob，这里先备好）
-      require('./exec-tools.js').prepare(dir).catch(e => log('回环自带的 node / npm 没备好：' + e.message));
+      toolsPrep = require('./exec-tools.js').prepare(dir).catch(e => log('回环自带的 node / npm 没备好：' + e.message));
     }
     refreshMaps();
     if (cfg.isolation === 'bwrap' && !active.size && !checksRunning.size && now() - lastSweep >= 3600000) {

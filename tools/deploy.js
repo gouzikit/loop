@@ -206,7 +206,7 @@ if (!FULL_LOCAL) {
   }
 }
 // VPS 全量先在后台开跑，和本机测试并行；本机测完再等它的结果。
-let vpsJob = null;
+let vpsJob = null, localFail = '';
 if (vpsFull && !process.argv.includes('--check')) {
   if (dirtyCode.length) fail('有没提交的代码改动（' + dirtyCode.slice(0, 3).join('、') + (dirtyCode.length > 3 ? ' 等' : '') + '）：VPS 全量要按提交跑，先提交；或加 --full 在本机跑全量');
   const { stamps } = require('./vps-test.js');
@@ -223,7 +223,7 @@ if (vpsFull && !process.argv.includes('--check')) {
     const wrapper = 'const r=require("child_process").spawnSync(process.execPath,[process.argv[1],process.argv[2]],{stdio:"inherit"});' +
       'require("fs").writeFileSync(process.argv[3],String(r.status===0?0:1))';
     require('child_process').spawn(process.execPath, ['-e', wrapper, path.join(__dirname, 'vps-test.js'), head, vpsJob.status],
-      { stdio: ['ignore', out, out], windowsHide: true }).unref();
+      { stdio: ['ignore', out, out], windowsHide: true, detached: true }).unref(); // 自成进程组：本机这边 Ctrl+C 或出错退出，VPS 那轮照样跑完、留记录
     fs.closeSync(out);
     console.log('VPS 全量：已在后台开跑（' + head.slice(0, 7) + '），和本机测试同时进行');
   }
@@ -237,8 +237,14 @@ else if (tests.length) {
   if (process.platform === 'win32') env.NODE_OPTIONS = [env.NODE_OPTIONS, '--require=' + JSON.stringify(path.join(__dirname, 'test', 'win-rm-preload.js'))].filter(Boolean).join(' ');
   // Windows 限并发、只超时的文件单独复跑一次（见 tools/test/run-files.js）
   const r = require('./test/run-files.js').run(tests, { env });
-  if (r.status !== 0) { console.error(r.out.split('\n').filter((l) => /^not ok|error:|expected|actual|单独复跑/.test(l.trim())).slice(0, 30).join('\n')); fail('单元测试没过（' + r.sum + '）'); }
-  console.log('单元测试：' + r.sum);
+  if (r.status !== 0) {
+    console.error(r.out.split('\n').filter((l) => /^not ok|error:|expected|actual|单独复跑/.test(l.trim())).slice(0, 30).join('\n'));
+    // VPS 全量还在后台跑，不能马上退出：12-20 本机一条偶发失败就退出，后台那个子进程被连带杀掉，
+    // VPS 跑完了却没留记录、也没复跑失败文件，只能整轮重来。先等 VPS 出结果、两边一起报；VPS 过了会留记录，本机修好重部署时沿用
+    if (!vpsJob) fail('单元测试没过（' + r.sum + '）');
+    localFail = '本机单元测试没过（' + r.sum + '）';
+    console.error('\n' + localFail + '；先等 VPS 全量出结果一起报告，这次不部署');
+  } else console.log('单元测试：' + r.sum);
 }
 if (vpsFull && process.argv.includes('--check')) console.log('（--check：不跑 VPS 全量；正式部署时会跑或沿用记录）');
 if (vpsJob) {
@@ -253,9 +259,11 @@ if (vpsJob) {
   }
   const log = fs.readFileSync(vpsJob.log, 'utf8').trim();
   if (log) console.log(log);
-  if (fs.readFileSync(vpsJob.status, 'utf8').trim() !== '0') fail('VPS 全量测试没过（日志 .state/vps-test.log）');
-  console.log('VPS 全量用时 ' + Math.round((Date.now() - vpsJob.at) / 60e3) + ' 分钟');
+  const vpsOk = fs.readFileSync(vpsJob.status, 'utf8').trim() === '0';
+  console.log('VPS 全量用时 ' + Math.round((Date.now() - vpsJob.at) / 60e3) + ' 分钟' + (vpsOk ? '，通过（已留记录，同一提交重部署直接沿用）' : ''));
+  if (!vpsOk) fail((localFail ? localFail + '；' : '') + 'VPS 全量测试没过（日志 .state/vps-test.log）');
 }
+if (localFail) fail(localFail);
 { // 守卫规则（tools/guard.js）：修过的问题不许回来
   const r = spawnSync(process.execPath, [path.join(__dirname, 'guard.js')], { encoding: 'utf8' });
   if (r.status !== 0) { console.error(r.stdout.trim()); fail('守卫规则没过'); }

@@ -1071,5 +1071,6 @@ module.exports = function flowChat({ HOME, CONF_DIR, NAME_RE, accounts, usage, l
       compactions: c.compactions.length,
     };
   }
-  return { handle, pickStats, accountInUse, inspect, compact, diagChats: () => chats };
+  // flush：把 300ms 防抖里还没落盘的那次立刻写掉（测试收尾删目录前用，免得定时器在删的同时往 conf 里写）
+  return { handle, pickStats, accountInUse, inspect, compact, diagChats: () => chats, flush: () => { if (saveT) saveNow(); } };
 };
