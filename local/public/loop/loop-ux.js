@@ -833,10 +833,23 @@ const LPUX = (() => {
     return { text: `新发现的插件上架前，先在「${p.name}」的沙箱里试跑一次。`, warn: false };
   }
   // 目录刷新这一行怎么说：在跑 / 上次没跑完 / 平时
-  function refreshText(r) {
+  // maint：本机回环兼任维护者，凌晨多半关机，3 点以后第一次开着时补跑
+  function refreshText(r, maint = false) {
     if (r && r.running) return { text: '正在按收录标准重查目录，一般要几分钟，跑完会提示。', warn: false, running: true };
     if (r && r.last && r.last.ok === false) return { text: '上次刷新没跑完' + (r.last.error ? '：' + r.last.error : '') + '。', warn: true, running: false };
-    return { text: '目录每天凌晨 3 点按收录标准自动刷新一次。', warn: false, running: false };
+    return { text: maint ? '目录每天凌晨 3 点以后，这台电脑第一次开着时按收录标准自动刷新一次。' : '目录每天凌晨 3 点按收录标准自动刷新一次。', warn: false, running: false };
+  }
+  // 脚本命中待看（维护者）：命中的写法怎么说、链到 GitHub 上锁定提交的那一行、条目现在被怎么处理
+  const SCAN_P = { 'pipe-to-shell': '下载后直接交给 shell', iex: 'PowerShell 下载执行', 'exec-remote': '执行网络内容', 'b64-exec': '解码后执行', persistence: '改启动配置或系统文件', 'credential-file': '读凭据文件', 'exfil-host': '外传地址', destructive: '删整个目录', 'download-binary': '下载可执行文件' };
+  const scanLabel = (p) => (Object.hasOwn(SCAN_P, p) ? SCAN_P[p] : String(p || ''));
+  function scanLink(e, h) {
+    if (!e || !h || !/^[\w.-]+\/[\w.-]+$/.test(e.repo || '') || !/^[0-9a-f]{40}$/.test(h.commit || '') || typeof h.file !== 'string' || !h.file) return '';
+    const line = Number.isSafeInteger(h.line) && h.line > 0 ? '#L' + h.line : '';
+    return `https://github.com/${e.repo}/blob/${h.commit}/${h.file.split('/').map(encodeURIComponent).join('/')}${line}`;
+  }
+  function scanState(e) {
+    const held = ((e && e.hits) || []).some((h) => h.held), nr = Boolean(e && e.status === 'notRecommended');
+    return held && nr ? '保留在旧版本、标不推荐' : held ? '保留在旧版本' : nr ? '标不推荐' : '';
   }
   // 回环（本机控制面）的目录跟谁走：接了 VPS 就跟着 VPS 每天的刷新；没接就只有随回环带来的那一份。
   // 旧服务端不回 upstream 字段：返回 null，界面不显示这一行。fmt 把毫秒时间戳变成给人看的时间
@@ -2677,7 +2690,7 @@ const LPUX = (() => {
 
   return { moOk, moGhost, moFlip, moRise, trapTab, skel, codeFeedKeys, followScroll, patchKeyed, partsHtml, codeTurnFold, approvalRisk, jobRiskLevel, toolPlainDesc, jobSourceLabel, looksUnrelated, SIDE_KEY, SIDE_MAX, sideGet, sideSet, sideErrSteps, sideTail, sideSig, sideFirst, sideNext, sideParse, BUG_MODULES,bugRoute, bugModule, bugQuery, bugSize, byteText, awakeState, OB_KEY, OB_STEPS, obGet, obSet, obSteps, obFirstDone, obCode, findHits, findCount, findStep, railMarks, railCur, draftRows, draftMove, draftDrop, draftKeyMove, DRAFT_MODE, draftMode, draftResume, DRAFT_ASK_KEY, draftAskDue, draftAskOff,
     PV_VIEWPORTS, PV_RUN_CONFIRM_TEXT, PV_RUN_RELOAD_HINT, pvViewportLayout, pvCanRunScript, pvValidRunUrl, pvRunErrorText, createHtmlPreview,
-    CAT_SORTS, CAT_KINDS, CAT_SIDES, CAT_PAGE, CAT_SCENES, sceneOf, catQuery, catCount, catBadges, changeText, policyGroups, advisoryText, delistText, probeText, refreshText, syncText, CAT_SCOPES, REPORT_KINDS, nomDone, nomPassed, nomOpenId, nomState, checkRows, checkSummary, nomCounts, rowCatState, iconOwner, monogram, iconInfo, iconKind, KIND_NAME,
+    CAT_SORTS, CAT_KINDS, CAT_SIDES, CAT_PAGE, CAT_SCENES, sceneOf, catQuery, catCount, catBadges, changeText, policyGroups, advisoryText, delistText, probeText, refreshText, scanLabel, scanLink, scanState, syncText, CAT_SCOPES, REPORT_KINDS, nomDone, nomPassed, nomOpenId, nomState, checkRows, checkSummary, nomCounts, rowCatState, iconOwner, monogram, iconInfo, iconKind, KIND_NAME,
     triggerAt, typedCmd, actionRank, HIST_KEY, HIST_MAX, looksSecret, histPush, histStep, histGet, histSave,
     TOOL_NAMES, TRUST_NAME, toolCell, toolSource, toolSub, catFilter, catInstalled, toolUpgrade, toolResultText, checkText,
     WAIT, waiting, sendMode, shouldSend, keyHint, linkPaths, matchFile, lineRow, nextWaiting, draftKey, draftGet, draftPut, folderPath, folderHelp,

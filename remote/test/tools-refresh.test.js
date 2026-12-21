@@ -548,6 +548,43 @@ test('手动立即刷新：不看钟点、不管今天跑没跑过，在跑就�
   assert.ok(await runner.tick());
   assert.equal(runner.status().last.ok, true);
 });
+test('W4 补跑：本机回环当维护者时北京 3 点前不跑，3 点以后第一次检查补跑，当天跑过不再开空轮，次日再跑', async t => {
+  const dir = temp(t);
+  let time = at - 2 * 3600000, calls = 0; // 北京 12-08 凌晨 1 点
+  writeJson(path.join(dir, liveName), { items: [entry], updatedAt: 'init' });
+  const opts = {
+    dir, confDir: dir, store: directory({ dir }), now: () => time,
+    discoverFn: async (_io, s) => { s.done = true; return []; },
+    fetchFn: async () => { throw Error('unexpected network'); },
+    collectFn: async (io, e) => { calls++; return { e, facts: { review: [], malicious: [] } }; }
+  };
+  const runner = refresher({ ...opts, catchUp: true });
+  assert.equal(runner.tick(), undefined);
+  time = at + 7 * 3600000; // 北京上午 10 点才开机
+  assert.equal(refresher(opts).tick(), undefined); // 不补跑的（VPS）照旧只认 3 点那一小时
+  assert.ok(await runner.tick());
+  assert.equal(calls, 1);
+  assert.equal(readJson(path.join(dir, 'tools-refresh-state.json')).date, '2026-12-08');
+  time += 3600000;
+  assert.equal(runner.tick(), undefined); // 同步返回：没开新一轮，状态里不闪「在刷新」
+  assert.deepEqual(runner.status(), { running: false, last: { at: at + 7 * 3600000, ok: true } });
+  time = at + 22 * 3600000; // 北京 12-09 凌晨 1 点：还没到点
+  assert.equal(runner.tick(), undefined);
+  time = at + 26 * 3600000; // 北京 12-09 早上 5 点
+  assert.ok(await runner.tick());
+  assert.equal(calls, 2);
+  // 整轮失败：10 分钟内不重试，过了再试
+  fs.rmSync(path.join(dir, historyName), { recursive: true });
+  fs.writeFileSync(path.join(dir, historyName), '占位：让写变更记录失败');
+  time = at + 50 * 3600000; // 北京 12-10 早上 5 点
+  await assert.rejects(runner.tick());
+  time += 300000;
+  assert.equal(runner.tick(), undefined);
+  fs.rmSync(path.join(dir, historyName));
+  time += 300000;
+  assert.ok(await runner.tick());
+  assert.equal(readJson(path.join(dir, 'tools-refresh-state.json')).date, '2026-12-10');
+});
 test('额度用尽及时停止，当日互斥，失败不阻塞，次日从断点恢复并保留 90 天 diff', async t => {
   const dir = temp(t);
   let time = at,

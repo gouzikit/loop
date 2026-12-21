@@ -92,6 +92,8 @@ test('忽略规则写坏前中止存档，大文件清单写失败可重试且�
 test('L2-13：影子仓库拉取忽略规则失败时中止且不执行 add/commit；并发遇陈旧锁原子接管只允许一个进入临界区', async t => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'shadow-l213-'));
   t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  // shadow.js 的日志写在 ~/.config/vpsc/shadow/shadow.log：换成临时主目录，不然会往真实主目录（本机、执行机 worker）里写测试日志（12-21 查出）
+  const shadow = isolatedModule(require.resolve('../shadow.js'), { os: { homedir: () => path.join(root, 'home') } });
   const workDir = path.join(root, 'work');
   const shadowDir = path.join(root, 'shadow');
   fs.mkdirSync(workDir, { recursive: true });

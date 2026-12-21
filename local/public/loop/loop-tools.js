@@ -91,6 +91,7 @@
     try {
       const r = await vps('/flow/tools/catalog' + (force ? '?force=1' : ''));
       TL.cat = r.items || []; TL.catNote = r.notice || ''; TL.upstream = r.upstream === true; // 目录是从上游拉的：这边不是维护者，不给下架入口
+      TL.maint = r.maintainer === true; TL.scanPending = Number.isSafeInteger(r.scanPending) ? r.scanPending : 0; // 本机回环兼任目录维护者（W4）
       TL.probe = r.probeNode && typeof r.probeNode === 'object' ? r.probeNode : null; // 只有维护目录的控制面会回这个字段
       TL.refresh = r.refresh && typeof r.refresh === 'object' ? r.refresh : null; // 同上：有它才给「立即刷新」
       if (TL.refresh && TL.refresh.running) watchRefresh();
@@ -135,7 +136,7 @@
     }, 15000);
   }
   async function refreshNow() {
-    if (!(await ask('现在就刷新目录吗？', { text: '按收录标准把目录里每一条重查一遍，一般要几分钟，期间目录照常能用。平时每天凌晨 3 点自动刷新一次。', ok: '立即刷新' }))) return;
+    if (!(await ask('现在就刷新目录吗？', { text: '按收录标准把目录里每一条重查一遍，一般要几分钟，期间目录照常能用。' + (TL.maint ? '平时每天凌晨 3 点以后这台电脑第一次开着时自动刷新一次。' : '平时每天凌晨 3 点自动刷新一次。'), ok: '立即刷新' }))) return;
     try { await post({ action: 'catalog-refresh', id: 'all' }); TL.refresh = { ...TL.refresh, running: true }; repaint(); watchRefresh(); toast('已开始刷新，跑完会提示', 'ok'); }
     catch (e) { toast(fe(e), 'err'); }
   }
@@ -160,7 +161,7 @@
   // ⑥c：收录标准，按三组列出来；每条带编号，体检没过时说的就是这个编号
   // ---- ⑥c 提名 / 自家目录 / 待审 / 问题上报（服务端有 /flow/tools/nominations 才启用） ----
   const scoped = () => TL.nomOn && (TL.f.scope === 'own' || TL.f.scope === 'team');
-  const keeper = () => !TL.upstream && !nodeOnly(); // 这台控制面自己维护公共目录：能同意提名、看上报
+  const keeper = () => TL.maint || (!TL.upstream && !nodeOnly()); // 这台控制面自己维护公共目录：能同意提名、看上报、指定试跑机器、立即刷新
   async function loadNomCount() {
     try { TL.nomCount = U.nomCounts(await vps('/flow/tools/nominations?count=1')); TL.nomOn = true; }
     catch { TL.nomOn = false; }
@@ -199,8 +200,8 @@
   }
   // 提名：贴链接 → 体检（异步，几十秒到几分钟）→ 过了进我的目录；勾了公共的再等维护者点头
   function openNominate(url) {
-    const where = TL.upstream ? '体检在目录维护者那边跑，会把这个链接和备注发过去。' : nodeOnly() ? '只在这台电脑上查仓库和安全公告，没法在沙箱里试跑，条目会标「没试跑过」。' : '';
-    const canPublic = TL.upstream || !nodeOnly();
+    const where = TL.upstream ? '体检在目录维护者那边跑，会把这个链接和备注发过去。' : nodeOnly() && !TL.maint ? '只在这台电脑上查仓库和安全公告，没法在沙箱里试跑，条目会标「没试跑过」。' : '';
+    const canPublic = TL.upstream || keeper();
     const d = dialog('体检后加入目录', `${dlgHead('体检后加入目录')}
       <p class="lptl-desc">按<button type="button" class="lpsc-link" data-f="policy">收录标准</button>逐条检查这个仓库，过了就进「我的」目录，以后每天复查。</p>
       <div class="lptl-nf"><label class="lpsc-fl">GitHub 仓库链接<input name="url" value="${esc(url)}" maxlength="300" spellcheck="false" autocomplete="off" placeholder="https://github.com/owner/repo"></label>
@@ -292,6 +293,30 @@
       catch (x) { err.textContent = fe(x); err.hidden = false; btn.disabled = false; }
     });
   }
+  // 脚本命中待看（维护者才有）：刷新时模式匹配命中、没人看过的写法。逐处看过签「已看」，按文件内容记，文件一改就要重看，下次刷新生效
+  async function loadScan() {
+    TL.scanBusy = true; TL.scan = TL.scan || []; repaint();
+    try { const r = await vps('/flow/tools/catalog/scan-hits'); TL.scan = Array.isArray(r && r.items) ? r.items : []; }
+    catch (e) { TL.scan = null; toast('脚本命中读不到：' + fe(e), 'err'); }
+    TL.scanBusy = false; repaint();
+  }
+  function scanBlock() {
+    const items = TL.scan || [], pend = items.reduce((n, e) => n + e.hits.filter((h) => !h.seen).length, 0);
+    const head = TL.scan ? (items.length ? `脚本命中待看：${items.length} 条，${pend} 处没看` : '脚本命中：没有等人看的') : `脚本命中待看：${TL.scanPending} 条`;
+    return `<details class="lptl-chg"${TL.scan ? ' open' : ''}><summary data-tl="scan">${esc(head)}</summary>${!TL.scan ? '' : TL.scanBusy ? '<p class="lpsc-none">正在读…</p>'
+      : `<p class="lptl-note">模式匹配只说明值得看一眼，不是恶意证据；看过没问题就签「已看」，下次刷新起这份文件的这种写法不再挡升级、不再标不推荐。</p>`
+        + items.map((e) => `<div class="lptl-chgi"><b>${esc(e.title)}</b><span>${esc(U.scanState(e))}</span>${e.hits.map((h) => { const link = U.scanLink(e, h);
+          return `<small>${link ? `<a href="${esc(link)}" target="_blank" rel="noopener">${esc(h.file)}:${esc(h.line)}</a>` : `${esc(h.file)}:${esc(h.line)}`} · ${esc(U.scanLabel(h.p))}${h.held ? ' · 新提交' : ' · 当前锁定版本'}
+            ${h.seen ? ' · 已看，下次刷新生效' : ` <button type="button" class="lpsc-link" data-tl="scan-seen" data-id="${esc(e.id)}" data-file="${esc(h.file)}" data-blob="${esc(h.blob)}" data-p="${esc(h.p)}">已看</button>`}<br><code>${esc(h.text)}</code></small>`; }).join('')}</div>`).join('')}</details>`;
+  }
+  async function scanSeen(b) {
+    const d = b.dataset;
+    if (!(await ask('确认看过这一处？', { html: `<code>${esc(d.file)}</code><br><br>签了以后，这份文件当前内容里的这种写法不再挡升级、不再让条目标不推荐；文件内容一改就要重新看。下次刷新起生效。`, ok: '已看' }))) return;
+    b.disabled = true;
+    try { await post({ action: 'catalog-review', id: d.id, file: d.file, blob: d.blob, pattern: d.p }); toast('已记下', 'ok'); }
+    catch (e) { toast(fe(e), 'err'); b.disabled = false; return; }
+    loadScan();
+  }
   async function relist(id, title) {
     if (!(await ask(`把「${title || id}」恢复上架吗？`, { text: '之后它和其他条目一样，每天按收录标准复查。', ok: '恢复上架' }))) return;
     try { await post({ action: 'catalog-relist', id }); toast('已恢复上架', 'ok'); TL.chg = null; await Promise.all([loadChanges(), loadV2(false)]); }
@@ -379,8 +404,9 @@
         ${TL.chg && (TL.ovr || []).length ? `<div class="lptl-chgi lptl-ovr"><b>你手动下架的 ${TL.ovr.length} 条</b>${TL.ovr.map((x) => `<small>「${esc(x.title || x.id)}」${x.reason ? '：' + esc(x.reason) : ''}
           <button type="button" class="lpsc-link" data-tl="relist" data-id="${esc(x.id)}" data-title="${esc(x.title || '')}">恢复上架</button></small>`).join('')}</div>` : ''}</details>
       ${TL.pol ? '<p class="lptl-note lptl-pol-l"><button type="button" class="lpsc-link" data-tl="policy">收录标准</button>：什么样的能进目录、出了问题怎么处理</p>' : ''}
-      ${TL.pol && TL.probe && !TL.upstream && !nodeOnly() ? ((p) => `<p class="lptl-note lptl-pol-l${p.warn ? ' lptl-pn-w' : ''}">${esc(p.text)} <button type="button" class="lpsc-link" data-tl="probe">${TL.probe.name ? '换一台' : '指定'}</button></p>`)(U.probeText(TL.probe)) : ''}
-      ${TL.pol && TL.refresh && !TL.upstream && !nodeOnly() ? ((p) => `<p class="lptl-note lptl-pol-l${p.warn ? ' lptl-pn-w' : ''}">${esc(p.text)} ${p.running ? '' : '<button type="button" class="lpsc-link" data-tl="refresh-now">立即刷新</button>'}</p>`)(U.refreshText(TL.refresh)) : ''}
+      ${TL.pol && TL.probe && keeper() ? ((p) => `<p class="lptl-note lptl-pol-l${p.warn ? ' lptl-pn-w' : ''}">${esc(p.text)} <button type="button" class="lpsc-link" data-tl="probe">${TL.probe.name ? '换一台' : '指定'}</button></p>`)(U.probeText(TL.probe)) : ''}
+      ${TL.pol && TL.refresh && keeper() ? ((p) => `<p class="lptl-note lptl-pol-l${p.warn ? ' lptl-pn-w' : ''}">${esc(p.text)} ${p.running ? '' : '<button type="button" class="lpsc-link" data-tl="refresh-now">立即刷新</button>'}</p>`)(U.refreshText(TL.refresh, TL.maint)) : ''}
+      ${TL.maint && (TL.scanPending || TL.scan) ? scanBlock() : ''}
       ${((p) => p ? `<p class="lptl-note lptl-pol-l${p.warn ? ' lptl-pn-w' : ''}">${esc(p.text)}${p.howto ? ' <button type="button" class="lpsc-link" data-tl="sync-howto">怎么接</button>' : ''}</p>` : '')(U.syncText(TL.sync, fmtAt))}`;
     return `<div class="lptl-cat2"><nav class="lptl-rail" role="tablist" aria-label="分类">${rail('top', '最常用', null)}${rail('all', '全部', n(''))}
         ${TL.tax.map((c) => rail(c.id, c.name, n(c.id))).join('')}</nav>
@@ -718,6 +744,8 @@
     else if (a === 'chg') { if (!TL.chg) loadChanges(); else { TL.chg = null; repaint(); } return; }
     else if (a === 'policy') return openPolicy();
     else if (a === 'refresh-now') return refreshNow();
+    else if (a === 'scan') { if (!TL.scan) loadScan(); else { TL.scan = null; repaint(); } return; }
+    else if (a === 'scan-seen') return scanSeen(b);
     else if (a === 'sync-howto') return syncHowto();
     else if (a === 'probe') return openProbe();
     else if (a === 'nominate') return openNominate(TL.gh.trim());

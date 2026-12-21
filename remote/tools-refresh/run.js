@@ -47,7 +47,9 @@ function refresher({
   own,
   nodeOwn,
   registeredNodes,
-  pendingNominations = () => 0
+  pendingNominations = () => 0,
+  // 本机回环当维护者时电脑凌晨多半关着：3 点以后第一次检查到今天还没跑过就补跑（VPS 照旧只在 3 点那一小时）
+  catchUp = false
 }) {
   let running;
   const stateFile = path.join(dir, 'tools-refresh-state.json');
@@ -470,8 +472,10 @@ function refresher({
   // （点下去那一刻已经在做的那一次检查不受这个约束）
   function tick() {
     if (running) return running;
-    if (hour(now()) !== 3) return;
+    if (catchUp ? hour(now()) < 3 : hour(now()) !== 3) return;
     if (now() - failedAt < 600000) return;
+    // 补跑模式每半分钟都会走到这里：今天跑完了就别再开一轮空跑（状态里会闪一下「在刷新」）
+    if (catchUp && readJson(stateFile, {}).date === ymd(now())) return;
     return start();
   }
   // 维护者手动触发：不看钟点，也不管今天跑没跑过（改了收录标准、修了扫描规则之后不用等到凌晨）。

@@ -143,7 +143,9 @@ function reduceQueue(state, e) {
 
 // 目录只读客户端与看板共用来源配置。令牌永远只发到固定 GitHub API 源。
 function catalogGithub(dir, request = globalThis.fetch) {
-  const token = Object.values(sources(dir).read().tokens)[0];
+  // 本机回环兼任目录维护者（tools-maintainer.json）时用那份专用只读令牌；没开就照旧取取活配置里的第一个
+  const own = require('./tools-maintainer.js').token(dir);
+  const token = own !== undefined ? own : Object.values(sources(dir).read().tokens)[0];
   return {
     authenticated: !!token, budget: token ? 4500 : 55,
     async request(url, options) {

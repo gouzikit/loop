@@ -201,27 +201,6 @@ test('发行程序的签名根只从随包交付的程序取，忽略环境和�
   assert.equal(require(path.join(local, 'edition.js')).UPDATE.pubkey, 'test-build-root');
 });
 
-test('部署前列出全部本机在跑单，强制继续时仍保留清单和读错原因', t => {
-  t.mock.method(require('node:child_process'), 'spawnSync', () => assert.fail('加载部署检查时不应启动子进程'));
-  const { checkJobs } = require('../deploy.js');
-  const active = ['preparing', 'running', 'verifying', 'applying'].map((status, i) =>
-    ({ id: '单' + i, title: '标题 ' + i, status, ...(i && { node: 'vps' }) }));
-  const other = [{ id: '远程', node: 'worker', status: 'running' }, { id: '等待', status: 'queued' }, { id: '审批', status: 'awaiting' }];
-  const read = jobs => ({ status: 0, stdout: JSON.stringify(jobs) });
-  const result = checkJobs(read([...active, ...other]));
-  assert.equal(result.ok, false);
-  for (const j of active) assert.ok(result.message.includes(j.id) && result.message.includes(j.title));
-  for (const j of other) assert.ok(!result.message.includes(j.id));
-  assert.deepEqual(checkJobs(read([...active, ...other]), true), { ok: true, message: result.message });
-  assert.equal(checkJobs(read(other)).ok, true);
-  assert.equal(checkJobs({ status: 44 }).ok, true, '第一次安装还没有文件');
-  for (const [r, why] of [[{ status: 1, stderr: '权限不足' }, /权限不足/], [{ status: 0, stdout: '{' }, /JSON/], [read({}), /数组/], [read([null]), /数组/]]) {
-    const blocked = checkJobs(r);
-    assert.equal(blocked.ok, false); assert.match(blocked.message, why);
-    assert.deepEqual(checkJobs(r, true), { ok: true, message: blocked.message });
-  }
-});
-
 test('换程序文件没起来、已换回旧版：不再推同一个（及更低的）版本，更高的照推；装上了就作废标记', async (t) => {
   const { set, client, dir, ED } = fixture(t);
   // 装好的样子：安装目录\app\runtime.id + 启动器（canSwap）

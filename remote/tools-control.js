@@ -85,12 +85,16 @@ function machines({
   home,
   nodes,
   localControl,
+  maintainer = false,
   defaultNode,
   store,
   confirm,
   audit
 }) {
-  const list = () => localControl ? nodes.list().filter(n => n.name === defaultNode() && n.online) : [{
+  // 本机回环兼任目录维护者：本机节点加上在线、能查插件的执行机；控制进程自己的家目录就是本机节点那一份，不再另算一台「vps」
+  const list = () => localControl && maintainer
+    ? nodes.list().filter(n => n.name !== 'vps' && n.online && (n.name === defaultNode() || n.toolsCheck))
+    : localControl ? nodes.list().filter(n => n.name === defaultNode() && n.online) : [{
     name: 'vps',
     toolsQuarantine: true
   }, ...nodes.list().filter(n => n.name !== 'vps' && n.online && n.toolsCheck)];

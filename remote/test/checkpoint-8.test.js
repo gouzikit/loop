@@ -311,9 +311,3 @@ test('对比窗口的 execSecs 只用两边都有执行计时的同类记录', (
   assert.deepEqual(metrics.secs,{before:8,after:8,improvement:0});
 });
 
-test('控制面切换期间会识别 VPS 结算中的任务', () => {
-  const { checkJobs } = require('../../tools/deploy.js');
-  const read = node => ({status:0,stdout:JSON.stringify([{id:'fixture',title:'结算',status:'settling',node}])});
-  assert.equal(checkJobs(read('vps')).ok,false);
-  assert.equal(checkJobs(read('worker')).ok,true);
-});

@@ -575,6 +575,23 @@ test('⑥c 目录：收录标准分组、旧版本公告提示、手动下架和
   assert.deepEqual([U.refreshText({ running: false, last: { ok: false, error: '写盘失败' } }).text, U.refreshText({ running: false, last: { ok: false } }).warn], ['上次刷新没跑完：写盘失败。', true]);
   assert.equal(U.refreshText({ running: false, last: { ok: true } }).warn, false);
   assert.equal(U.refreshText(null).running, false);
+  // W4：本机回环兼任维护者，平时那句改成「3 点以后第一次开着时」；在跑 / 失败两句不变
+  assert.match(U.refreshText(null, true).text, /凌晨 3 点以后，这台电脑第一次开着时/);
+  assert.match(U.refreshText(null).text, /^目录每天凌晨 3 点按收录标准/);
+  assert.equal(U.refreshText({ running: true }, true).text, U.refreshText({ running: true }).text);
+  // 脚本命中待看：写法名、链到锁定提交那一行（路径逐段编码）、条目处理状态；仓库 / 提交不像样就不给链接
+  assert.equal(U.scanLabel('iex'), 'PowerShell 下载执行');
+  assert.equal(U.scanLabel('toString'), 'toString');
+  assert.equal(U.scanLabel(undefined), '');
+  const c = 'c'.repeat(40);
+  assert.equal(U.scanLink({ repo: 'o/r' }, { commit: c, file: 'skills/a b/run#1.sh', line: 7 }), `https://github.com/o/r/blob/${c}/skills/a%20b/run%231.sh#L7`);
+  assert.equal(U.scanLink({ repo: 'o/r' }, { commit: c, file: 'x.sh', line: 0 }), `https://github.com/o/r/blob/${c}/x.sh`);
+  for (const [e, h] of [[{ repo: 'o/r/x' }, { commit: c, file: 'x' }], [{ repo: 'javascript:o/r' }, { commit: c, file: 'x' }], [{ repo: 'o/r' }, { commit: 'main', file: 'x' }], [{ repo: 'o/r' }, { commit: c, file: '' }], [null, {}]])
+    assert.equal(U.scanLink(e, h), '');
+  assert.deepEqual([
+    U.scanState({ status: 'notRecommended', hits: [{ held: true }] }), U.scanState({ status: 'listed', hits: [{ held: false }, { held: true }] }),
+    U.scanState({ status: 'notRecommended', hits: [{ held: false }] }), U.scanState({ status: 'listed', hits: [] }), U.scanState(null)
+  ], ['保留在旧版本、标不推荐', '保留在旧版本', '标不推荐', '', '']);
   // 回环目录跟不跟 VPS 走：旧服务端不回 upstream 就不显示；没接给「怎么接」；接了带上次同步时间
   assert.deepEqual([U.syncText(null), U.syncText({}), U.syncText({ upstream: 'yes' })], [null, null, null]);
   assert.deepEqual(plain(U.syncText({ upstream: false })), { text: '这台回环没接 VPS 的公共目录：目录不会自动刷新，只随回环更新变。', warn: true, howto: true });

@@ -6823,12 +6823,17 @@ const procCpu = require('./proc-cpu.js');
   const toolsControl = require('./tools-control.js');
   const toolsOwnMod = require('./tools-own.js');
   const toolsNominateMod = require('./tools-nominate.js');
-  const catalogPeer = localControl ? toolsControl.catalogPeer(CONF_DIR,opts.toolsFetch) : {};
+  // 目录角色：维护者（自己刷新公共目录）还是跟随者（跟上游或用内置目录）。VPS 控制面是维护者；
+  // 本机控制面默认跟随，放了 tools-maintainer.json 才兼任维护者（W4，旧 VPS 撤掉后由用户自己的回环接手），启动时定一次
+  const catalogMaintainer = localControl && require('./tools-maintainer.js').enabled(CONF_DIR);
+  const catalogFollower = localControl && !catalogMaintainer;
+  const catalogKeeper = !localControl && edition !== 'loop' || catalogMaintainer;
+  const catalogPeer = catalogFollower ? toolsControl.catalogPeer(CONF_DIR,opts.toolsFetch) : {};
   const upstreamUrl = catalogPeer.upstream || opts.toolsCatalogUpstream || '';
   const upstreamFetch = catalogPeer.peerFetch || (opts.toolsCatalogUpstream ? (url, o) => (opts.toolsFetch || globalThis.fetch)(url, o) : null);
   const toolsCatalog = require('./tools-catalog.js').createCatalog({
     fetchFn: opts.toolsFetch,
-    translationsEnabled: () => cfg.textModel !== 'off', dir: DIR, localControl, ...catalogPeer, ...(opts.toolsCatalogUpstream && {upstream:opts.toolsCatalogUpstream}),
+    translationsEnabled: () => cfg.textModel !== 'off', dir: DIR, localControl: catalogFollower, ...catalogPeer, ...(opts.toolsCatalogUpstream && {upstream:opts.toolsCatalogUpstream}),
     isTeam: () => !localControl && nodes.list().some(n => !n.local && n.name !== 'vps'),
     registryUrl: opts.toolsRegistryUrl,
     githubApiBase: opts.toolsGithubApiBase || opts.githubApiBase,
@@ -6846,7 +6851,7 @@ const procCpu = require('./proc-cpu.js');
   const toolsNominations = toolsNominateMod.nominationManager({
     dir: DIR,
     confDir: CONF_DIR,
-    localControl,
+    localControl: catalogFollower,
     hasUpstream: () => Boolean(upstreamUrl),
     now: nowMs,
     fetchFn: opts.toolsFetch,
@@ -6900,7 +6905,7 @@ const procCpu = require('./proc-cpu.js');
     return payload;
   }
   async function syncUpstreamNominations() {
-    if (!localControl || !upstreamUrl || !upstreamFetch) return [];
+    if (!catalogFollower || !upstreamUrl || !upstreamFetch) return [];
     const res = await upstreamFetch(new URL('/node/tools-nominations', upstreamUrl), {
       method: 'GET',
       signal: AbortSignal.timeout(10000),
@@ -6950,9 +6955,9 @@ const procCpu = require('./proc-cpu.js');
   let catalogRefresh, lastQuarantineRetry = -Infinity, lastUpstreamNomSync = -Infinity, catalogRunning;
   async function catalogTick() {
     if (!features.toolsSkills) return;
-    const machines=toolsControl.machines({home:HOME,nodes,localControl,defaultNode:()=>cfg.defaultNode,
+    const machines=toolsControl.machines({home:HOME,nodes,localControl,maintainer:catalogMaintainer,defaultNode:()=>cfg.defaultNode,
       store:toolsCatalog.store,confirm:opts.toolsConfirmAdvisory,audit});
-    if (!localControl && edition !== 'loop') {
+    if (catalogKeeper) {
       await toolsNominations.vetOne().catch(e => beatMod.beat('tools-nominate', false, e.message));
       catalogRefresh ||= require('./tools-refresh/run.js').refresher({dir:DIR,confDir:CONF_DIR,store:toolsCatalog.store,
         now:nowMs,fetchFn:opts.toolsFetch,...machines,notify:msg=>event({cwd:'',id:''},msg),
@@ -6962,7 +6967,7 @@ const procCpu = require('./proc-cpu.js');
         nodeOwn,
         registeredNodes: () => nodes.list().filter(n => !n.local && n.name !== 'vps').map(n => n.name),
         pendingNominations: () => { try { return toolsNominations.waitingCount(); } catch { return 0; } },
-        check: probeSpec});
+        check: probeSpec, catchUp: catalogMaintainer});
       if (await catalogRefresh.tick()) return;
     } else if (localControl && !upstreamUrl) {
       await toolsNominations.vetOne().catch(e => beatMod.beat('tools-nominate', false, e.message));
@@ -6998,7 +7003,7 @@ const procCpu = require('./proc-cpu.js');
     if (count) await event({cwd:'',id:''},'目录更新：'+count+' 台机器上的旧版本已停用');
     if (localControl && catalogPeer.upstream) await machines.reportInventory(catalogPeer);
     // 没接上游的本机控制面：出品方头像自己每天取一次（测试里没注入网络就不取）
-    if (localControl && !catalogPeer.upstream && !opts.toolsCatalogUpstream && (opts.toolsFetch || !opts.noTimers))
+    if (catalogFollower && !catalogPeer.upstream && !opts.toolsCatalogUpstream && (opts.toolsFetch || !opts.noTimers))
       await require('./tools-icons.js').refreshIconsDaily({dir:DIR,items:toolsCatalog.store.current().items,fetchFn:opts.toolsFetch,now:nowMs}).catch(()=>{});
   }
   function scheduleCatalog() {
@@ -7049,7 +7054,7 @@ const procCpu = require('./proc-cpu.js');
     try {
       const action = String(b.action || '');
       if (action === 'catalog-probe-node') {
-        if (localControl) return [403, { error: '请在公共目录控制面操作' }];
+        if (!catalogKeeper) return [403, { error: '请在公共目录控制面操作' }];
         if (b.id !== '' && !nodes.isRegistered(b.id)) return [400, { error: '请指定已登记的节点' }];
         saveCfg(cfg.verify, { toolsProbeNode: b.id });
         return [200, { ok: true }];
@@ -7059,13 +7064,13 @@ const procCpu = require('./proc-cpu.js');
       }
       if (action === 'catalog-review') {
         // 维护者逐处签「已看」：只在维护公共目录的控制面上有，回环本机只读
-        if (localControl || edition === 'loop') return [403, { error: '请在公共目录控制面操作' }];
+        if (!catalogKeeper) return [403, { error: '请在公共目录控制面操作' }];
         if (![b.id, b.file, b.blob, b.pattern].every(v => typeof v === 'string' && v)) return [400, { error: '缺少命中信息' }];
         return [200, toolsCatalog.store.markReviewed(b.id, b.file, b.blob, b.pattern)];
       }
       if (action === 'catalog-refresh') {
         // 立即按收录标准重查一遍目录：只在维护公共目录的控制面上有；刷新器在第一次定时检查时才建
-        if (localControl || edition === 'loop') return [403, { error: '请在公共目录控制面操作' }];
+        if (!catalogKeeper) return [403, { error: '请在公共目录控制面操作' }];
         if (!catalogRefresh) return [409, { error: '目录刷新还没就绪，过半分钟再试' }];
         if (!catalogRefresh.runNow()) return [409, { error: '已经在刷新了' }];
         return [200, { ok: true }];
@@ -7111,7 +7116,7 @@ const procCpu = require('./proc-cpu.js');
         return [200, toolsNominations.decline(b.id, { reason: b.reason })];
       }
       if (action === 'report') {
-        if (localControl) {
+        if (catalogFollower) {
           if (!upstreamUrl || !upstreamFetch) return [400, { error: '当前未连接上游目录控制面，无法上报问题' }];
           const cleanNote = toolsNominateMod.cleanPlainText(b.note, require('./tools-policy.js').params.reportNoteChars, '备注');
           if (!cleanNote) return [400, { error: '请填写问题说明' }];
@@ -7418,7 +7423,8 @@ const procCpu = require('./proc-cpu.js');
         // 有这个字段 = 这台控制面自己刷新公共目录，界面才给「立即刷新」
         if ((source === 'console' || source === 'client') && catalogRefresh) catalog.refresh = catalogRefresh.status();
         // 本机控制面（回环）：目录是不是跟着上游走、上次从上游同步是什么时候。界面据此说「跟着 VPS 刷新」还是「不会自动刷新」
-        if (localControl) {
+        if (catalogMaintainer) catalog.maintainer = true; // 本机回环兼任维护者：界面据此给立即刷新、试跑机器、脚本命中待看
+        if (catalogFollower) {
           catalog.upstream = Boolean(upstreamUrl);
           const s = catalog.upstream && await toolsCatalog.store.ready();
           if (s && s.upstream && Number.isFinite(s.pulledAt)) catalog.pulledAt = s.pulledAt;
