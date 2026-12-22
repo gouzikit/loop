@@ -488,6 +488,10 @@
   document.addEventListener('click', (e) => {
     const b = e.target.closest('[data-lp], [data-lp-job], [data-lp-need], [data-lp-proj], [data-lp-nav], [data-lp-view], [data-lp-mode], [data-lp-code], [data-lp-chat], [data-lp-fam]');
     if (!b) { if (!e.target.closest('.lp-side')) closeMenu(); return; }
+    // 没连上时 loadFlow 直接返回，点了像没反应：先重查连接，还是不行就说一声
+    if (b.dataset.lp === 'refresh' && !S.ready) {
+      return Promise.resolve(refreshState()).then(() => (S.ready ? loadFlow() : toast(window.lpPhone?.inPhone?.() ? '电脑没连上，没读到新内容' : '本机程序没连上，没读到新内容', 'err')));
+    }
     if (b.dataset.lp === 'refresh') return loadFlow();
     // 「+N」/「收起」：自己点的，马上换（不等鼠标移开）
     if (b.dataset.lpFam) { const id = b.dataset.lpFam; if (!LP.famOpen.delete(id)) LP.famOpen.add(id); const h = LP.hover; LP.hover = false; render(); LP.hover = h; return; }

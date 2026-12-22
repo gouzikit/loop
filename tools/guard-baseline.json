@@ -107,7 +107,7 @@
       "local/public/loop/loop-sched.js": 2,
       "local/public/loop/loop-search.js": 3,
       "local/public/loop/loop-shell.js": 4,
-      "local/public/loop/loop-task.js": 25,
+      "local/public/loop/loop-task.js": 20,
       "local/public/loop/loop-tools.js": 3
     }
   },

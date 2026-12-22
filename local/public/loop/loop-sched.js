@@ -488,7 +488,7 @@
     const b = e.target.closest('#page-lp [data-sc]');
     if (b) { e.preventDefault(); act(b); return; }
     if ((SC.menu || SC.rowMenu) && !e.target.closest('.lpsc-menu') && LPT.mode === 'sched') { SC.menu = ''; SC.rowMenu = ''; repaint(); }
-    const side = e.target.closest('[data-lp-sched]'); if (side) LPT.showPage('sched');
+    const side = e.target.closest('[data-lp-sched]'); if (side) schedFocus(side.dataset.lpSched);
     const go = e.target.closest('[data-lp-schedgo]'); if (go) { e.preventDefault(); schedFocus(go.dataset.lpSchedgo); }
   });
   // 搜索框在用输入法组字时不重画：重画会换掉输入框，拼音就断了；组完字再按结果画
@@ -533,7 +533,7 @@
       setTimeout(() => row.classList.remove('lpsc-hit'), 1600);
     });
   }
-  window.lpSched = { open: () => LPT.showPage('sched'), get: schedGet, focus: schedFocus, TPL, whenText, bjWhen,
+  window.lpSched = { open: () => LPT.showPage('sched'), get: schedGet, focus: schedFocus, stateName: (s) => ST_NAME[stOf(s)], TPL, whenText, bjWhen,
     // 测试用：塞一份假列表看画法（不发请求；30 秒内不会被刷新盖掉）
     testList: (list) => { SC.list = list; SC.at = Date.now() + 3600e3; SC.err = ''; repaint(); } };
 })();

@@ -551,3 +551,14 @@ test('节点登记和本地状态都只保留可公布的模型名', async t => 
   assert.deepEqual(sent[0].executors, [{ id: 'codex', models: ['demo'] }]);
   assert.ok(!fs.readFileSync(path.join(a.dir, 'node-status.json'), 'utf8').includes(marker));
 });
+
+test('模型清单按点名的执行机给；没点名的照旧，没这台机器就是空的', async t => {
+  const a = await setup(t);
+  const worker = agent({ dir: a.dir, token: a.token, publicKey: windowSigner(a.dir, false).publicKey, post: a.post,
+    inspect: async () => ({ codex: { installed: true, loggedIn: true, models: ['only-on-worker'] } }) });
+  t.after(() => worker.stop());
+  await worker.step();
+  const models = async q => (await a.f.handle('/flow/models', 'GET', new URLSearchParams(q), () => ({}), 'console'))[1].list.map(m => m.id);
+  assert.deepEqual(await models({ tool: 'codex', node: a.name }), ['only-on-worker']);
+  assert.deepEqual(await models({ tool: 'codex', node: 'no-such-node' }), []);
+});

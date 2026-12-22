@@ -1108,7 +1108,7 @@ test('鉴权与节点令牌越权 403：节点 B 不能读写节点 A 或本机�
   assert.ok(!checkA.msgs.some((m) => m.text.includes('越权注入') || m.text.includes('错序号')));
 });
 
-test('红线：控制面重启标被打断并发 obsolete、并发排队与合并写盘、坏文件 503 不覆盖、重复 result 幂等', async (t) => {
+test('红线：控制面重启后接回还在跑的轮次且不重放、并发排队与合并写盘、坏文件 503 不覆盖、重复 result 幂等', async (t) => {
   const h = setupControlPlane(t);
   t.after(() => h.cleanup());
   await h.registerNode('worker');
@@ -1148,7 +1148,7 @@ test('红线：控制面重启标被打断并发 obsolete、并发排队与合�
   assert.equal(p2.codeTurns[0].seq, 2);
   assert.equal(p2.codeTurns[0].prompt, '第二条排队');
 
-  // 控制面在 turn 2 运行中重启 -> 标被打断、不重放、且向节点发 obsolete 取消
+  // 控制面在 turn 2 运行中重启 -> 先标断开；节点报来同一轮就接上，不重放也不叫停
   // 先等第二轮「运行中」真写进会话文件（出队后异步落盘，机器忙时 30ms 不一定够）
   const sessFile = path.join(h.conf, 'flow', 'code-sessions', b1.id + '.json');
   await waitFor(() => {
@@ -1157,7 +1157,8 @@ test('红线：控制面重启标被打断并发 obsolete、并发排队与合�
   await h.restartCs();
   const [, afterBoot] = await h.get('/flow/code/session', { id: b1.id });
   assert.equal(afterBoot.running, false);
-  assert.equal(afterBoot.status, 'interrupted');
+  assert.equal(afterBoot.status, 'disconnected');
+  assert.equal(afterBoot.relink, true);
   assert.equal(afterBoot.title, '节点会话新标题');
   assert.equal(afterBoot.pinned, true);
   assert.equal(afterBoot.sid, 'sid-q1');
@@ -1166,8 +1167,11 @@ test('红线：控制面重启标被打断并发 obsolete、并发排队与合�
     codeRunning: [{ sessionId: b1.id, turnN: 2, seq: 2 }],
   });
   assert.equal(pAfterBoot.codeTurns, undefined);
-  assert.equal(pAfterBoot.codeCancel.length, 1);
-  assert.equal(pAfterBoot.codeCancel[0].reason, 'obsolete');
+  assert.equal(pAfterBoot.codeCancel, undefined);
+  assert.equal((await h.get('/flow/code/session', { id: b1.id }))[1].running, true);
+  // 不是同一次派发的（序号对不上）照旧叫停
+  const pOld = await h.nodePost('worker', 'poll', { running: [], codeRunning: [{ sessionId: b1.id, turnN: 2, seq: 1 }, { sessionId: b1.id, turnN: 2, seq: 2 }] });
+  assert.deepEqual(pOld.codeCancel.map(c => [c.seq, c.reason]), [[1, 'obsolete']]);
 
   // 坏会话文件报 503 且绝不覆盖
   const sFile = path.join(h.conf, 'flow', 'code-sessions', b1.id + '.json');
@@ -1718,4 +1722,123 @@ test('执行机会话点名哪个号就用哪个：下发、续聊都是它；�
 
   assert.equal((await h.post(p, { ...open, action: 'create', slot: '2' }))[0], 200);
   assert.deepEqual(warmed, []);
+});
+
+// 执行机上的任务不靠回环活着：回环关掉、电脑休眠、断网，回来都要把同一轮接上
+async function lostTurn(t, extra = {}) {
+  const h = setupControlPlane(t);
+  t.after(() => h.cleanup());
+  await h.registerNode('worker');
+  const p = '/flow/code/session';
+  const [, { id }] = await h.post(p, { action: 'send', env: 'node:worker', project: 'demo', executor: 'claude', text: '跑五分钟', ...extra });
+  await h.nodePost('worker', 'poll', { running: [] });
+  const ref = { kind: 'code', sessionId: id, turnN: 1, seq: 1 }, on = [{ sessionId: id, turnN: 1, seq: 1 }];
+  const events = (...items) => h.nodePost('worker', 'events', { ...ref, items: items.map(x => ({ at: h.clock(), ...x })) });
+  const file = path.join(h.conf, 'flow', 'code-sessions', id + '.json');
+  const saved = ok => waitFor(() => { try { return ok(JSON.parse(fs.readFileSync(file, 'utf8'))); } catch { return false; } }, { timeout: 10000, message: '会话没落盘' });
+  const get = async () => (await h.get(p, { id }))[1];
+  const hello = () => h.nodePost('worker', 'hello', { node: 'worker', version: 'v22.12.0', platform: 'linux', concurrency: 2, requiresApproval: false,
+    codeSession: true, executors: [{ id: 'claude' }], projects: [{ id: 'demo', label: 'Demo', path: '/srv/demo' }] });
+  await events({ evSeq: 1, op: 'sid', sid: 'sid-l1' }, { evSeq: 2, op: 'text', text: '开始跑了' });
+  await saved(d => d.turns[0].lastNodeEvSeq === 2);
+  return { h, p, id, ref, on, events, saved, get, hello };
+}
+const texts = d => d.msgs.filter(m => m.role === 'assistant').map(m => m.text);
+
+test('关掉回环时任务在执行机上跑完：重开后先到的过程和结果都收下，重传的不重复', async t => {
+  const { h, ref, events, get } = await lostTurn(t);
+  await h.restartCs();
+  assert.match((await get()).msgs.at(-1).text, /不会重复执行/);
+  // 节点每 250 毫秒补传一次，常常比重新登记还早
+  await events({ evSeq: 2, op: 'text', text: '开始跑了' }, { evSeq: 3, op: 'text', text: '跑完了，共 15 行' });
+  assert.equal((await get()).running, true);
+  await h.nodes.tick();
+  assert.equal((await get()).running, true, '节点还没重新登记，不能马上又标断开');
+  assert.equal((await h.nodePost('worker', 'result', { ...ref, status: 'completed', sid: 'sid-l1', changedFiles: [] })).ok, true);
+  const d = await get();
+  assert.equal(d.status, 'idle');
+  assert.equal(d.turns[0].status, 'completed');
+  assert.deepEqual(texts(d), ['开始跑了', '跑完了，共 15 行']);
+  assert.ok(d.msgs.some(m => m.text === '（中途断开过，已经接上）' && !m.disconnected));
+});
+
+test('只剩结果没送到：重开回环后单独一条结果也能收尾', async t => {
+  const { h, ref, get } = await lostTurn(t);
+  await h.restartCs();
+  await h.nodePost('worker', 'result', { ...ref, status: 'completed', sid: 'sid-l1', changedFiles: [] });
+  assert.equal((await get()).turns[0].status, 'completed');
+});
+
+test('关回环那一刻：不叫执行机停，过程和结果退回让它留着', async t => {
+  const { h, ref, on, events } = await lostTurn(t);
+  await h.cs.close();
+  const poll = await h.nodePost('worker', 'poll', { running: [], codeRunning: on });
+  assert.equal(poll.codeCancel, undefined);
+  await assert.rejects(events({ evSeq: 3, op: 'text', text: '再说一句' }), e => e.status === 503);
+  await assert.rejects(h.nodePost('worker', 'result', { ...ref, status: 'completed', changedFiles: [] }), e => e.status === 503);
+});
+
+test('电脑休眠过了租约：先标断开，执行机再报来就接上', async t => {
+  const { h, on, events, get } = await lostTurn(t);
+  h.advance(95000);
+  // 标断开还在落盘时节点就补传来了，也不能丢
+  const ticking = h.nodes.tick();
+  await events({ evSeq: 3, op: 'text', text: '还在跑' });
+  await ticking;
+  h.advance(95000);
+  await h.nodes.tick();
+  assert.equal((await get()).status, 'disconnected');
+  assert.equal((await get()).relink, true);
+  const poll = await h.nodePost('worker', 'poll', { running: [], codeRunning: on });
+  assert.equal(poll.codeCancel, undefined);
+  assert.equal(poll.codeTurns, undefined);
+  const d = await get();
+  assert.equal(d.running, true);
+  assert.deepEqual(texts(d), ['开始跑了', '还在跑']);
+});
+
+test('等批准时关掉回环：重开后批准请求还在，点了能送到', async t => {
+  const { h, p, id, on, events, saved, get } = await lostTurn(t, { permMode: 'ask' });
+  const card = aid => ({ aid, turnN: 1, tool: 'Bash', kind: 'execute', title: 'Bash：npm test', detail: 'npm test', command: 'npm test', options: ['allow', 'allow_session', 'reject'], createdAt: h.clock() });
+  await events({ evSeq: 3, op: 'approval', approval: card('ap-1') }, { evSeq: 4, op: 'approval', approval: card('ap-2') });
+  // 第一张点了批准，还没送到节点就关了
+  assert.equal((await h.post(p, { action: 'approve', id, aid: 'ap-1', decision: 'allow' }))[0], 200);
+  await saved(d => d.pendingApproval?.aid === 'ap-2' && d.nodeCards.length === 2);
+  await h.restartCs();
+  assert.equal((await get()).pendingApproval, null);
+  await h.nodePost('worker', 'poll', { running: [], codeRunning: [{ ...on[0], waitingId: 'ap-1' }] });
+  const d = await get();
+  assert.equal(d.status, 'waiting_approval');
+  assert.equal(d.pendingApproval.aid, 'ap-1');
+  assert.equal('nodeCards' in d, false);
+  for (const aid of ['ap-1', 'ap-2']) assert.equal((await h.post(p, { action: 'approve', id, aid, decision: 'allow' }))[0], 200);
+  const poll = await h.nodePost('worker', 'poll', { running: [], codeRunning: on });
+  assert.deepEqual(poll.codeDecisions.map(x => [x.id, x.decision]), [['ap-1', 'allow'], ['ap-2', 'allow']]);
+});
+
+test('不该接回的不接：执行机那边已经没有这一轮、你点过停止、你已经发了新的一条', async t => {
+  const gone = await lostTurn(t);
+  await gone.h.restartCs();
+  await gone.hello();
+  await gone.h.nodePost('worker', 'poll', { running: [] });
+  const g = await gone.get();
+  assert.equal(g.relink, undefined);
+  assert.equal(g.status, 'disconnected');
+  assert.match(g.msgs.at(-1).text, /上一轮未完成/);
+
+  const stop = await lostTurn(t);
+  await stop.h.post(stop.p, { action: 'stop', id: stop.id });
+  await stop.saved(d => d.turns[0].stopAsked);
+  await stop.h.restartCs();
+  const sp = await stop.h.nodePost('worker', 'poll', { running: [], codeRunning: stop.on });
+  assert.equal(sp.codeCancel[0].reason, 'obsolete');
+
+  const next = await lostTurn(t);
+  await next.h.restartCs();
+  await next.hello();
+  const [code, why] = await next.h.post(next.p, { action: 'send', id: next.id, text: '不等了，换一条' });
+  assert.equal(code, 200, why.error);
+  const np = await next.h.nodePost('worker', 'poll', { running: [], codeRunning: next.on });
+  assert.equal(np.codeCancel[0].reason, 'obsolete');
+  assert.deepEqual(np.codeTurns.map(x => x.prompt), ['不等了，换一条']);
 });

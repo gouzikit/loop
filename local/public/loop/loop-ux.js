@@ -87,7 +87,7 @@ const LPUX_COMMON = (() => {
   }
   function dlgDraftPut(key, v, now = Date.now(), store = localStorage) {
     const all = dlgAll(store);
-    for (const k of Object.keys(all)) if (!all[k] || now - (all[k].at || 0) > DLG_TTL) delete all[k];
+    for (const k of Object.keys(all)) if (!all[k] || now - (all[k].at || 0) > DLG_TTL || Object.values(all[k].v || {}).some((x) => LPUX.looksSecret(x))) delete all[k]; // 旧版存下的带账密网址也顺手清掉
     if (v && Object.keys(v).length) all[key] = { v, at: now }; else delete all[key];
     const keys = Object.keys(all).sort((a, b) => all[b].at - all[a].at);
     for (const k of keys.slice(DLG_MAX)) delete all[k];
@@ -110,8 +110,9 @@ const LPUX_COMMON = (() => {
   // d：<dialog>；prefix：弹窗类型 + 对象；opts.closers：算「随手关掉」的按钮；opts.where：「已恢复草稿」那行放哪
   // 返回 { done() }：提交成功时调（也可以不调：代码里自己 close() 的都当成提交成功，清掉草稿）
   function dlgDraft(d, prefix, opts = {}) {
-    if (!d || !prefix || typeof d.querySelectorAll !== 'function') return { done() {} };
-    if (d._lpDraft) d._lpDraft.detach();
+    if (!d || typeof d.querySelectorAll !== 'function') return { done() {} };
+    if (d._lpDraft) d._lpDraft.detach(); // 同一个 <dialog> 轮着用：这次不留草稿，也要先解掉上一次的
+    if (!prefix) return { done() {} };
     const store = opts.store || localStorage;
     const fields = dlgFields(d); if (!fields.length) return { done() {} };
     // 指纹只取文字框的初始值：下拉框的默认项会随环境变（如新加了项目），算进去的话草稿就恢复不回来
@@ -932,7 +933,7 @@ const LPUX = (() => {
   }
   // 历史：最近的在前，去重，最多 20 条，每条 ≤ 4000 字；像令牌 / 私钥的不存
   const HIST_KEY = 'lp.hist', HIST_MAX = 20, HIST_LEN = 4000;
-  const SECRET_RE = /(sk-[A-Za-z0-9_-]{20,}|gh[pousr]_[A-Za-z0-9]{30,}|github_pat_[A-Za-z0-9_]{20,}|AKIA[0-9A-Z]{16}|xox[abpr]-[A-Za-z0-9-]{10,}|-----BEGIN [A-Z ]*PRIVATE KEY|eyJ[A-Za-z0-9_-]{20,}\.[A-Za-z0-9_-]{20,})/;
+  const SECRET_RE = /(sk-[A-Za-z0-9_-]{20,}|gh[pousr]_[A-Za-z0-9]{30,}|github_pat_[A-Za-z0-9_]{20,}|AKIA[0-9A-Z]{16}|xox[abpr]-[A-Za-z0-9-]{10,}|-----BEGIN [A-Z ]*PRIVATE KEY|eyJ[A-Za-z0-9_-]{20,}\.[A-Za-z0-9_-]{20,}|:\/\/[^\s/:@]*:[^\s/@]+@)/; // 最后一种：网址里带「用户:密码@」
   const looksSecret = (t) => SECRET_RE.test(String(t || ''));
   function histPush(list, text) {
     const t = String(text || '').trim();

@@ -330,7 +330,7 @@ function phoneEnv(extra = {}) {
   h.run('renderNodes = renderFlowMap = renderFlowJobs = () => {};');
   Object.assign(h.ctx, { agCounts() {}, fcJobEvents() {}, agRenderProj() {}, rtLoadRuns() {}, rtRenderPal() {}, RT: { named: true } });
   const task = h.load('task', 'PK, T, FL, sec, colHtml, wsHtml, paint, paintNew, paintNewIntro, projOpts, projMenu, modelMenu, openMenu, closeMenu, renderMenu, setSub, pickAct, paintPicks, open, openNew, leave, tick, showPage, restoreJob');
-  const phone = h.load('phone', 'ST, isNarrow, inPhone, can, phoneBlockText, isProjectAllowed, homeData, homeHtml, dockHtmlFor, syncNarrow, syncDock, syncHead, syncPerms, syncViewport, openHome, paintHome, openNeedItem, focusNoteComposer, sheet, sheetSnapState, slider, slideHtml, slideLabel, commitSlide, SLIDE_BUSY');
+  const phone = h.load('phone', 'ST, isNarrow, inPhone, can, phoneBlockText, isProjectAllowed, homeData, homeHtml, dockHtmlFor, syncNarrow, syncDock, syncHead, syncPerms, syncViewport, openHome, paintHome, openNeedItem, focusNoteComposer, sheet, sheetSnapState, slider, slideHtml, slideLabel, commitSlide, SLIDE_BUSY, SLIDE_ARM');
   return {
     ...h,
     docEl,
@@ -2048,4 +2048,61 @@ test('E9：「不做了」(impact-cancel) 先问一次，点「先留着」不�
   await h.ctx.fwLoad();
   assert.equal(h.run('FW.s.needs'), undefined, '读到了就换新');
   assert.equal(h.run('FW.stale'), false);
+});
+
+test('返回键：搜索开着先关搜索；Code 会话里盖着的面板先收，再按才回会话列表', () => {
+  const pushes = [], h = phoneEnv({ innerWidth: 390, mqMatches: true, dataPhone: true, ctx: { history: { pushState(s) { pushes.push(s); }, back() {} } } });
+  const pop = () => (h.events.popstate || []).forEach((fn) => fn({ state: null }));
+  h.phone.openHome();
+  let closed = 0;
+  h.ctx.lpSearch = { open_: true, close() { closed++; this.open_ = false; } };
+  h.ctx.lpPhone.syncBack(); assert.equal(pushes.length, 1, '首屏打开搜索也要垫一层，不然返回键直接离开');
+  pop(); assert.equal(closed, 1); assert.equal(h.ctx.LPT.mode, 'home');
+  // Code 会话 + 改动面板
+  const log = []; let panel = true;
+  h.docEl.dataset.app = 'code'; h.add('cm', { dataset: { narrowView: 'chat' } });
+  h.ctx.lpCode = { narrowBack() { log.push('list'); }, panelBack() { if (!panel) return false; panel = false; log.push('panel'); return true; } };
+  h.ctx.lpPhone.syncBack(); pop(); pop();
+  assert.deepEqual(log, ['panel', 'list']);
+});
+
+test('收起键盘（焦点还在框里）就放出批准条；同一个框再弹键盘又收起', () => {
+  const h = phoneEnv({ innerWidth: 390, mqMatches: true, ctx: { innerHeight: 800 } });
+  const box = h.add('lp-input', { tagName: 'TEXTAREA', readOnly: false, disabled: false }); box.focus();
+  h.events.focusin.forEach((fn) => fn({ target: box }));
+  const at = (height) => { h.ctx.visualViewport = { height, offsetTop: 0, scale: 1 }; h.phone.syncViewport(); return h.docEl.classList.contains('lp-input-focus'); };
+  assert.equal(at(420), true); assert.equal(at(800), false); assert.equal(at(420), true);
+});
+
+test('Code 底部批准：提交中换成「正在提交…」，不能再点', () => {
+  const h = phoneEnv({ innerWidth: 390, mqMatches: true, dataPhone: true });
+  h.ctx.S.page = 'flow'; h.task.T.mode = 'code';
+  let deciding = false;
+  h.ctx.lpCode = { dockState: () => ({ inChat: true, sess: { id: 'cs1' }, pendingApproval: { aid: 'a1' }, canInput: true, files: [], deciding }) };
+  h.phone.syncDock(); const dock = h.elements.get('lp-thumb-dock');
+  assert.match(dock.innerHTML, /允许一次/);
+  deciding = true; h.phone.syncDock();
+  assert.match(dock.innerHTML, /正在提交…/); assert.doesNotMatch(dock.innerHTML, /<button/);
+});
+
+test('详情没能更新：操作坞只给「重新读取」，不给右滑批准', () => {
+  const h = phoneEnv({ innerWidth: 390, mqMatches: true, dataPhone: true });
+  h.ctx.S.page = 'flow'; h.task.T.mode = 'task'; h.task.T.job = 'j1';
+  const d = { id: 'j1', status: 'awaiting', sha256: 'a'.repeat(64), windowCanApprove: true, fileList: [{ path: 'a' }], loadError: '断线' };
+  h.task.FL.st = { jobs: [{ id: 'j1', status: 'awaiting' }] }; h.task.FL.detail = { j1: d };
+  h.phone.syncDock(); const dock = h.elements.get('lp-thumb-dock');
+  assert.match(dock.innerHTML, /进展可能已过期[\s\S]*data-act="fl-refresh-job"/); assert.doesNotMatch(dock.innerHTML, /data-lp-slide|批准/);
+});
+
+test('首屏滑块正等「再按一次确认」时轮询不重画；点取消照常收起', () => {
+  const h = phoneEnv({ innerWidth: 360, mqMatches: true });
+  h.task.FL.st = { jobs: [{ id: 'a1', title: '单 A', status: 'awaiting', executor: 'codex', createdAt: 1 }], executors: [], verify: {}, localExec: false };
+  const slide = { dataset: { slideId: 'a1' } }, home = h.add('lp-pg', { contains: (x) => x === slide });
+  h.phone.ST.cardSlideId = 'a1'; h.phone.paintHome(home);
+  const before = home.innerHTML;
+  h.phone.ST.slideArmed = slide; h.phone.SLIDE_ARM.set(slide, { timer: 0 });
+  h.task.FL.st.jobs.push({ id: 'r1', title: '在跑 B', status: 'running', executor: 'codex', createdAt: 2 });
+  h.phone.paintHome(home); assert.equal(home.innerHTML, before);
+  h.phone.ST.cardSlideId = ''; h.phone.paintHome(home);
+  assert.match(home.innerHTML, /在跑 B/);
 });

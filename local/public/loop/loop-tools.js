@@ -489,9 +489,12 @@
         <p class="lptl-note">只读仓库里的说明和清单来判断怎么装，不运行里面的代码。装的时候锁定版本，以后升级要你点。</p>${TL.nomOn ? nomHtml() : ''}</section>
       <section class="lptl-sec" aria-label="对照表">${matrixHtml()}</section></div>`;
     if (html === TL.html && el.firstChild) return;
-    const a = document.activeElement, fid = a && (a.id === 'lptl-q' || a.id === 'lptl-gh') ? a.id : '', pos = fid ? a.selectionStart : null;
+    if (TL.composing && document.activeElement?.id === 'lptl-q') return; // 正在组字：重画会把拼音打断，选完字（compositionend）再画
+    const a = document.activeElement, was = a?.dataset?.tl && el.contains?.(a) ? { ...a.dataset } : null, fid = a && (a.id === 'lptl-q' || a.id === 'lptl-gh') ? a.id : '', pos = fid ? a.selectionStart : null;
     TL.html = html; el.innerHTML = html;
     if (fid) { const x = $id(fid); if (x) { x.focus(); if (pos != null) x.setSelectionRange(pos, pos); } }
+    // 键盘点的分类、筛选、页签：重画后焦点放回同一颗
+    else if (was) [...(el.querySelectorAll?.('[data-tl]') || [])].find((x) => ['tl', 'v', 'k', 'id', 'key', 'tool'].every((k) => x.dataset[k] === was[k]))?.focus({ preventScroll: true });
   }
 
   // ---- 弹窗 ----
@@ -500,7 +503,10 @@
     d.className = 'lpsc-dlg lptl-dlg'; d.setAttribute('aria-label', label);
     d.innerHTML = `<form method="dialog" class="lpsc-f">${inner}</form>`;
     document.body.append(d);
-    d.addEventListener('click', (e) => { if (e.target.closest('[data-f="close"]') || e.target === d) d.close(); });
+    // 点遮罩关掉：按下和松开都在遮罩上才算，免得在框里拖选文字、松手到外面把填的东西关没了
+    let downOut = false;
+    d.addEventListener('pointerdown', (e) => { downOut = e.target === d; });
+    d.addEventListener('click', (e) => { if (e.target.closest('[data-f="close"]') || e.target === d && downOut) d.close(); });
     d.addEventListener('close', () => d.remove());
     d.showModal();
     // 随手关掉时填了的留成草稿，下次打开同一个框自动填回；密钥框不存（loop-ux.js dlgDraft）
@@ -553,7 +559,7 @@
       <p class="lpsc-ferr" role="alert" hidden></p>
       <div class="lpsc-ff">${canReport ? '<button type="button" class="lpsc-link lptl-del-l" data-f="report">上报问题…</button><span class="lp-grow"></span>' : ''}${canDelist ?'<button type="button" class="lpsc-link lptl-del-l" data-f="delist" title="从目录里拿掉，所有用这份目录的机器都不再能装；已经装了的只提醒，不会自动摘">从目录下架…</button><span class="lp-grow"></span>' : ''}<button type="button" class="lpsc-soft" data-f="close">取消</button><button type="submit" class="lpsc-new">${verb}</button></div>`);
     const f = d.querySelector('form'), err = d.querySelector('.lpsc-ferr');
-    const fail = (m) => { err.textContent = m; err.hidden = false; };
+    const fail = (m) => { if (!d.open) return toast(m, 'err'); err.textContent = m; err.hidden = false; }; // 等结果时关掉了框：改用右下角提示
     if (canReport) d.addEventListener('click', async (e) => {
       const b = e.target.closest('[data-f="report"],[data-f="report-go"]'); if (!b) return;
       const box = d.querySelector('.lptl-rep');
@@ -699,7 +705,7 @@
         }
       } catch (x) { msg = { ok: false, text: fe(x) }; }
       if (same(target)) await load(true);
-      if (!d.open) return;
+      if (!d.open) return toast(msg.text, msg.ok ? 'ok' : 'err');
       d.close();
       if (usable(target) && rowOf(key)) openRow(key, msg); else toast(msg.text, msg.ok ? 'ok' : 'err');
     });
@@ -737,8 +743,8 @@
       return load(true);
     }
     else if (a === 'add') { const it = (TL.cat || []).find((x) => String(x.id || x.name) === b.dataset.id); if (it) openInstall(it); return; }
-    else if (a === 'cat') { TL.f.cat = b.dataset.v; TL.q = ''; put('lptl.cat', TL.f.cat); return loadV2(false); }
-    else if (a === 'f') { TL.f[b.dataset.k] = b.dataset.v; if (b.dataset.k === 'side') put('lptl.side', b.dataset.v); return loadV2(false); }
+    else if (a === 'cat') { TL.f.cat = b.dataset.v; TL.q = ''; put('lptl.cat', TL.f.cat); TL.items = []; TL.total = 0; return loadV2(false); }
+    else if (a === 'f') { TL.f[b.dataset.k] = b.dataset.v; if (b.dataset.k === 'side') put('lptl.side', b.dataset.v); TL.items = []; TL.total = 0; return loadV2(false); }
     else if (a === 'more2') { TL.f.offset = TL.items.length; return loadV2(true); }
     else if (a === 'set') return openSet(b.dataset.id);
     else if (a === 'chg') { if (!TL.chg) loadChanges(); else { TL.chg = null; repaint(); } return; }
@@ -767,7 +773,8 @@
     if (e.target.id === 'lptl-q') { if (!e.isComposing) onQ(e.target); } // 输入法组字中重画会把拼音字母直接上屏，等选完字（compositionend）再搜
     else if (e.target.id === 'lptl-gh') TL.gh = e.target.value;
   });
-  document.addEventListener('compositionend', (e) => { if (e.target.id === 'lptl-q') onQ(e.target); });
+  document.addEventListener('compositionstart', (e) => { if (e.target.id === 'lptl-q') TL.composing = true; });
+  document.addEventListener('compositionend', (e) => { if (e.target.id === 'lptl-q') { TL.composing = false; onQ(e.target); if (TL.v2) repaint(); } });
   document.addEventListener('submit', (e) => { if (e.target.id === 'lptl-ghf') { e.preventDefault(); inspect(); } });
   document.addEventListener('change', (e) => { if (e.target.matches && e.target.matches('#page-lp [data-tl-sort]')) { TL.f.sort = e.target.value; put('lptl.sort', TL.f.sort); loadV2(false); } });
 

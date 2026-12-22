@@ -19,7 +19,7 @@ const SETUP = {
 const validCredentials = (appId, secret) => typeof appId === 'string' && /^cli_[a-zA-Z0-9]{1,64}$/.test(appId) &&
   typeof secret === 'string' && secret.length <= 512 && secret.trim().length > 0;
 // 手机派的对话没地方选模型：没选过就用 Opus（账号默认可能是要额外付费的模型，11-28 默认 Fable 5.2 报 usage credits）
-const PHONE_MODEL = 'claude-opus-5-5';
+const PHONE_MODEL = 'claude-opus-5-6';
 const plain = content => ({ tag: 'plain_text', content: String(content) });
 const digest = value => crypto.createHash('sha256').update(value).digest('hex');
 const chatHash = id => typeof id === 'string' && id ? digest(id) : undefined;

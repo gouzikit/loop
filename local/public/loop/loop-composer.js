@@ -92,8 +92,9 @@
       return `<div class="lp-cm-r${on}" id="lp-cm-${idx}" role="option" aria-selected="${idx === M.i}" data-i="${idx}"><b class="mono">${esc(name)}</b><span class="d mono">${esc(parts.join('/'))}</span></div>`;
     }
     const j = it.j;
-    return `<div class="lp-cm-r${on}" id="lp-cm-${idx}" role="option" aria-selected="${idx === M.i}" data-i="${idx}"><b class="mono">${esc(j.id)}</b><span class="d">${esc(j.title || '')}</span><span class="why">${esc(stN(j.status))}</span></div>`;
+    return `<div class="lp-cm-r${on}" id="lp-cm-${idx}" role="option" aria-selected="${idx === M.i}" data-i="${idx}"><b class="mono">${esc(j.id)}</b><span class="d">${esc(nameOf(j))}</span><span class="why">${esc(stN(j.status))}</span></div>`;
   }
+  const nameOf = (j) => String((window.lpNameOf ? window.lpNameOf(j.id, j.title) : j.title) || ''); // 本机改过名的用新名
   function paintMenu() {
     const el = layer('lp-cm', 'lp-cm', 'role="listbox" aria-label="动作和引用"'), t = inp();
     if (!el || !t || !M.on || !M.owner?.atCursor()) return close();
@@ -148,7 +149,7 @@
       return setGroups([{ label: '会话里的文件', items: M.files, note: M.files.length ? '' : (q ? '没有匹配的文件' : '这个会话里还没出现过文件') }]);
     }
     const jobs = ((typeof FL === 'object' && FL.st && FL.st.jobs) || []) // FL 是 flow.js 的顶层 const，不在 window 上
-      .filter((j) => !q || String(j.title || '').toLowerCase().includes(q) || String(j.id).toLowerCase().includes(q))
+      .filter((j) => !q || String(j.title || '').toLowerCase().includes(q) || nameOf(j).toLowerCase().includes(q) || String(j.id).toLowerCase().includes(q))
       .slice(0, 8).map((j) => ({ kind: 'job', j }));
     const groups = (files, note) => [{ label: '文件', items: files, note }, { label: '历史单', items: jobs }];
     if (!c.cwd && !c.project) return setGroups(groups([], '先选项目才能找文件'));
@@ -198,7 +199,7 @@
       close();
       return run(a, '', src, () => put(t, start, caret, ''));
     }
-    const ins = it.kind === 'file' ? '@' + it.path + ' ' : '@' + it.j.id + '「' + String(it.j.title || '').slice(0, 60) + '」 ';
+    const ins = it.kind === 'file' ? '@' + it.path + ' ' : '@' + it.j.id + '「' + nameOf(it.j).slice(0, 60) + '」 ';
     close(); put(t, M.start, caret, ins);
   }
 

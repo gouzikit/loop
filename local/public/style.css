@@ -860,6 +860,7 @@ pre.lg-out { max-height: calc(100vh - 290px); min-height: 240px; overflow: auto;
 .nd-rt { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .toast.nd-undo { display: flex; align-items: center; gap: 12px; }
 .toast.nd-undo .link { font-weight: 600; }
+@media (max-width: 760px) { .toast.nd-undo .link { min-height: 44px; min-width: 44px; padding: 0 8px; } }
 .fw .nd-item { padding: 8px 2px; } .fw .nd-t b { font-size: 12.5px; } .fw .nd-btns .btn { padding: 2px 8px; font-size: 12px; }
 .fw-need { background: var(--k-da3633); color: var(--white); border: 0; border-radius: 10px; padding: 1px 8px; font-size: 11.5px; cursor: pointer; margin-right: auto; margin-left: 4px; }
 .badge.wait { color: var(--warn); border-color: color-mix(in srgb, var(--warn) 45%, transparent); }

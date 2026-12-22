@@ -697,7 +697,7 @@ async function loadFlowJob(id) {
     if (FL.jobSeq.get(id) !== seq) return;
     // 这单在手机 / 别的窗口被删了：回环离开这页（和本窗口删除同一条路），不留在永远读不到的报错页上
     if ((e.status === 404 || /没有这个任务/.test(String(e.message || ''))) && typeof LPT !== 'undefined' && LPT.deleted) {
-      delete FL.detail[id]; FL.jobBusy.delete(id); LPT.deleted(id); return;
+      delete FL.detail[id]; FL.jobBusy.delete(id); LPT.deleted(id, true); return;
     }
     // 旧内容留给用户查看，不能拿上一份的确认按钮操作。
     const error = friendlyErr(e), before = FL.detail[id];
@@ -911,7 +911,7 @@ async function flNoteDialog(id, d, pick, clicked) {
   const lines = String(pick.code).split('\n');
   let v;
   try {
-    v = await ask(pick.i2 !== pick.i ? '给选中的几行写批注' : '给这一行写批注', { html: `<code>${esc(where)}</code><br><code>${lines.slice(0, 12).map((l) => esc(l.slice(0, 200))).join('<br>')}${lines.length > 12 ? '<br>…' : ''}</code>`, fields: [{ name: 'text', type: 'textarea', maxChars: 2000, label: '意见（最多 2000 个字符，对方会看到选中的几行和你的话）', value: old ? old.text : '', placeholder: '例如：这里别写死，用配置里的值' }], ok: '保存' }); // guard:ok 每行代码逐行 esc 过
+    v = await ask(pick.i2 !== pick.i ? '给选中的几行写批注' : '给这一行写批注', { html: `<code>${esc(where)}</code><br><code>${lines.slice(0, 12).map((l) => esc(l.slice(0, 200))).join('<br>')}${lines.length > 12 ? '<br>…' : ''}</code>`, fields: [{ name: 'text', type: 'textarea', maxChars: 2000, label: '意见（最多 2000 个字符，对方会看到选中的几行和你的话）', value: old ? old.text : '', placeholder: '例如：这里别写死，用配置里的值' }], ok: '保存', key: id + ' ' + where }); // guard:ok 每行代码逐行 esc 过
   } finally { FL.sel = { id, i: clicked }; }
   const now = FL.detail[id];
   if (!v) return flRedetail(id);
@@ -1222,7 +1222,7 @@ Object.assign(ACTS, {
   },
   'fl-round-rework': async (b) => {
     const id = b.dataset.id, n = Number(b.dataset.n), origin = flOrigin(id);
-    const v = await ask(`从第 ${n} 轮接着做？`, { text: `开一张新单：代码回到第 ${n} 轮结束时的样子，之后几轮的失败原因会一起告诉执行者。`, fields: [{ name: 'note', type: 'textarea', maxChars: 4000, label: '这次要它注意什么（可空，最多 4000 个字符）', placeholder: '例如：第 2 轮的方向是对的，别再改接口' }], ok: '接着做' });
+    const v = await ask(`从第 ${n} 轮接着做？`, { text: `开一张新单：代码回到第 ${n} 轮结束时的样子，之后几轮的失败原因会一起告诉执行者。`, fields: [{ name: 'note', type: 'textarea', maxChars: 4000, label: '这次要它注意什么（可空，最多 4000 个字符）', placeholder: '例如：第 2 轮的方向是对的，别再改接口' }], ok: '接着做', key: id });
     if (!v || !origin.valid()) return;
     if (v.note?.trim().length > 4000) return toast('返工说明最多 4000 个字符。', 'err');
     const r = await vps('/flow/action', { method: 'POST', body: { id, action: 'rework', fromRound: n, note: v.note || '', notes: [] } });
@@ -1241,7 +1241,7 @@ Object.assign(ACTS, {
     const v = await ask(live ? `先让 ${cur} 收手，已做的改动带给接手的？` : `把这单交给别的执行者接着做？`, {
       text: live ? '前任会被停下（不算取消，已做的改动照常保存），接手的从新会话开始，提示里写明前任做到哪了。'
         : d.status === 'done' && d.mode === 'read' ? '前任的回复会整段当规划交给接手的。' : '接手的从新会话开始；有没合并的改动会一起带上。',
-      fields, ok: '交棒' });
+      fields, ok: '交棒', key: id });
     if (!v || !origin.valid()) return;
     const [executor, model] = String(v.who).split('|');
     if (live) toast('正在让前任收手、保存改动…');
@@ -1266,7 +1266,7 @@ Object.assign(ACTS, {
   'fl-rework': async (b) => {
     const id = b.dataset.id, L = flNotes(id), origin = flOrigin(id);
     if (L.some((n) => flIsStale(n, FL.detail[id]))) return toast('有批注是对着旧版改动写的，先删掉后重新选行', 'err');
-    const v = await ask(`带着 ${L.length} 条批注返工？`, { html: L.map((n, k) => `${esc(k + 1)}. <code>${esc(n.file)}:${esc(n.line)}${n.end && n.end !== n.line ? '-' + esc(n.end) : ''}</code> ${esc(n.text)}`).join('<br>'), fields: [{ name: 'note', type: 'textarea', maxChars: 4000, label: '整体意见（可空，最多 4000 个字符）', placeholder: '例如：顺便把测试也补上' }], ok: '返工' }); // guard:ok 结束行号 esc 过
+    const v = await ask(`带着 ${L.length} 条批注返工？`, { html: L.map((n, k) => `${esc(k + 1)}. <code>${esc(n.file)}:${esc(n.line)}${n.end && n.end !== n.line ? '-' + esc(n.end) : ''}</code> ${esc(n.text)}`).join('<br>'), fields: [{ name: 'note', type: 'textarea', maxChars: 4000, label: '整体意见（可空，最多 4000 个字符）', placeholder: '例如：顺便把测试也补上' }], ok: '返工', key: id }); // guard:ok 结束行号 esc 过
     if (!v || !origin.valid()) return;
     if (L !== flNotes(id) || L.some(n => flIsStale(n, FL.detail[id]))) return toast('批注或改动变了，请核对后再发。', 'err');
     const r = await flSendNotes(id, { note: v.note });
@@ -1337,7 +1337,7 @@ Object.assign(ACTS, {
     await closed;
   },
   'fl-praise': async b => {
-    const v = await ask('记住这个做法？', { text: '主控会把这一单的做法归纳成一条「好做法」，你在规则页同意后，以后往这个仓库派改文件的单都会附上。可以写一句好在哪（可空）。', fields: [{ name: 'note', label: '好在哪（可空，最多 300 字）' }], ok: '记住' });
+    const v = await ask('记住这个做法？', { text: '主控会把这一单的做法归纳成一条「好做法」，你在规则页同意后，以后往这个仓库派改文件的单都会附上。可以写一句好在哪（可空）。', fields: [{ name: 'note', label: '好在哪（可空，最多 300 字）' }], ok: '记住', key: b.dataset.id });
     if (!v) return;
     const r = await vps('/flow/jobs', { method: 'POST', body: { action: 'praise', id: b.dataset.id, note: String(v.note || '').trim() } });
     toast(r.already ? '这一单之前已经记过了' : '已记下，主控归纳好后会出现在规则页等你同意', 'ok');
@@ -1399,7 +1399,7 @@ Object.assign(ACTS, {
       })) return;
     }
     if (a === 'impact-rewrite') {
-      feedback = await ask('打回重写影响面说明', { fields: [{ name: 'note', type: 'textarea', maxChars: 2000, label: '重写意见（可空，最多 2000 个字符）' }], ok: '打回重写' });
+      feedback = await ask('打回重写影响面说明', { fields: [{ name: 'note', type: 'textarea', maxChars: 2000, label: '重写意见（可空，最多 2000 个字符）' }], ok: '打回重写', key: id });
       if (!feedback) return;
     }
     if (a === 'approve') {
@@ -1452,7 +1452,7 @@ Object.assign(ACTS, {
   },
   'fl-retry': async (b) => {
     const id = b.dataset.id, origin = flOrigin(id);
-    const v = await ask('同样的设置再做一次？', { text: '会新开一单。失败的那次的错误会带给执行者参考。', fields: [{ name: 'note', type: 'textarea', maxChars: 8000, label: '补充要求（可空，最多 8000 个字符）', placeholder: '例如：别动 xx 文件 / 先跑一遍测试再改' }], ok: '重做' });
+    const v = await ask('同样的设置再做一次？', { text: '会新开一单。失败的那次的错误会带给执行者参考。', fields: [{ name: 'note', type: 'textarea', maxChars: 8000, label: '补充要求（可空，最多 8000 个字符）', placeholder: '例如：别动 xx 文件 / 先跑一遍测试再改' }], ok: '重做', key: id });
     if (!v || !origin.valid()) return;
     if (v.note?.trim().length > 8000) return toast('补充要求最多 8000 个字符。', 'err');
     const r = await vps('/flow/action', { method: 'POST', body: { id, action: 'retry', note: v.note } });
@@ -1838,7 +1838,7 @@ function fcRender() {
     } else if (m.role === 'tool') h = `<div class="fc-tool">${prev === 'user' ? '<div class="fc-who"><span class="fc-av">✳</span><b>Claude</b></div>' : ''}<span>${esc(m.text)}</span></div>`;
     else if (m.role === 'card') h = `<div class="fc-card" data-rt-card="${m.key}">${rtCardHtml(m.key)}</div>`;
     else if (m.job) h = `<div class="fc-sys job">${esc(m.text)}<button class="link" data-act="fc-ask" data-id="${m.job}">让 Claude 看看</button><button class="link" data-act="fc-job" data-id="${m.job}">详情</button></div>`;
-    else if (m.fix === 'model') h = `<div class="fc-sys">${esc(m.text)}<button class="btn sm primary" data-act="fc-fix" data-m="claude-opus-5-6">换成 Opus 5.6 重发</button><button class="btn sm" data-act="fc-fix" data-m="claude-sonnet-5-5">换成 Sonnet 5.5 重发</button></div>`;
+    else if (m.fix === 'model') h = `<div class="fc-sys">${esc(m.text)}<button class="btn sm primary" data-act="fc-fix" data-m="claude-opus-5-6">换成 Opus 5.6 重发</button><button class="btn sm" data-act="fc-fix" data-m="claude-sonnet-5-6">换成 Sonnet 5.6 重发</button></div>`;
     else h = `<div class="fc-sys${m.err ? ' err' : ''}">${m.err ? '⚠ ' : ''}${esc(m.text)}</div>`;
     prev = m.role;
     return h;

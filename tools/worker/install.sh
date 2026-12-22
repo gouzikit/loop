@@ -219,7 +219,8 @@ PrivateTmp=yes
 [Install]
 WantedBy=multi-user.target
 EOF
-# 执行者自动更新：程序归 root，worker 改不了，由 root 的定时器更新。只更新已经装了的。
+# 执行者自动更新：程序归 root，worker 改不了，由 root 的定时器更新。定时器只更新已经装了的；
+# 没装的由回环接入时跑 flow-cli-update install 装上，那次没装成的定时器接着装。
 # 和回环一致：每 6 小时查一次；大版本、大补丁、带新模型的马上换，小补丁攒着一起换。
 # 下面这段和 local/cli-worth.js 一字不差（tools/test/setup-scripts.test.js 比对）；root 不能去跑 worker 名下的那份。
 cat > /usr/local/lib/flow-cli-worth.js <<'WORTH'
@@ -323,20 +324,24 @@ ROOT=${FLOW_CLI_ROOT:-/opt/node22}
 WORTH=${FLOW_CLI_WORTH:-/usr/local/lib/flow-cli-worth.js}
 # npm 包自带安装脚本，不能用 root 跑，也不用 worker（它的主目录里有账号登录）：专门一个没有主目录、不能登录的账户
 INSTALLER=flow-install
-MODE=${1:-} # 传 now：有新版就换，不攒
+MODE=${1:-} # now：有新版就换，不攒；install：没装的也装上，并登记到节点
+APP=${FLOW_NODE_APP:-/opt/vps-console}
+NODE_DIR=${FLOW_NODE_DIR:-/home/worker/.vpsc-node}
 export PATH=$ROOT/bin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
 number() { grep -oE '[0-9]+\.[0-9]+\.[0-9]+' | head -n 1; }
 try() { (cd / && timeout 60 runuser -u worker -- env -i HOME=/tmp PATH="$PATH" DISABLE_AUTOUPDATER=1 DISABLE_TELEMETRY=1 "$1" --version 2>/dev/null) | number; }
 update() { # 包名 命令名
-  local pkg=$1 bin=$2 link=$ROOT/bin/$2 cur new dir old d
-  [ -L "$link" ] || return 0
+  local pkg=$1 bin=$2 link=$ROOT/bin/$2 want=$ROOT/cli/.$2-want cur new dir old d
+  # 记下「要装」，登记到节点才算完（enroll）；不是链接的是人自己放的，不碰
+  [ "$MODE" != install ] || : > "$want"
+  [ -L "$link" ] || { [ -e "$want" ] && [ ! -e "$link" ]; } || return 0
   cur=$(try "$link"); new=$(timeout 60 npm view "$pkg" version 2>/dev/null | tail -n 1)
   [[ $new =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "$bin：查不到最新版本"; return 1; }
   [ "$cur" != "$new" ] || return 0
   # 源上比现在旧就不动；现在这版跑不起来（cur 为空）时照装
   [ "$(printf '%s\n' "$cur" "$new" | sort -V | tail -n 1)" = "$new" ] || return 0
   # 退出码 3 是先攒着；判断脚本自己出错时照旧更新
-  if [ "$MODE" != now ]; then node "$WORTH" "$bin" "$cur" "$new" "$ROOT/cli/.$bin-wait"; [ $? -ne 3 ] || return 0; fi
+  if [ "$MODE" != now ] && [ -L "$link" ]; then node "$WORTH" "$bin" "$cur" "$new" "$ROOT/cli/.$bin-wait"; [ $? -ne 3 ] || return 0; fi
   dir=$ROOT/cli/$bin-$new
   id "$INSTALLER" >/dev/null 2>&1 || useradd -r -M -d /nonexistent -s /usr/sbin/nologin "$INSTALLER" || return 1
   rm -rf "$dir" && mkdir -p "$dir/.home" && chown -R "$INSTALLER:" "$dir" || return 1
@@ -344,7 +349,7 @@ update() { # 包名 命令名
   if ! (cd / && timeout 600 runuser -u "$INSTALLER" -- env -i HOME="$dir/.home" PATH="$PATH" npm install --prefix "$dir" --no-fund --no-audit --no-update-notifier "$pkg@$new") >/dev/null 2>&1 ||
      { pkill -KILL -u "$INSTALLER"; rm -rf "$dir/.home"; ! chown -hR root:root "$dir"; } || ! chmod -R u-s,g-s,go-w "$dir" ||
      [ "$(try "$dir/node_modules/.bin/$bin")" != "$new" ]; then
-    pkill -KILL -u "$INSTALLER"; rm -rf "$dir"; echo "$bin：$new 没装好或跑不起来，继续用 $cur"; return 1
+    pkill -KILL -u "$INSTALLER"; rm -rf "$dir"; echo "$bin：$new 没装好或跑不起来${cur:+，继续用 $cur}"; return 1
   fi
   old=$(readlink -f "$link")
   ln -sfn "$dir/node_modules/.bin/$bin" "$link.new" && mv -Tf "$link.new" "$link" || return 1
@@ -355,11 +360,22 @@ update() { # 包名 命令名
   done
   return 0
 }
-exec 9>"${FLOW_CLI_LOCK:-/run/flow-cli-update.lock}"; flock -n 9 || exit 0
+# 接入时装的：节点设置里还没填程序就填上（人填过的不改），填好才去掉记号
+enroll() { # 命令名
+  [ -e "$ROOT/cli/.$1-want" ] && [ -e "$ROOT/bin/$1" ] || return 0
+  if (cd / && runuser -u worker -- "$ROOT/bin/node" -e 'const [app,dir,id,bin]=process.argv.slice(1);
+Promise.resolve(require(app+"/local/node-config.js").update(dir,c=>{const e=(c.executors||{})[id]||{};return {executors:{...c.executors,[id]:{...e,bin:e.bin||bin}}};})).catch(e=>{console.error(e.message);process.exitCode=1})' \
+    "$APP" "$NODE_DIR" "$1" "$ROOT/bin/$1"); then rm -f "$ROOT/cli/.$1-want"; else echo "$1：装好了，但没登记到节点"; return 1; fi
+}
+# 接入时等正在跑的那次更新完；定时器撞上就算了
+exec 9>"${FLOW_CLI_LOCK:-/run/flow-cli-update.lock}"
+if [ "$MODE" = install ]; then flock -w 900 9 || { echo '另一次更新一直没完'; exit 1; }; else flock -n 9 || exit 0; fi
 rc=0
 mkdir -p "$ROOT/cli"
 update @openai/codex codex || rc=1
+enroll codex || rc=1
 update @anthropic-ai/claude-code claude || rc=1
+enroll claude || rc=1
 exit $rc
 EOF
 chmod 755 /usr/local/sbin/flow-cli-update

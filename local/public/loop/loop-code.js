@@ -139,8 +139,10 @@
   // 执行机上有哪些号、各剩多少额度，以那台机器上报的为准：本机同名的号是另一份登录
   const acctRows = (env, tool) => (/^node:(?!local-pc$)/.test(env || '') && nodes().find((x) => x.name === env.slice(5))?.executors?.find((e) => e.id === tool)?.accounts) || [];
   const acctName = (slot) => (slot === 'default' ? '默认号' : '账号 ' + slot);
-  // 新会话用哪个号（按机器 + 执行者各记一个）；没选过、或那台机器上已经没有这个号，就是默认号（默认号没登录就取第一个）
-  const acctPicked = (env, tool) => { const L = acctRows(env, tool).map((a) => a.slot); return [CM.acct[env + '|' + tool], 'default'].find((v) => L.includes(v)) || L[0] || 'default'; };
+  // 新会话用哪个号（按机器 + 执行者各记一个）；没选过就是默认号（默认号没登录就取第一个）。
+  // 选过的号就算那台机器不再报来也不换成别的：一个号一个出口 IP，悄悄换号会用错号（acctGone 拦住发送，让人重选）
+  const acctPicked = (env, tool) => { const L = acctRows(env, tool).map((a) => a.slot); return CM.acct[env + '|' + tool] || (L.includes('default') ? 'default' : L[0]) || 'default'; };
+  const acctGone = (env, tool) => { const v = CM.acct[env + '|' + tool], L = acctRows(env, tool); return v && L.length && !L.some((a) => a.slot === v) ? v : ''; };
   const envText = () => { const s = S0(), e = envOf(curEnv()), d = s ? base(s.cwd) : dirName(CM.env, CM.dir); return e.name + (d ? ' · ' + d : ''); };
   const time = (t) => (typeof fcTime === 'function' ? fcTime(t) : '');
   const ago = (t) => (t && typeof flAgo === 'function' ? flAgo(t) : '');
@@ -340,6 +342,7 @@
     CM.sess = d; CM.err = '';
     CM.voice?.vm?.onSess(d); // 语音模式：回复做完就念，要确认时暂停听
     if (first || ((!was || !d.running) && !pickWrites.has(id))) syncPicks(d);
+    if (!d.running && waitPicks.has(id)) { const w = waitPicks.get(id); waitPicks.delete(id); setSess(w); }
     redrawCode();
     if (was && !d.running && !mobile) loadList();
     if (was && !d.running) quotaTurnEnd(d);
@@ -350,7 +353,10 @@
   // 会话开着时，输入框底下的胶囊跟会话走（换会话 / 别的窗口改了）
   function syncPicks(d) {
     CM.exec = d.executor || CM.exec; CM.model = d.pick || ''; CM.effort = d.effort || ''; CM.perm = UX.codePermId(d.permMode);
+    const w = waitPicks.get(d.id); // 在跑时改过、还没存上的，以改过的为准
+    if (w) { if ('model' in w) CM.model = w.model; if ('effort' in w) CM.effort = w.effort; if ('permMode' in w) CM.perm = UX.codePermId(w.permMode); }
   }
+  const waitPicks = new Map(); // 会话 → 在跑时改的模型 / 强度 / 权限，这一轮结束后补存
   async function loadList(force = false) {
     if (!ready() || (P.listBusy && !force)) return;
     if (phoneMode()) {
@@ -377,6 +383,8 @@
       redrawCode();
       if (CM.menu === 'env') renderMenu();
     }
+    // 停着的会话不轮询；等执行机重新连上的那种，列表里状态一变就重读
+    if (seq === P.list && CM.sess?.relink && onCode()) { const row = CM.list?.find((b) => b.id === CM.id); if (row && !row.relink) loadSess(); }
     if (seq === P.list && window.lpRender) lpRender();
     if (seq === P.list && P.listAgain) { P.listAgain = false; loadList(true); }
   }
@@ -435,7 +443,7 @@
       if (!screen) return;
       if (screen === 'list') loadList();
       // 侧栏曾挡住会话，超时回调没有再约下一次。收起后补回当前会话的轮询。
-      if (screen === 'session' && CM.id && !P.busy && !P.t && (CM.sess?.running || CM.sess?.terminalOpen || P.tail || CM.err)) loadSess();
+      if (screen === 'session' && CM.id && !P.busy && !P.t && (CM.sess?.running || CM.sess?.terminalOpen || CM.sess?.relink || P.tail || CM.err)) loadSess();
     } else {
       tickN++;
       if (CM.listErr || (CM.list || []).some((b) => b.running) || tickN % 3 === 0) loadList();
@@ -776,11 +784,20 @@
   async function voiceSend(text) {
     const t = $id('cm-input');
     if (!t || t.disabled) return false;
-    const prev = t.value;
+    const prev = t.value, key = dk(), fresh = !CM.id;
     t.value = text;
     await send();
-    const cur = $id('cm-input'), ok = !cur || cur.value !== text;
-    if (cur && (!ok || prev)) { cur.value = prev; UX.draftPut(dk(), prev); paintSend(); }
+    const cur = $id('cm-input');
+    // 还在原来的会话，或新会话刚由这一句建出来：放回输入框，等回包时新打的字接在后面
+    const made = fresh && CM.id && (S0()?.msgs || []).some((m) => m.role === 'user' && m.text === text);
+    if (cur && (dk() === key || made)) {
+      const ok = cur.value !== text;
+      if (!ok || prev) { cur.value = [prev, ok ? cur.value : ''].filter(Boolean).join('\n'); UX.draftPut(dk(), cur.value); paintSend(); }
+      return ok;
+    }
+    // 等的时候切走了：只动原来那份草稿，不碰现在这个输入框
+    const left = UX.draftGet(key), ok = left !== text;
+    if (!ok || prev) UX.draftPut(key, [prev, ok ? left : ''].filter(Boolean).join('\n'));
     return ok;
   }
   // 草稿：新会话一份、每个会话一份（切过去再回来还在）
@@ -999,7 +1016,20 @@
       : CM.env === 'local' ? '<button type="button" class="btn sm" data-lp-nav="claude" data-lp-todo="1">去 AI 账号安装或登录</button>' : '<span>请检查所选电脑和模型</span>';
     return `<ol class="cm-ob" aria-label="上手三步">${r.steps.map((x, i) => `<li class="${x.done ? 'done' : ''}"><span class="ck" aria-label="${x.done ? '已完成' : '第 ' + (i + 1) + ' 步'}" role="img">${x.done ? I.check : i + 1}</span>${esc(x.t)}</li>`).join('')}${act ? `<li class="a">${act}</li>` : ''}</ol>`;
   }
+  // 改到一半的消息按「会话 + 哪条」记着：误按 Esc、切去别的会话、整段重画都不丢；点「取消」或发出去才清
+  const editDrafts = new Map(), editKey = (n = CM.editN) => CM.id + ':' + n;
+  // 它问的选择题：选到一半切走再回来，选过的还在
+  const askDrafts = new Map(), askKey = () => CM.id + ':' + (S0()?.pendingQuestion?.qid || '');
   function paintPad() {
+    drawPad();
+    const ta = CM.editN && $id('cm-edit'), was = ta && editDrafts.get(editKey());
+    if (was !== undefined && ta && ta.value !== was) ta.value = was;
+    const f = $id('cm-request')?.querySelector?.('form.cm-ask'), picked = f && !f.lpAsk && askDrafts.get(askKey());
+    if (f) f.lpAsk = true;
+    const inputs = picked ? [...f.querySelectorAll('input')] : [];
+    if (picked && inputs.length === picked.length) inputs.forEach((x, i) => { if (x.type === 'text') x.value = picked[i]; else x.checked = picked[i]; });
+  }
+  function drawPad() {
     const pad = $id('cm-pad'); if (!pad) return;
     feed.bind(pad, $id('cm-newpill'));
     const s = S0();
@@ -1092,7 +1122,7 @@
     const turns = s.turns || [], lastTurn = turns[turns.length - 1];
     // 任务清单只画一张（§6d）：挂在最后一次更新清单的那一轮，清单变了原地刷新
     const todoTurn = (s.todos || []).length ? ([...turns].reverse().find((t) => t.summary && t.summary.todos > 0) || lastTurn || {}).n : null;
-    const editable = !CM.err && !running && !s.dirMissing && !s.terminalOpen;
+    const editable = !CM.err && !running && !s.dirMissing && !s.terminalOpen && !s.relink; // relink：执行机上那一轮还在跑，退回会把它的结果丢掉
     // 从此处分叉（UX-C ①b）：挂在每轮最后一条回复上
     const lastAns = new Map(), turnOf = new Map(turns.map((t) => [t.n, t]));
     for (const m of s.msgs || []) if (m.role === 'assistant' && m.turnN) lastAns.set(m.turnN, m.n);
@@ -1160,6 +1190,7 @@
     const warn = s.dirMissing ? `<p class="notice warn cm-banner">工作目录不在了（<span class="mono">${esc(s.cwd)}</span>）：这个会话只能看历史。要接着做就新开一个会话。</p>`
       : s.nodeTerm ? nodeTermBanner(s)
       : s.terminalOpen ? '<p class="notice cm-banner">终端里正在聊：关掉终端窗口回到这里，那边聊的内容会自动补进来。</p>'
+      : s.relink ? `<p class="notice warn cm-banner">和 <b>${esc(s.node || '')}</b> 断开了，正在等它重新连上。那边的任务会接着跑，连上后自动显示进度和结果，先不用重发。</p>`
       : s.status === 'disconnected' || (s.node && s.nodeOnline === false) ? `<p class="notice warn cm-banner">节点 <b>${esc(s.node || '')}</b> ${s.nodeOnline === false ? '现在离线' : '刚才断开了'}：这一轮停在断开的地方，历史都在。节点回来后接着发消息就能继续${s.status === 'disconnected' ? '，不会重复执行上一条' : ''}。</p>`
       : s.status === 'interrupted' && !running ? '<p class="notice warn cm-banner">上一轮被打断了（回环重启或进程退出）。接着发消息会用同一个会话续上，不会重复执行上一条。</p>' : '';
     const termTip = !s.node ? '弹一个命令行窗口，用同一个账号、同一个会话接着聊。关掉窗口回到这里，那边聊的内容会自动补进来。'
@@ -1406,6 +1437,7 @@
     const { id, request } = el.dataset, key = [id, action, request].join('|');
     if (decisions.has(key)) return;
     decisions.add(key);
+    window.lpPhone?.syncDock?.(); // 底部操作坞换成「正在提交…」
     const controls = el.closest?.('.cm-card')?.querySelectorAll('button') || [];
     controls.forEach((x) => { x.disabled = true; });
     const r = await act({ action, [action === 'approve' ? 'aid' : 'qid']: request, ...data });
@@ -1500,8 +1532,10 @@
     const aBtn = $id('cm-pk-acct');
     if (aBtn) {
       const rows = acctRows(curEnv(), CM.exec), slot = s ? s.slot || 'default' : acctPicked(CM.env, CM.exec);
-      aBtn.hidden = inPhone() || !CM.id && rows.length < 2 || !rows.length;
-      setH(aBtn, `<span class="lp-pk-t">${esc(acctName(slot))}</span>`);
+      const gone = s ? '' : acctGone(CM.env, CM.exec);
+      aBtn.hidden = inPhone() || !CM.id && rows.length < 2 && !gone || !rows.length;
+      aBtn.classList.toggle('need', Boolean(gone));
+      setH(aBtn, `<span class="lp-pk-t">${esc(acctName(slot))}${gone ? '不可用' : ''}</span>`);
       aBtn.classList.toggle('cm-locked', Boolean(s));
       aBtn.title = s ? '这个会话用的账号。会话开了以后不能换，换就新开会话' : `用 ${e.name} 上的哪个账号`;
       if (aBtn.hidden && CM.menu === 'acct') closeMenu();
@@ -2558,7 +2592,8 @@
     const models = CM.models;
     if (!id || typeof modelList !== 'function' || models[id] === 'loading') return;
     models[id] = 'loading';
-    try { models[id] = await modelList(id, { strict: true }); }
+    const env = curEnv(), node = /^node:/.test(env) ? env.slice(5) : ''; // 执行机上能用哪些模型，以那台机器报来的为准
+    try { models[id] = await modelList(id, { strict: true, node }); }
     catch { models[id] = 'failed'; }
     if (CM.models === models && CM.menu === 'model' && CM.fam === id && onCode()) renderSub();
   }
@@ -2620,7 +2655,9 @@
       }).join('') + '<p class="cm-none">按量 API 请在「AI 账号」连接 OpenCode，再到 Flow 派单。</p>';
     } else if (v === 'acct') {
       const cur = acctPicked(CM.env, CM.exec), left = (n, x) => (Number.isFinite(x?.left) ? `${n}剩 ${Math.round(x.left)}%` : '');
+      const gone = acctGone(CM.env, CM.exec);
       h = `<div class="cm-mh">${esc(exName(CM.exec))} 账号 · ${esc(envOf(CM.env).name)}</div>`
+        + (gone ? `<p class="cm-none">${esc(acctName(gone))}现在用不了：没登录、登录失效或已移除。请选别的号。</p>` : '')
         + acctRows(CM.env, CM.exec).map((a) => item('acct', a.slot, acctName(a.slot), [left('5 小时', a.five), left('本周', a.week)].filter(Boolean).join(' · ') || '还没查到额度', a.slot === cur)).join('');
     } else if (v === 'quota') {
       h = quotaMenu();
@@ -2707,15 +2744,23 @@
     if (focus) $id('cm-pkm2')?.querySelector('[aria-checked="true"], .lp-mi')?.focus();
   }
   function closeMenu() {
-    const m = $id('cm-pkm'); if (m) m.hidden = true;
+    const at = document.activeElement, m = $id('cm-pkm'), inMenu = Boolean(CM.menu && at?.closest?.('#cm-pkm, #cm-pkm2'));
+    if (m) m.hidden = true;
     const m2 = $id('cm-pkm2'); if (m2) m2.hidden = true; CM.fam = null;
     document.querySelectorAll('#cm [data-cm="menu"]').forEach((b) => b.setAttribute('aria-expanded', 'false'));
     CM.menu = null;
+    if (inMenu) menuBack(); // 焦点还在菜单里：还给打开它的按钮，别掉到页面开头
+  }
+  function menuBack() {
+    const b = CM.anchor;
+    if (b?.isConnected !== false) return b?.focus?.({ preventScroll: true });
+    (b.id ? $id(b.id) : document.querySelector(`#cm [data-cm="menu"][data-v="${b.dataset?.v}"]`))?.focus?.({ preventScroll: true });
   }
   function saveModel() { if (!CM.id) { CM.modelChosen = true; put('lp.codeModel', JSON.stringify({ exec: CM.exec, model: CM.model, effort: CM.effort })); } }
-  // 会话开着、没在跑：改模型 / 强度 / 权限马上记到会话上；在跑的话随下一条消息带过去（排队那条出队时才生效，不改正在跑的这一轮）
+  // 会话开着、没在跑：改模型 / 强度 / 权限马上记到会话上；在跑的话随下一条消息带过去（排队那条出队时才生效，不改正在跑的这一轮），没发消息就等这一轮结束再存
   function setSess(body) {
-    const s = S0(); if (!s || s.running) return;
+    const s = S0(); if (!s) return;
+    if (s.running) { waitPicks.set(s.id, { ...waitPicks.get(s.id), ...body }); return; }
     // 同一个会话的选择按点击顺序保存。旧回包不能把另一会话的选择、队列或运行状态覆盖掉。
     const id = s.id, prev = pickWrites.get(id);
     const task = (prev || Promise.resolve()).then(async () => {
@@ -2789,6 +2834,7 @@
       CM.perm = v; if (!S0()) put('lp.codePerm', v); setSess({ permMode: v });
     }
     tip(''); closeMenu(); paintPad(); paintPicks();
+    if (CM.anchor?.isConnected === false && (!document.activeElement || document.activeElement === document.body)) menuBack();
   }
   async function pickDir() {
     closeMenu();
@@ -2884,6 +2930,11 @@
         loadList(true);
         return;
       }
+    }
+    if (!s && acctGone(CM.env, CM.exec)) {
+      hint(`${acctName(acctGone(CM.env, CM.exec))}在 ${envOf(CM.env).name} 上用不了，没有发送。请先选别的号。`);
+      const b = $id('cm-pk-acct'); if (b && CM.menu !== 'acct') openMenu(b);
+      return;
     }
     const ex = s?.executor || CM.exec, value = t.value, sent = actImgs.slice();
     const said = value.trim().replace(new RegExp('^/' + ex + ':(?=[A-Za-z])'), '/');
@@ -3228,7 +3279,8 @@
     return `<div class="notice cm-banner cm-term"><p>${how}回来点「聊完了，补回来」，那边聊的会补进这里。补回来之前这里不能发。</p>${cmd}${imp}</div>`;
   }
   async function act(body, okMsg) {
-    const s = S0(); if (!s || !onCode() || (CM.err && body.action !== 'stop')) return null;
+    const s = S0(); if (!s || !onCode()) return null;
+    if (CM.err && body.action !== 'stop') { toast('这个会话现在读不到，先点「重试」读回来再操作', 'warn'); return null; }
     try { const r = await api('session', { id: s.id, ...body }); if (okMsg) toast(okMsg, 'ok'); return r; }
     catch (e) { fail(e); return null; }
     finally {
@@ -3358,6 +3410,7 @@
   // 确认框打开前和点确定后都核对同一份记录。会话切走又回来也算发生变化。
   const revision = (s) => s && [s.id, s.upd, s.turnsCount, s.totalMsgs, s.msgs?.at(-1)?.n, s.running, s.terminalOpen, s.dirMissing].join('|');
   function checkRevision(s, extra = () => true) {
+    if (s.relink) return (notify = true) => { if (notify) toast('执行机上的任务还没接回来，现在改这个会话会丢掉它的结果。等重新连上再试。', 'warn'); return false; };
     const rev = revision(s), version = CM.version, page = LPT.version;
     return (notify = true) => {
       if (onCode() && LPT.version === page && !CM.err && !s.running && !s.terminalOpen && !s.dirMissing && CM.version === version && rev === revision(S0()) && extra()) return true;
@@ -3438,6 +3491,7 @@
     try {
       const r = await api('revert', { action: 'edit-restart', id: s.id, expectUpd: s.upd, msgN: n, text, revertFiles, ...extra });
       if (CM.id === s.id && ta === $id('cm-edit') && ta.value === raw) { CM.editN = 0; CM.jump = true; }
+      if (editDrafts.get(s.id + ':' + n) === raw) editDrafts.delete(s.id + ':' + n);
       if (onCode() && CM.id === s.id) {
         if (CM.sess?.id === s.id) {
           const patch = {};
@@ -3612,13 +3666,21 @@
     place(m, { x, y });
     m.querySelector('.lp-mi')?.focus();
   }
-  const rowMenuClose = () => { const m = $id('cm-rowm'); if (m) m.hidden = true; };
+  // back：按 Esc 或选了一项时，焦点还给那一行的「…」（列表会重画，按会话号重新找）
+  const rowMenuClose = (back) => {
+    const m = $id('cm-rowm'); if (!m || m.hidden) return;
+    const inside = Boolean(document.activeElement?.closest?.('#cm-rowm'));
+    m.hidden = true;
+    if (!back || !inside) return;
+    const all = [...document.querySelectorAll('[data-cm="row-menu"], .cm-srow [data-cm="open"]')].filter((x) => x.dataset.v === m.dataset.v && x.getClientRects().length);
+    (all.find((x) => x.dataset.cm === 'row-menu') || all[0])?.focus({ preventScroll: true });
+  };
   async function askName(value) {
     const v = await ask('重命名会话', { fields: [{ name: 'title', label: '名字（最多 80 个字符）', value, maxChars: 80, required: true }], ok: '改名' });
     return v?.title.trim() || '';
   }
   async function rowAct(k) {
-    const m = $id('cm-rowm'), id = m && m.dataset.v, b = (CM.list || []).find((r) => r.id === id); rowMenuClose(); if (!b) return;
+    const m = $id('cm-rowm'), id = m && m.dataset.v, b = (CM.list || []).find((r) => r.id === id); rowMenuClose(true); if (!b) return;
     if (k === 'row-sched') return b.sched && window.lpSched && lpSched.focus(b.sched);
     try {
       if (k === 'row-rename') {
@@ -3634,7 +3696,8 @@
         const version = CM.version, page = LPT.version, upd = b.upd;
         const queue = b.queue?.length ? `和 ${b.queue.length} 条待发消息` : '';
         const files = b.forkOf?.copy ? '独立副本也会删掉，还没带回的改动会丢。请先把需要的改动带回原目录。' : '工作文件夹里的文件不动。';
-        if (!(await ask('删除这个会话？', { text: `「${b.title}」的对话记录${queue}会删掉。未发送的草稿也无法再打开。\n${files}`, ok: b.forkOf?.copy ? '删除会话和副本' : '删除会话', cancel: '保留' }))) return;
+        const far = b.relink ? `\n执行机上还有一轮没接回来：删掉后它会被停下，结果也拿不到了。` : '';
+        if (!(await ask('删除这个会话？', { text: `「${b.title}」的对话记录${queue}会删掉。未发送的草稿也无法再打开。\n${files}${far}`, ok: b.forkOf?.copy ? '删除会话和副本' : '删除会话', cancel: '保留' }))) return;
         const cur = CM.list?.find(x => x.id === id);
         if (version !== CM.version || page !== LPT.version || !cur || cur.upd !== upd || cur.running || cur.terminalOpen || (S0()?.id === id && S0().upd !== upd)) {
           loadList(true); return toast('会话已变化，请重新核对后再删。', 'warn');
@@ -4459,14 +4522,14 @@
     if (k === 'fork-src') return openSess(b.dataset.v);
     if (k === 'fork-back') return bringBack();
     if (k === 'edit') { CM.editN = n; paintPad(); const ta = $id('cm-edit'); if (ta) { ta.focus(); ta.setSelectionRange(ta.value.length, ta.value.length); } return; }
-    if (k === 'edit-cancel') { CM.editN = 0; return paintPad(); }
+    if (k === 'edit-cancel') { editDrafts.delete(editKey()); CM.editN = 0; return paintPad(); }
     if (k === 'edit-save') return editSave(n);
     if (k === 'img') return bigImg(b.dataset.v);
     if (k === 'chg-open') return jumpDiff(b.dataset.v, b.dataset.turn);
     if (k === 'revert-file') return revertFile(b.dataset.v, b.dataset.turn || '', b);
     if (k === 'revert-turn') return revertTurn(b.dataset.v, b);
-    if (k === 'skip-snap') { b.disabled = true; return act({ action: 'skip-snap' }, '这一轮先不存底：AI 可以直接改文件，这一轮的改动不能一键恢复'); }
-    if (k === 'folder-nosnap') { b.disabled = true; const on = b.dataset.v === '1'; return act({ action: 'folder-nosnap', on }, on ? '这个文件夹以后都不存底；想改回来，点会话里的「恢复存底」' : '已恢复存底：下一轮开始照常存底'); }
+    if (k === 'skip-snap') { b.disabled = true; return act({ action: 'skip-snap' }, '这一轮先不存底：AI 可以直接改文件，这一轮的改动不能一键恢复').then((r) => { if (!r) b.disabled = false; }); }
+    if (k === 'folder-nosnap') { b.disabled = true; const on = b.dataset.v === '1'; return act({ action: 'folder-nosnap', on }, on ? '这个文件夹以后都不存底；想改回来，点会话里的「恢复存底」' : '已恢复存底：下一轮开始照常存底').then((r) => { if (!r) b.disabled = false; }); }
     if (k === 'add-repo') return addRepo();
     if (k === 'add-gh') { // 活动面板「从 GitHub 克隆…」：克隆完照「添加存储库」加进当前会话（会话换了就只留在项目里）
       const s = S0(); if (!s) return;
@@ -4639,9 +4702,12 @@
   });
   document.addEventListener('input', (e) => {
     if (e.target.id === 'cm-sc-in') UX.draftPut('code-side:' + CM.id, e.target.value);
+    else if (e.target.id === 'cm-edit') editDrafts.set(editKey(), e.target.value);
     else if (e.target.id === 'cm-rej-reason') CM.rejectWhyText = e.target.value;
     else if (e.target.id === 'cm-ff') { if (!e.isComposing) { CM.files.q = e.target.value; paintSide(); } } // 输入法组字中整段重画会打断组字，选完字（compositionend）再筛
     else if (e.target.closest?.('.cm-other') && e.target.type === 'text') { const r = e.target.parentElement.querySelector('input[value="__other"]'); if (r) r.checked = Boolean(e.target.value); }
+    const f = e.target.closest?.('form.cm-ask');
+    if (f) askDrafts.set(askKey(), [...f.querySelectorAll('input')].map((x) => (x.type === 'text' ? x.value : x.checked)));
   });
   document.addEventListener('compositionend', (e) => { if (e.target.id === 'cm-ff') { CM.files.q = e.target.value; paintSide(); } });
   document.addEventListener('change', (e) => { if (e.target.id === 'cm-vturn') { CM.view.turn = e.target.value; CM.view.key = ''; CM.view.data = null; paintSide(); } });
@@ -4677,10 +4743,17 @@
     }
     if (e.key === 'Escape') {
       if (actPop()) { e.preventDefault(); e.stopPropagation(); setPanelOpen('act', false); paintPanels(); return document.querySelector('#cm-top [data-cm="act"]')?.focus(); }
-      if ($id('cm-rowm') && !$id('cm-rowm').hidden) return rowMenuClose();
+      if ($id('cm-rowm') && !$id('cm-rowm').hidden) { e.preventDefault(); return rowMenuClose(true); }
       if (CM.fam) { e.preventDefault(); const id = CM.fam; CM.fam = null; if (isNarrow()) renderMenu(false); else renderSub(); return document.querySelector(`#cm-pkm [data-cm="fam"][data-v="${id}"]`)?.focus(); }
       if (CM.menu) { e.preventDefault(); closeMenu(); return CM.anchor?.focus(); }
       if (CM.editN && e.target.id === 'cm-edit') { CM.editN = 0; return paintPad(); }
+    }
+    const rows = e.target.closest?.('#cm-rowm');
+    if (rows && e.key === 'Tab') { e.preventDefault(); return rowMenuClose(true); }
+    if (rows && ['ArrowDown', 'ArrowUp', 'Home', 'End'].includes(e.key)) {
+      e.preventDefault();
+      const items = [...rows.querySelectorAll('.lp-mi')], i = items.indexOf(e.target), n = items.length;
+      return items[e.key === 'Home' ? 0 : e.key === 'End' ? n - 1 : (i + (e.key === 'ArrowUp' ? -1 : 1) + n) % n]?.focus();
     }
     if (CM.menu && e.key === 'Tab' && !(CM.menu === 'ctx' && e.target.closest?.('#cm-pkm'))) { closeMenu(); CM.anchor?.focus(); return; } // 上下文卡里 Tab 在分组之间走
     const menu = CM.menu && e.target.closest?.('#cm-pkm, #cm-pkm2');
@@ -4727,6 +4800,13 @@
     const viewData = s && CM.view?.data && CM.view.key?.startsWith(s.id + '|') ? CM.view.data : null;
     return UX.codeSessionFiles ? UX.codeSessionFiles(s, viewData) : [];
   }
+  // 手机返回键：盖着对话的侧面板 / 活动面板先收起来；没开着返回 false
+  function panelBack() {
+    if (!isNarrow() || !panelOpen('side') && !panelOpen('act')) return false;
+    setPanelOpen('side', false); setPanelOpen('act', false);
+    paintPanels(); focusChatScreen(); window.lpPhone?.syncDock?.();
+    return true;
+  }
   function dockState() {
     const s = S0();
     const inChat = !isNarrow() || CM.narrowView !== 'list';
@@ -4736,6 +4816,7 @@
     const files = sessionFiles();
     return {
       inChat,
+      deciding: Boolean(s?.pendingApproval && decisions.has([s.id, 'approve', s.pendingApproval.aid].join('|'))),
       sess: s,
       pendingApproval: hasPending ? s.pendingApproval : null,
       running: Boolean(s && s.running),
@@ -4785,7 +4866,7 @@
     dockState,
     decideApproval,
     stop,
-    narrowBack,
+    narrowBack, panelBack,
     onNarrowChange,
     // 拖进 Code 会话的文件：loop-task.js 的拖放接住后交到这里，和粘贴一样附进输入框
     dropFiles: (files) => { if (!canAttach()) return toast('这一步要到电脑上做', 'warn'); attachFiles(files); },

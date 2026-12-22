@@ -6,7 +6,7 @@ const tick = () => new Promise(resolve => setImmediate(resolve));
 function page(extra = {}) {
   const h = fixture({ AI: {}, ACTS: {}, fmtTime: String, fmtBytes: String, ...extra });
   h.part('app.js', 'function renderUpdate(', '// ---------------------------------------------------------------- 连接状态');
-  const p = h.load('pages', 'A, P, SET, ACT, wins, finding, row, login, load, loadStats, paint, settings, setPaint, relaySec, relayTick, QRD, relayPair, saveNode');
+  const p = h.load('pages', 'A, P, SET, ACT, wins, finding, row, login, load, loadStats, paint, settings, setPaint, relaySec, relayTick, QRD, relayPair, saveNode, WIZ, probeSlots, slotProxyEdit, ipWizardGen, ipWizardBind, ipWizardReset');
   return { ...h, ...p };
 }
 
@@ -691,4 +691,92 @@ test('信号源列表标出回复回调和回调映射（第 7 批 A / C），�
     assert.doesNotMatch(settings.innerHTML, /到网页设置/, base + ' 不给链接');
   }
   assert.match(source('loop/loop.css'), /\.lps-li \.lps-hooks \{[^}]*flex: 1 0 100%/);
+});
+function proxyPage(nodeApi, extra = {}) {
+  const p = page({ nodeApi, vps: async () => ({ accounts: [] }), ...extra });
+  p.A.lists.claude = { accounts: [{ slot: 'default', loggedIn: true }, { slot: '2', loggedIn: true }] };
+  p.A.nodeCfg = { executors: { claude: { proxyLabel: '127.0.0.1:7898', slotProxiesLabels: { default: '127.0.0.1:7898', 2: '203.0.113.9:8000' } } } };
+  return p;
+}
+
+test('核验单个号的出口：同家绑了出口的号一起比，共用 IP 要报；不动套餐对齐', async () => {
+  const calls = [];
+  const h = proxyPage(async b => { calls.push(b); return { results: { default: { ok: true, ip: '198.51.100.1' }, 2: { ok: true, ip: '198.51.100.1' } }, duplicates: [{ ip: '198.51.100.1', slots: ['default', '2'] }] }; });
+  await h.probeSlots('claude', ['2']);
+  assert.deepEqual([...calls[0].slots], ['2', 'default']);
+  assert.equal(calls[0].autoTierSync, false);
+  assert.match(h.notices.at(-1)[0], /多号共用 IP.*default \/ 2 共用/);
+  assert.equal(h.notices.some(n => /出口正常/.test(n[0])), false);
+  assert.equal(h.A.ipBusy.size, 0);
+});
+
+test('整家体检按套餐换了出口：说清哪个号从哪换到哪', async () => {
+  const calls = [];
+  const h = proxyPage(async b => { calls.push(b); return { results: { default: { ok: true, ip: 'a' }, 2: { ok: true, ip: 'b' } }, duplicates: [], tierSync: { changed: true, changes: [{ slot: '2', fromLabel: '203.0.113.9:8000', toLabel: '127.0.0.1:7904' }] } }; });
+  await h.probeSlots('claude');
+  assert.equal(calls[0].autoTierSync, undefined);
+  assert.ok(h.notices.some(n => /按套餐重新分配出口：2 203\.0\.113\.9:8000 → 127\.0\.0\.1:7904/.test(n[0])));
+});
+
+test('修改专属代理：没改就不提交（预填的不含账密，存回去会冲掉）；不留草稿；清空才取消绑定', async () => {
+  const calls = []; let answer, opts;
+  const h = proxyPage(async b => { calls.push(b); return { results: {}, duplicates: [], config: undefined }; }, { ask: async (_t, o) => { opts = o; return answer === undefined ? { proxy: o.fields[0].value } : answer; } });
+  await h.slotProxyEdit('claude', '2');
+  assert.equal(opts.draft, false);
+  assert.match(opts.text, /不显示账密.*整条重填/);
+  assert.equal(calls.some(b => b.action === 'slot-proxy-save'), false);
+  answer = { proxy: 'https://u:p@203.0.113.9:8000' }; await h.slotProxyEdit('claude', '2');
+  assert.equal(calls.find(b => b.action === 'slot-proxy-save').proxy, 'https://u:p@203.0.113.9:8000');
+  answer = { proxy: '' }; await h.slotProxyEdit('claude', '2');
+  assert.equal(calls.filter(b => b.action === 'slot-proxy-save').at(-1).proxy, '');
+});
+
+test('多号 IP 向导：绑定照预览的工具和账号来，先列出要覆盖的；没确认不写；换工具预览作废', async () => {
+  const calls = [], asks = []; let yes = null;
+  const h = proxyPage(async b => { calls.push(b); return b.action === 'clash-script-generate' ? { script: 's', mappings: [{ localUrl: 'http://127.0.0.1:7898', localPort: 7898 }, { localUrl: 'http://127.0.0.1:7899', localPort: 7899 }] } : { results: {}, duplicates: [] }; },
+    { ask: async (...a) => { asks.push(a); return yes; } });
+  const el = {}; const d = { querySelector: s => (el[s] ||= { value: '', hidden: false, innerHTML: '' }), close() {} };
+  d.querySelector('#lp-ipwiz-tool').value = 'claude'; d.querySelector('#lp-ipwiz-port').value = '7898';
+  await h.ipWizardGen(d);
+  assert.equal(el['[data-wiz="bind"]'].hidden, false);
+  d.querySelector('#lp-ipwiz-tool').value = 'codex'; // 换了但没重新生成：仍照预览的 claude
+  await h.ipWizardBind(d);
+  assert.match(asks[0][0], /绑到 claude/);
+  assert.match(asks[0][1].text, /2：203\.0\.113\.9:8000 → 127\.0\.0\.1:7899（覆盖原来的绑定）/);
+  assert.match(asks[0][1].text, /默认出口改成 127\.0\.0\.1:7898/);
+  assert.equal(calls.some(b => b.action === 'slot-proxy-save-batch'), false);
+  yes = {}; await h.ipWizardBind(d);
+  const saved = calls.find(b => b.action === 'slot-proxy-save-batch');
+  assert.equal(saved.executor, 'claude');
+  assert.deepEqual(JSON.parse(JSON.stringify(saved.slotProxies)), { default: 'http://127.0.0.1:7898', 2: 'http://127.0.0.1:7899' });
+  h.ipWizardReset(d);
+  assert.equal(h.WIZ.mappings.length, 0); assert.equal(el['[data-wiz="bind"]'].hidden, true);
+});
+
+test('带「用户:密码@」的网址算密钥：不进草稿，旧版存下的也清掉', () => {
+  const h = page(), U = h.ctx.LPUX;
+  assert.equal(U.looksSecret('socks5://me:pw@203.0.113.9:1080'), true);
+  assert.equal(U.looksSecret('http://127.0.0.1:7901'), false);
+  assert.equal(U.looksSecret('https://example.com/a:b@c'), false);
+  const box = new Map(), store = { getItem: k => box.get(k) ?? null, setItem: (k, v) => box.set(k, v), removeItem: k => box.delete(k) };
+  box.set(U.DLG_KEY, JSON.stringify({ old: { v: { 'n:proxy': 'http://u:p@h:1' }, at: Date.now() }, ok: { v: { 'n:note': '留着' }, at: Date.now() } }));
+  U.dlgDraftPut('x', { 'n:note': '新' }, Date.now(), store);
+  const all = JSON.parse(box.get(U.DLG_KEY));
+  assert.deepEqual(Object.keys(all).sort(), ['ok', 'x']);
+});
+
+test('任务服务这次没读到：冷却状态留着上次的并说明；登录窗口开着时按钮写「登录中」', async () => {
+  const h = accountPage();
+  h.replies['/flow/status'] = { localExec: false, executors: [{ id: 'codex' }], cooling: [{ key: 'codex:default', until: 1 }] };
+  await h.load();
+  assert.doesNotMatch(h.pane.innerHTML, /没读到冷却状态/);
+  h.replies['/flow/status'] = Promise.reject(Error('断开')); await h.load();
+  assert.equal(h.A.cool.has('codex:default'), true); assert.equal(h.A.ex.length, 1);
+  assert.match(h.pane.innerHTML, /这次没读到冷却状态/);
+  const wait = deferred(); h.ctx.localLogin = () => wait.promise;
+  const p = h.login('codex', 'default');
+  assert.match(h.pane.innerHTML, /data-k="codex:default" aria-disabled="true">登录中…/);
+  await h.login('codex', 'default'); assert.match(h.notices.at(-1)[0], /已经打开/);
+  wait.resolve(); await p; await tick();
+  assert.doesNotMatch(h.pane.innerHTML, /登录中…/);
 });

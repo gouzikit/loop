@@ -14,7 +14,7 @@ function task(extra = {}) {
   const secOn = {}, make = h.ctx.document.createElement; // 记下任务页 section 上挂的监听，拖放这类没导出的处理也能测
   h.ctx.document.createElement = tag => { const el = make(tag); if (tag === 'section') el.addEventListener = (k, fn) => (secOn[k] ||= []).push(fn); return el; };
   h.run(source('jobview.js'), 'jobview.js'); h.run(source('flow.js'), 'flow.js');
-  const page = h.load('task', 'T, C, FL, master, sec, colHtml, wsHtml, jobInfoHtml, composer, updateUnrelated, usePlayground, patchProblem, open, openNew, paint, tick, tabsHtml, obHtml, useExample, openPath, addLocalProject, syncProjects, pickFam, pickAct, send, sendNew, sendFollow, chatCwd, curPick, modelMenu, loadChats, openChat, chatLoad, chatSend, chatAct, chatHtml, dqAct, draftsHtml, SD, sdReset, sideSend, sideLoad, sidePaint, sdLogHtml, attach, attachTarget, PV, pvMount, pvRender, pvHtml, onSecClick, show, leave, openFile, pvEditStart');
+  const page = h.load('task', 'T, C, FL, master, sec, colHtml, wsHtml, jobInfoHtml, composer, updateUnrelated, usePlayground, patchProblem, open, openNew, paint, tick, tabsHtml, obHtml, useExample, openPath, addLocalProject, syncProjects, pickFam, pickAct, send, sendNew, sendFollow, chatCwd, curPick, modelMenu, loadChats, openChat, chatLoad, chatSend, chatAct, chatHtml, dqAct, draftsHtml, SD, sdReset, sideSend, sideLoad, sidePaint, sdLogHtml, attach, attachTarget, PV, pvMount, pvRender, pvHtml, onSecClick, show, leave, openFile, pvEditStart, msgAct, placeMove, menuHtml');
   for (const k of ['fl-retries', 'fc-auto', 'fl-jobs', 'fl-isolation', 'fl-isolation-enable', 'fl-nodes']) h.add(k);
   h.run('renderNodes = renderFlowMap = renderFlowJobs = () => {};');
   Object.assign(h.ctx, { agCounts() {}, fcJobEvents() {}, agRenderProj() {}, rtLoadRuns() {}, rtRenderPal() {}, RT: { named: true } });
@@ -559,6 +559,7 @@ test('这单在手机或别的窗口被删（读详情说没有这个任务）�
   h.T.mode = 'task'; h.T.job = 'gone';
   await h.ctx.loadFlowJob('gone');
   assert.equal(h.T.job, null); assert.equal(h.T.mode, 'new'); assert.equal(h.FL.detail.gone, undefined);
+  assert.ok(h.notices.some(n => /记录已经删了/.test(n[0])), '要说一声为什么离开');
 });
 
 test('记住的主控是反重力但它确定用不了（没装 / 退出登录）时用 Claude；清单还没到先照记住的', () => {
@@ -1653,4 +1654,57 @@ test('微调时点别的页签、确认期间右栏被重画：放弃后照样�
   const done = h.onSecClick({ target: b });
   ok({}); await done;
   assert.equal(h.T.edit, null); assert.equal(h.T.tab, 'diff');
+});
+
+test('打开早就换过主控的旧对话：留在原页看记录，给「打开新对话」', async () => {
+  const h = chatting({ vps: async (url) => url.includes('id=c1') ? chatData('c1', { autoNext: 'c2', msgs: [{ role: 'user', n: 1, text: '以前说的' }] }) : chatData('c2') });
+  await h.openChat('c1');
+  assert.equal(h.C.id, 'c1'); assert.match(h.chatHtml(), /以前说的/);
+  assert.match(h.chatHtml(), /这里是之前的记录。[\s\S]*data-id="c2">打开新对话/);
+  await h.chatLoad(); assert.equal(h.C.id, 'c1', '后面的刷新也不把人带走');
+});
+
+test('连点两次「重试」只发一遍，失败后能再点', async () => {
+  const sends = []; let reply = deferred();
+  const h = chatting({ vps: async (url, o) => { if (o?.body?.action === 'send') { sends.push(o.body.text); return reply.promise; } return chatData('c1', { msgs: [{ role: 'user', n: 1, text: '再来一次' }, { role: 'assistant', n: 2, text: '好' }] }); } });
+  await h.openChat('c1');
+  const b = { dataset: { k: 'c:2' }, disabled: false };
+  const one = h.msgAct('m-retry', b), two = h.msgAct('m-retry', b);
+  assert.equal(b.disabled, true); await two; assert.deepEqual(sends, ['再来一次']);
+  reply.reject(Error('断线')); await assert.rejects(one, /断线/);
+  assert.equal(b.disabled, false);
+  reply = deferred(); reply.resolve({ id: 'c1' }); await h.msgAct('m-retry', b);
+  assert.equal(sends.length, 2);
+});
+
+test('给没做完的单换子项目：先说清会停掉它；已结束的不提', async () => {
+  for (const [status, warn] of [['running', true], ['done', false]]) {
+    let why = '';
+    const h = onJob({ vps: async () => { throw Object.assign(Error('选一个'), { data: { placeAsk: { why: '现在放在『甲』', choices: [] } } }); } });
+    h.job.status = status;
+    h.ctx.flAskPlace = async pa => { why = pa.why; return ''; };
+    await h.placeMove();
+    assert.equal(/会先停掉它，在新位置从头重做/.test(why), warn, status);
+    assert.match(why, /现在放在『甲』/);
+  }
+});
+
+test('开着的菜单：内容没变不重画，变了焦点回到同一项', () => {
+  const h = task(); let writes = 0, focused = '';
+  const a = { id: '', dataset: { lpt: 'pk-perm', v: 'read' } }, again = { ...a, focus: () => { focused = 'read'; } };
+  const el = { get innerHTML() { return ''; }, set innerHTML(v) { writes++; }, contains: x => x === a, querySelectorAll: () => [{ id: '', dataset: { lpt: 'pk-perm', v: 'write' }, focus: () => { focused = 'write'; } }, again] };
+  h.ctx.document.activeElement = a;
+  h.menuHtml(el, '甲'); h.menuHtml(el, '甲'); assert.equal(writes, 1);
+  focused = ''; h.menuHtml(el, '乙'); assert.equal(writes, 2); assert.equal(focused, 'read');
+});
+
+test('上一条还在派单时再点发送要说明；别的机器上的单不写「不是仓库」', async () => {
+  const d = deferred(), h = dispatchPage({ vps: () => d.promise });
+  h.openNew(); h.input.value = '任务';
+  const p = h.send(h.add('one')); await h.send(h.add('two'));
+  assert.match(h.notices.at(-1)[0], /上一条还在派单/);
+  d.resolve({ id: 'x' }); await p;
+  const t = task(), info = (node) => t.jobInfoHtml('a', { ...sample('a'), node, git: false });
+  assert.match(info('vps'), /不是仓库/); assert.doesNotMatch(info('exec-la'), /不是仓库/);
+  assert.match(info('vps'), /data-lp-nav="tools"/);
 });

@@ -8,7 +8,7 @@ const path = require('path');
 const { EventEmitter } = require('events');
 const pick = require('../flow-chat-pick.js');
 
-const CHEAP = 'claude-sonnet-5-5';
+const CHEAP = 'claude-sonnet-5-6';
 
 test('轻活：查进展、批准指定单、晨报、额度', () => {
   for (const t of ['进展怎么样了', '跑完了吗', '现在有哪些在跑', '等我批准的有哪些', '批准 mx0hm87lt5w9', '帮我拒绝任务 mx0hm87lt5w9。', '批准 mx0hm87lt5w9、mx0jp39mlphz',

@@ -187,5 +187,27 @@ mkdir -p "$3/node_modules/.bin"; printf '#!/bin/bash\\necho codex-cli %s\\n' "$(
     assert.equal(fs.readFileSync(path.join(dir, 'npm.log'), 'utf8').split('\n').filter(l => l.startsWith('install ')).length, installs.length);
     assert.deepEqual(fs.readdirSync(path.join(dir, 'cli', 'codex-1.11.0')), ['node_modules']);
     assert.doesNotMatch(fs.readFileSync(path.join(dir, 'npm.log'), 'utf8'), /claude/);
+    // 接入时传 install：没装的也装上并填进节点设置；这次没装成留记号，定时器接着装；人填过的程序不改
+    const nodeDir = path.join(dir, 'node'), nodeConfig = require('../../local/node-config.js');
+    exe(path.join(bin, 'npm'), `if [ "$1" = view ]; then cat ${dir}/latest; exit; fi
+[ ! -e ${dir}/down ] || exit 1
+for b in codex claude; do case "$*" in *$b*) mkdir -p "$3/node_modules/.bin"; printf '#!/bin/bash\\necho %s\\n' "$(cat ${dir}/latest)" > "$3/node_modules/.bin/$b"; chmod +x "$3/node_modules/.bin/$b";; esac; done`);
+    const first = mode => {
+      const r = spawnSync('bash', [file, ...(mode ? [mode] : [])], { encoding: 'utf8', env: { ...process.env, FLOW_CLI_ROOT: dir, FLOW_CLI_LOCK: path.join(dir, 'lock'), FLOW_CLI_WORTH: stub, FLOW_NODE_APP: ROOT, FLOW_NODE_DIR: nodeDir } });
+      return { code: r.status, out: r.stdout.trim() + r.stderr.trim() };
+    };
+    const bins = () => { const x = nodeConfig.read(nodeDir).executors; return [x.codex.bin, x.claude.bin]; };
+    fs.mkdirSync(nodeDir);
+    nodeConfig.update(nodeDir, c => ({ executors: { ...c.executors, codex: { ...c.executors.codex, bin: '/usr/bin/my-codex' }, claude: { ...c.executors.claude, bin: '' } } })); // 不给就会探测到这台真装的
+    fs.writeFileSync(path.join(dir, 'latest'), '1.11.0'); fs.writeFileSync(path.join(dir, 'down'), '');
+    assert.deepEqual(first(), { code: 0, out: '' }, '定时器不装没装的');
+    assert.deepEqual(first('install'), { code: 1, out: 'claude：1.11.0 没装好或跑不起来' });
+    assert.deepEqual(bins(), ['/usr/bin/my-codex', '']);
+    fs.rmSync(path.join(dir, 'down'));
+    assert.deepEqual(first(), { code: 0, out: 'claude：已换到 1.11.0' }, '上次没装成的，定时器接着装');
+    assert.deepEqual(bins(), ['/usr/bin/my-codex', path.join(bin, 'claude')]);
+    assert.deepEqual(fs.readdirSync(path.join(dir, 'cli')).filter(n => n.endsWith('-want')), []);
+    fs.rmSync(path.join(bin, 'claude'));
+    assert.deepEqual(first(), { code: 0, out: '' }, '装好以后人自己卸掉的不装回来');
   } finally { fs.rmSync(dir, { recursive: true, force: true }); }
 });

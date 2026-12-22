@@ -152,6 +152,8 @@
     const open = gap > 120;
     const wasOpen = r.classList.contains('lp-kbd-open');
     r.classList.toggle('lp-kbd-open', open);
+    // 安卓用系统键收起键盘时焦点还留在输入框：不撤掉的话右滑批准一直藏着；同一个框再点开键盘不会有 focusin，这里补上
+    if (wasOpen !== open && !zoomed) r.classList.toggle('lp-input-focus', open && isTextControl(document.activeElement));
     if (r.style?.setProperty) {
       if (open) r.style.setProperty('--lp-kbd', kbd + 'px');
       else r.style.removeProperty('--lp-kbd');
@@ -448,6 +450,7 @@
     const runOpen = ST.runOpen !== null ? ST.runOpen : !compact;
 
     let body = '';
+    const offline = typeof S === 'object' && S && S.ready === false, stale = loaded && (offline || typeof FL === 'object' && FL && FL.loadError);
     const loadErr = !loaded && typeof FL === 'object' && FL ? String(FL.loadError || '') : '';
     if (loadErr) {
       // 一次都没读到又读失败了：说清原因和怎么办，别让骨架条一直闪
@@ -494,6 +497,7 @@
           <div class="lp-ph-title"><h1>任务动态</h1>${urgentN ? `<span class="lp-ph-pill-n">${urgentN} 待处理</span>` : ''}</div>
           <button type="button" class="btn sm ghost lp-ph-ref" data-lp="refresh" aria-label="刷新任务">刷新</button>
         </div>
+        ${stale ? `<p class="notice warn" role="status">${offline ? '电脑没连上' : '刚才没读到新内容'}，下面是上次读到的，可能已经变了。</p>` : ''}
         ${body}
         ${window.LoopPush ? '<div class="lp-ph-push" id="lp-ph-push"></div>' : ''}
       </div>
@@ -501,6 +505,8 @@
     </div>`;
   }
 
+  // 重画后按「哪张单的哪个按钮」找回焦点
+  const homeKey = (x) => x.tagName + JSON.stringify(Object.entries(x.dataset || {}).filter(([k]) => k !== 'slideText' && k !== 'slideSha256').sort());
   function paintHome(el) {
     if (!el) return;
     ST.homeEl = el;
@@ -510,13 +516,17 @@
     }
     // 正在首屏卡片上右滑：整块重画会换掉滑块、滑到一半弹回起点。这一轮先不画，松手后下一轮再画
     if (ST.slideDrag && el.contains?.(ST.slideDrag.el)) return;
+    // 按过一次、正等「再按一次确认」：重画会把这一步清掉，等它确认或三秒过期再画。点了「取消」或换了一张单照常画
+    if (ST.slideArmed && ST.slideArmed.dataset?.slideId === ST.cardSlideId && SLIDE_ARM.has(ST.slideArmed) && el.contains?.(ST.slideArmed)) return;
     // 整块重画会把列表弹回顶部（轮询每 8 秒一次）：记下滚动位置，画完写回
     const top = el.querySelector?.('.lp-ph-scroll')?.scrollTop || 0;
+    const at = document.activeElement, key = at && at !== el && el.contains?.(at) ? homeKey(at) : '';
     setHtml(el, homeHtml());
     // 真手机上「开启提醒」的按钮在云端手机壳里（要用手机自己的凭据和浏览器的推送接口），重画后接回来。
     window.LoopPush?.attach?.(el.querySelector?.('#lp-ph-push'));
     const sc = top && el.querySelector?.('.lp-ph-scroll');
     if (sc) sc.scrollTop = top;
+    if (key && !el.contains?.(document.activeElement)) [...(el.querySelectorAll?.(FOCUSABLE_SEL + ', summary') || [])].find((x) => homeKey(x) === key)?.focus?.({ preventScroll: true });
   }
 
   function openHome() {
@@ -984,8 +994,11 @@
     el.classList?.add('armed');
     el.setAttribute?.('aria-label', '再按一次确认');
     setSlideText(el, '再按一次确认', '再按一次确认');
-    const timer = setTimeout(() => disarmSlide(el), SLIDE_ARM_MS);
-    SLIDE_ARM.set(el, { timer });
+    const timer = setTimeout(() => {
+      disarmSlide(el);
+      if (ST.homeEl?.contains?.(el) && window.LPT?.mode === 'home') paintHome(ST.homeEl); // 等确认时压下的那次重画补上
+    }, SLIDE_ARM_MS);
+    SLIDE_ARM.set(el, { timer }); ST.slideArmed = el;
   }
 
   let slideTouchBound = false;
@@ -1224,6 +1237,8 @@
     if (!b) return '';
     const s = b.status || '';
     if (!WAIT_STATUSES.includes(s)) return '';
+    // 正文已经说「进展可能已过期」并收起按钮，这里也不给批准
+    if (d?.loadError) return `<div class="lp-dock-msg" role="status">进展可能已过期，先重新读取</div><div class="lp-dock-acts"><button type="button" class="btn primary lp-dock-btn" data-act="fl-refresh-job" data-id="${esc(id)}">重新读取</button></div>`;
 
     const pb = phoneBlockText(d) || phoneBlockText(j);
     const canReworkOrRetry = can('POST', '/flow/action', 'rework') || can('POST', '/flow/action', 'retry');
@@ -1318,6 +1333,7 @@
       if (!can('POST', '/flow/code/session', 'approve')) {
         return { mode: 'code-approve', label: '快捷审批操作', html: '<div class="lp-dock-msg" role="status">这一步要到电脑上做</div>' };
       }
+      if (st.deciding) return { mode: 'code-approve', label: '快捷审批操作', html: '<div class="lp-dock-msg" role="status">正在提交…</div>' };
       const pb = inPhone() ? phoneBlockText(a) : '';
       const attrs = `data-lpp="code-approve" data-id="${esc(s.id)}" data-request="${esc(a.aid)}"`;
       if (pb) {
@@ -1710,10 +1726,16 @@
     let why = '';
     let timer = 0;
     try {
-      const jobs = [Promise.resolve(loadFlow())];
-      if (typeof fwLoad === 'function') jobs.push(Promise.resolve(fwLoad()));
+      // 手机壳把任务列表缓存十几秒，只在点「刷新」按钮时作废：下拉也借那颗按钮通知它（不冒泡，不会再触发一遍读取）
+      document.querySelector('.lp-ph-ref')?.dispatchEvent?.(new Event('click', { bubbles: false }));
+      const pull = async () => {
+        if (!S.ready) { await refreshState(); if (!S.ready) throw Error('电脑没连上，显示的是之前的内容'); }
+        const jobs = [Promise.resolve(loadFlow())];
+        if (typeof fwLoad === 'function') jobs.push(Promise.resolve(fwLoad()));
+        return Promise.allSettled(jobs);
+      };
       const limit = new Promise((resolve) => { timer = setTimeout(() => resolve('timeout'), PTR_LIMIT_MS); });
-      const res = await Promise.race([Promise.allSettled(jobs), limit]);
+      const res = await Promise.race([pull(), limit]);
       if (res === 'timeout') why = '等太久没有回应';
       else if (typeof FL === 'object' && FL && FL.loadError) why = String(FL.loadError);
       else if (res.some((r) => r.status === 'rejected')) why = String(res.find((r) => r.status === 'rejected').reason?.message || '请求出错');
@@ -1877,7 +1899,7 @@
   const codeChat = () => Boolean(root()?.dataset?.app === 'code' && window.lpCode?.narrowBack
     && document.getElementById?.('cm')?.dataset?.narrowView === 'chat');
   function hasLayer() {
-    return Boolean(fanOpen() || openDialog() || (ST.sheet && !ST.sheet.closed) || root()?.classList?.contains('lp-open') || offHome() || codeChat());
+    return Boolean(fanOpen() || openDialog() || window.lpSearch?.open_ || (ST.sheet && !ST.sheet.closed) || root()?.classList?.contains('lp-open') || offHome() || codeChat());
   }
   function syncBack() {
     const B = ST.back;
@@ -1900,9 +1922,10 @@
       if (go && dlg.open) dlg.close?.();
       return;
     }
+    if (window.lpSearch?.open_) { window.lpSearch.close(); return; }
     if (ST.sheet && !ST.sheet.closed) { ST.sheet.close({ restoreFocus: true }); return; }
     if (root()?.classList?.contains('lp-open')) { window.lpCloseMenu?.(); return; }
-    if (codeChat()) { window.lpCode.narrowBack(); return; }
+    if (codeChat()) { if (!window.lpCode.panelBack?.()) window.lpCode.narrowBack(); return; } // 盖着对话的改动 / 活动面板先收，再按一次才回列表
     if (!offHome()) return;
     // 单子页先收起盖在对话上的改动区，再按一次才回首屏
     const wf = document.getElementById('lp-wf');
@@ -1961,6 +1984,8 @@
     syncNarrow,
     // Code 页进出会话只调这个（不走 sync）：顺带对一下返回键垫的那层
     syncDock: () => { syncDock(); syncBack(); },
+    syncBack,
+    linkLost: () => { if (ST.homeEl && window.LPT?.mode === 'home') paintHome(ST.homeEl); }, // 连接断了：首屏写明内容可能过期
     syncHead,
     homeHtml,
     dockHtmlFor,

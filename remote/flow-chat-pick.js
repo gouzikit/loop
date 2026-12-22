@@ -2,7 +2,7 @@
 // 总调度按活选模型（十包④）：对话里每轮开头决定这次用不用便宜模型。纯函数，flow-chat.js 调。
 // 只有短对话的轻活才降档：提示缓存按模型分开，长对话里换模型要整段重读，反而更费。判断不了一律用强模型。
 const { LEVELS } = require('./flow-size.js');
-const CHEAP_DEF = 'claude-sonnet-5-5';
+const CHEAP_DEF = 'claude-sonnet-5-6';
 const SHORT_DEF = 50000; // 上下文 token；部署后按新对话的实测底数调（cfg.chatShort）
 
 const ID = 'm[a-z0-9]{7,}';

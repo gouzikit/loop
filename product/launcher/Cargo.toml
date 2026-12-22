@@ -1,6 +1,6 @@
 [package]
 name = "vps-console"
-version = "1.2.50"
+version = "1.2.51"
 edition = "2021"
 description = "VPS 控制台发行版启动器：不弹黑框地启动内置 Node，带 --product"
 build = "build.rs"

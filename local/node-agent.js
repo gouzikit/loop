@@ -409,7 +409,7 @@ async function listCheck(dir, cfg, check, sensitive, cache, owner = require('os'
     };
   }
 }
-function agent({ dir, token, publicKey, post = transport(token), inspect = capabilities, loginRevision = loginStamp, owner = require('os').homedir(), powerStatus = platform.windows && platform.powerStatus, disk = diskSpace, cleanIdle = sweepIdle, selfCheck = startupChecks, inspectIsolation = examine, inspectBox = linuxBox.probe, hostPlatform = process.platform, gatewayService, leaseFactory, gatewaySync, planTransport = planConnection, runJob = executeJob, loginDevice = require('./node-executor.js').deviceLogin, power = hostPlatform === 'win32' && platform.windows && runJob === executeJob && platform.jobPower, verifyProject = require('./node-work.js').verifyProject, privateText = () => false, registrationCurrent = () => true, now = Date.now, modelRefreshMs = 10 * 60e3, readRunCounters, gatewayStatus, freeProbe, codeBins = null, codeCliCaps = null, codeSpawn, codeExecFileSync, codeKillTree, codeAcpRetryDelay, codeAcpTimeout, codeAcpMaxTimeout, codeGitBin, agyUpdateRun = runJob === executeJob ? require('./node-executor.js').run : null }) {
+function agent({ dir, token, publicKey, post = transport(token), inspect = capabilities, loginRevision = loginStamp, owner = require('os').homedir(), powerStatus = platform.windows && platform.powerStatus, disk = diskSpace, cleanIdle = sweepIdle, selfCheck = startupChecks, inspectIsolation = examine, inspectBox = linuxBox.probe, hostPlatform = process.platform, gatewayService, leaseFactory, gatewaySync, planTransport = planConnection, runJob = executeJob, loginDevice = require('./node-executor.js').deviceLogin, power = hostPlatform === 'win32' && platform.windows && runJob === executeJob && platform.jobPower, verifyProject = require('./node-work.js').verifyProject, privateText = () => false, registrationCurrent = () => true, now = Date.now, modelRefreshMs = 10 * 60e3, readRunCounters, gatewayStatus, freeProbe, codexModels = inspect === capabilities && (config => probeModels('codex', config.executors.codex?.bin, dir)), codeBins = null, codeCliCaps = null, codeSpawn, codeExecFileSync, codeKillTree, codeAcpRetryDelay, codeAcpTimeout, codeAcpMaxTimeout, codeGitBin, agyUpdateRun = runJob === executeJob ? require('./node-executor.js').run : null }) {
   const checksRunning = new Map();
   const toolsChecksPending = new Map();
   let toolsCheckChain = Promise.resolve();
@@ -807,6 +807,17 @@ function agent({ dir, token, publicKey, post = transport(token), inspect = capab
       save();
     }
   }
+  // Codex 第一次登录时本机模型清单文件还没生成，报上去是空的。文件一出现就重新检测，不等十分钟一次的例行刷新
+  let codexSeen = '', codexAt = 0;
+  async function codexModelsLate() {
+    const c = state.checks?.codex;
+    if (!codexModels || !c?.installed || c.models?.length || now() - codexAt < 30e3) return false;
+    codexAt = now();
+    const list = ((await codexModels(cfg))?.models || []).join('\n');
+    if (!list || list === codexSeen) return false;
+    codexSeen = list;
+    return true;
+  }
   // 项目地图（N1 ①）：大文件夹在后台扫，认出的子项目写回 node.json，下次登记就带上。不挡领单。
   let mapping = null, locksRecovered = false;
   const mapsAt = {};
@@ -865,7 +876,7 @@ function agent({ dir, token, publicKey, post = transport(token), inspect = capab
     }));
     const rulesStamp = JSON.stringify([groups, projects.map(p => [p.redlinesError || p.redlines?.sha256, p.verifySuggest || [], p.trusted, p.allowedExecutors])]);
     if (rulesStamp !== advertisedRules) hello = false;
-    if (hello && modelRefreshMs > 0 && now() - modelsAt >= modelRefreshMs) {
+    if (hello && modelRefreshMs > 0 && (now() - modelsAt >= modelRefreshMs || await codexModelsLate())) {
       refreshing ||= refreshInventory(cfg, authGeneration).finally(() => { refreshing = null; });
       // 多账号的额度探测可能比租约还长。在跑单或检查继续 poll，刷新完成再登记。
       if (active.size || checksRunning.size) refreshing.catch(() => {});

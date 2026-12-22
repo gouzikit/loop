@@ -51,13 +51,14 @@
   }
   function toView(v) { if (window.LPT) LPT.leave(); if (S.page !== 'flow') go('flow'); agView(v); }
 
+  const nameOf = (j) => (window.lpNameOf ? window.lpNameOf(j.id, j.title) : j.title) || j.id; // 本机改过名的用新名；旧名照样搜得到（alias）
   function items() {
     const jobs = ((FL.st && FL.st.jobs) || []).slice().sort((a, b) => (b.upd || b.createdAt || 0) - (a.upd || a.createdAt || 0));
-    const out = jobs.slice(0, 80).map((j) => ({ k: 'job', j, label: j.title || j.id, hint: [stName(j.status), exName(j.executor), ago(j.upd || j.createdAt)].filter(Boolean).join(' · '), go: () => LPT.open(j.id) }));
+    const out = jobs.slice(0, 80).map((j) => ({ k: 'job', j, label: nameOf(j), alias: j.title || '', hint: [stName(j.status), exName(j.executor), ago(j.upd || j.createdAt)].filter(Boolean).join(' · '), go: () => LPT.open(j.id) }));
     const tgt = $('fl-target');
     if (tgt) for (const o of tgt.options) if (o.value && !o.disabled && !/（不可用）$/.test(o.textContent)) out.push({ k: 'proj', label: o.textContent.replace(/^.*?·\s*/, ''), hint: o.value.split('/')[0] === 'local-pc' ? '本机' : o.value.split('/')[0], go: () => LPT.useProject(o.value) });
     for (const t of LS.tpls || []) out.push({ k: 'tpl', label: t.name, hint: [exName(t.job.executor), t.job.mode === 'read' ? '只读' : '可改文件'].join(' · '), go: async () => { if (await LPT.openNew({ ...t.job, title: t.name })) toast(`已按模板「${t.name}」填好，改完再派`, 'ok'); } });
-    for (const s of LS.scheds || []) out.push({ k: 'sched', label: s.title, hint: (s.whenText || '') + (s.on ? '' : ' · 停用'), go: () => { if (window.lpSched) lpSched.open(); else toView('auto'); } });
+    for (const s of LS.scheds || []) out.push({ k: 'sched', label: s.title, hint: (s.whenText || '') + (s.on ? '' : ' · ' + (window.lpSched?.stateName?.(s) || '已暂停')), go: () => { if (window.lpSched) lpSched.focus(s.id); else toView('auto'); } });
     const A = (label, hint, fn, key) => out.push({ k: 'act', label, hint, key, go: fn });
     A('新任务', '在输入框里说要做什么', () => LPT.openNew(), 'Ctrl+N');
     if (window.lpAddProject) A('添加本地项目', '弹出窗口，选要处理的文件夹', () => window.lpAddProject());
@@ -95,7 +96,7 @@
     let all = items().filter((it) => LS.tab === 'all' || it.k === LS.tab);
     if (want.length) all = all.filter((it) => it.k === 'job' && want.every((c) => c.ok(it.j)));
     if (words.length || want.length) {
-      all = all.filter((it) => { const s = (it.label + ' ' + (it.hint || '') + ' ' + KIND[it.k]).toLowerCase(); return words.every((w) => s.includes(w)); })
+      all = all.filter((it) => { const s = (it.label + ' ' + (it.alias || '') + ' ' + (it.hint || '') + ' ' + KIND[it.k]).toLowerCase(); return words.every((w) => s.includes(w)); })
         .sort((a, b) => (words.length ? Number(!a.label.toLowerCase().startsWith(words[0])) - Number(!b.label.toLowerCase().startsWith(words[0])) : 0));
     } else if (LS.tab === 'all') all = all.filter((it) => it.k === 'job').slice(0, 8).concat(all.filter((it) => it.k === 'act'));
     LS.view = all.slice(0, 80); LS.i = Math.min(LS.i, Math.max(0, LS.view.length - 1));
@@ -197,10 +198,12 @@
     LS.open = true; LS.i = 0; LS.tab = 'all'; LS.back = document.activeElement; CS.want = null;
     $('lps').hidden = false; $('lps-q').value = '';
     filter(); $('lps-q').focus(); load();
+    window.lpPhone?.syncBack?.(); // 手机返回键先关搜索
   }
   function close() {
     LS.open = false; clearTimeout(CS.t); CS.request++; const d = $('lps'); if (d) d.hidden = true;
     if (LS.back && LS.back.isConnected) LS.back.focus();
+    window.lpPhone?.syncBack?.();
   }
   function pick(i) { const it = LS.view[i]; if (!it) return; if (it.k === 'cond') return useCond(it.cond); close(); run(it.go); }
   document.addEventListener('keydown', (e) => {

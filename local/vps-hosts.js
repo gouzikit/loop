@@ -51,7 +51,7 @@ function pickHostKey(scan) {
 function hosts(dir, { getPort, signedPost, nodeInfo = () => null, spawn = require('child_process').spawn, plat = process.platform,
   installScript = path.join(__dirname, '..', 'tools', 'worker', 'install.sh'), archive = () => require('../remote/node-code.js').archive(),
   log = () => {}, now = Date.now, wait = require('timers/promises').setTimeout,
-  transfer = require('../remote/platform/worker-ssh.js').transfer } = {}) {
+  transfer = require('../remote/platform/worker-ssh.js').transfer, terminal = require('../remote/platform/worker-ssh.js').slotLoginTerminal } = {}) {
   const root = path.join(dir, 'vps');
   const file = path.join(root, 'hosts.json'), knownHosts = path.join(root, 'known_hosts'), sshConfig = path.join(root, 'ssh_config');
   const key = (name, kind) => path.join(root, name + '.' + kind);
@@ -236,7 +236,11 @@ function hosts(dir, { getPort, signedPost, nodeInfo = () => null, spawn = requir
       Object.assign(h, { enabled: true, pending: false }); delete h.error; save();
       sync();
       for (let i = 0; i < 90 && !nodeInfo(o.name)?.online; i++) await wait(1000);
-      return { name: o.name, fingerprint: o.fingerprint, online: Boolean(nodeInfo(o.name)?.online) };
+      // 到这里已经接上了：没装成只提示，不撤销接入（执行机的定时器会接着装）
+      step('装 Claude 和 Codex（从 npm 下载，几分钟）');
+      const cli = await ssh(o.name, remote.CLI_INSTALL, { timeout: 40 * 60000, onLine: (l) => { if (l.trim() && !/^VPSC_/.test(l)) step(l.trim()); } });
+      return { name: o.name, fingerprint: o.fingerprint, online: Boolean(nodeInfo(o.name)?.online),
+        ...(!/VPSC_CLI_OK/.test(cli.out) && { warning: 'Claude / Codex 没全装上，执行机每 6 小时会自己接着装：' + lastLine(cli) }) };
     } catch (e) {
       if (registered) { try { await signedPost('/flow/nodes', { action: 'remove', id: o.name, name: o.name }); } catch { /* 撤销失败照样往下 */ } onRegistered(false); }
       throw e;
@@ -400,7 +404,16 @@ function hosts(dir, { getPort, signedPost, nodeInfo = () => null, spawn = requir
     return ssh(name, command, opts);
   }
 
-  return { probe, startAdd, addStatus, add, view, toggle, remove, update, exec, start, stop, sync, sshConfig: () => sshConfig, alias,
+  // 登录按钮：在这台电脑上开一个连到执行机的终端，官方登录由人自己做。出口检查在 local/vps-exits.js
+  async function openLogin(name, executor, slot) {
+    const h = load().find((x) => x.name === name);
+    if (!h || h.pending) throw Error('没有这台执行机，或还没装完');
+    if (nodeInfo(name)?.codeMismatch) throw Error('执行机上的程序还没更新到和回环一样，等它自动更新后再登录');
+    writeSsh();
+    await terminal(alias(name), executor, slot, { config: sshConfig });
+  }
+
+  return { probe, openLogin, startAdd, addStatus, add, view, toggle, remove, update, exec, start, stop, sync, sshConfig: () => sshConfig, alias,
     _t: { tunnels, load, writeSsh, keygen } };
 }
 

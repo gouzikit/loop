@@ -698,3 +698,19 @@ test('对话正文的 .lp-md 不能被别处的样式藏掉（12-16：左栏小�
   const bad = [...css.matchAll(/([^{}]+)\{([^{}]*)\}/g)].filter(([, sel, body]) => /display\s*:\s*none/.test(body) && sel.split(',').some((x) => /\.lp-md\s*$/.test(x.trim()) && !/\bhtml\.lp-narrow\b.*:not/.test(x)));
   assert.deepEqual(bad.map(([, sel]) => sel.trim()), [], '有样式会把对话正文藏掉');
 });
+
+test('搜索：改过名的单子显示新名，新名旧名都搜得到', () => {
+  const h = search(false);
+  h.ctx.FL.st = { jobs: [{ id: 'j1', title: '旧名字', status: 'done', upd: 1 }] };
+  h.ctx.lpNameOf = (id, t) => (id === 'j1' ? '新名字' : t);
+  for (const q of ['新名', '旧名']) { h.q.value = q; h.filter(); assert.deepEqual([...h.LS.view].filter(x => x.k === 'job').map(x => x.label), ['新名字'], q); }
+});
+
+test('搜索里的定时任务：状态和定时任务页同一个说法，点了直接定位到那一条', () => {
+  const h = search(), seen = [];
+  h.ctx.lpSched = { stateName: () => '已自动关闭', focus: (id) => seen.push(id), open() {} };
+  h.LS.scheds = [{ id: 's9', title: '周报', on: false, whenText: '每周一' }];
+  h.q.value = '周报'; h.filter();
+  assert.match(h.elements.get('lps-list').innerHTML, /每周一 · 已自动关闭/);
+  h.LS.view.find((x) => x.k === 'sched').go(); assert.deepEqual(seen, ['s9']);
+});

@@ -45,6 +45,7 @@ function fakeSsh(script = {}) {
       if (/flow-fw-undo/.test(command)) return finish('ok\n');
       if (/VPSC_CODE_OK|node -e/.test(command) && !/node-cli/.test(command)) return finish('VPSC_CODE_OK\n');
       if (/node-cli.js join/.test(command)) return script.join ? script.join(call, finish) : finish('VPSC_JOIN_OK\n');
+      if (/VPSC_CLI_OK/.test(command)) return script.cli ? script.cli(call, finish) : finish('codex：已换到 1.2.3\nVPSC_CLI_OK\n');
       if (/VPSC_DOOR/.test(command)) return script.door === undefined ? finish('VPSC_DOOR keys\n') : script.door ? finish('VPSC_DOOR ' + script.door + '\n') : finish('', 255, 'timed out');
       if (/VPSC_RM_OK/.test(command)) return script.door === '' ? finish('', 255, 'timed out') : finish('VPSC_RM_OK\n');
       finish('', 1, 'unexpected: ' + command);
@@ -238,4 +239,37 @@ test('回环更新后执行机代码落后：空闲时经自管 ssh_config 送�
   h.sync(); await settle();
   assert.deepEqual(actions.slice(before), ['update-begin', 'update-status']);
   assert.match(h.view()[0].updateError, /传送断了/);
+});
+
+test('接上以后装 Claude 和 Codex：没装成只提示，不撤销接入', async (t) => {
+  const ok = setup(t), steps = [];
+  assert.equal((await ok.h.add({ ...base }, (s) => steps.push(s))).warning, undefined);
+  const order = ok.ssh.calls.map((c) => String(c.args.at(-1)));
+  assert.ok(order.findIndex((x) => /flow-cli-update install/.test(x)) > order.findIndex((x) => /node-cli.js join/.test(x)), '登记好才装，装好才填得进节点设置');
+  assert.ok(steps.includes('codex：已换到 1.2.3'));
+  assert.ok(!steps.some((s) => /VPSC_/.test(s)));
+  const bad = setup(t, { cli: (c, finish) => finish('codex：查不到最新版本\n', 1) });
+  const r = await bad.h.add({ ...base }, () => {});
+  assert.match(r.warning, /每 6 小时会自己接着装：codex：查不到最新版本/);
+  assert.deepEqual(bad.posts.map((p) => p.action), ['add'], '不能撤登记');
+  assert.deepEqual(bad.h.view().map((h) => [h.enabled, h.pending]), [[true, false]]);
+});
+
+test('登录终端：用自管的 ssh_config 和别名连，执行机那头带 --own-exit；没装完、版本不一致、参数不对都不开', async (t) => {
+  const opened = [];
+  let info = { online: true };
+  const { slotLoginTerminal } = require('../platform/worker-ssh.js');
+  const { h } = setup(t, {}, { nodeInfo: () => info, terminal: (host, ex, slot, o) => slotLoginTerminal(host, ex, slot, { ...o, open: async (args) => { opened.push(args); } }) });
+  await assert.rejects(h.openLogin('exec-a', 'claude', '2'), /没有这台执行机/);
+  await h.add({ ...base }, () => {});
+  await h.openLogin('exec-a', 'claude', '2');
+  const args = opened[0];
+  assert.deepEqual([args[0], args[1], args.at(-2)], ['-F', h.sshConfig(), 'vpsc-exec-a']);
+  assert.ok(args.includes('StrictHostKeyChecking=yes') && !args.some((a) => /^-[LRD]$/.test(a)));
+  assert.match(args.at(-1), /runuser -u worker -- \S+node \S+node-cli\.js login claude 2 --own-exit; /);
+  await assert.rejects(h.openLogin('exec-a', 'claude', '2; id'), /参数无效/);
+  await assert.rejects(h.openLogin('exec-a', 'nobody', '2'), /参数无效|执行者/);
+  info = { online: true, codeMismatch: true };
+  await assert.rejects(h.openLogin('exec-a', 'claude', '2'), /还没更新到/);
+  assert.equal(opened.length, 1);
 });

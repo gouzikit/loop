@@ -350,7 +350,7 @@
     const j = jobOf(id), s = (FL.detail[id] && FL.detail[id].status) || (j && j.status) || '';
     if (live(s) && !UX.waiting(s)) {
       const v = await ask('关掉这个标签？', { text: `「${(j && j.title) || id}」还在做。`, ok: '关闭标签', cancel: '先不关',
-        fields: [{ name: 'how', label: '这一单', value: 'keep', options: [['keep', '后台继续跑（只关标签）'], ['stop', '停止任务并关闭']] }] });
+        fields: [{ name: 'how', label: '这一单', value: 'keep', options: [['keep', '后台继续跑（只关标签）'], ['stop', '停止任务并关闭（临时副本里还没落地的改动会丢掉）']] }] });
       if (!v) return;
       if (v.how === 'stop') {
         try { await vps('/flow/action', { method: 'POST', body: { id, action: 'cancel' } }); toast('已停止：' + ((j && j.title) || id), 'ok'); loadFlow(); }
@@ -471,7 +471,7 @@
     // 前几轮：顺着 parent 往回找，一轮一行，点了跳过去
     const chain = []; let p = j && j.parent;
     while (p && chain.length < 10) { const x = jobOf(p); chain.unshift(x ? x : { id: p, title: p, status: '' }); p = x && x.parent; }
-    if (chain.length) c += `<div class="lp-chain">${chain.map((x, i) => `<button class="lp-round" data-lp-job="${esc(x.id)}"><span class="muted">第 ${i + 1} 轮</span><span class="t">${esc(x.title ?? '')}</span><span class="muted">${esc(x.status ? stName(x.status) : '记录已删')}</span></button>`).join('')}</div>`;
+    if (chain.length) c += `<div class="lp-chain">${chain.map((x, i) => `<button class="lp-round" data-lp-job="${esc(x.id)}"${x.status ? '' : ' disabled'}><span class="muted">第 ${i + 1} 轮</span><span class="t">${esc(x.title ?? '')}</span><span class="muted">${esc(x.status ? stName(x.status) : '记录已删')}</span></button>`).join('')}</div>`;
     const steps = jvSteps(d.log);
     const prompt = String(d.prompt || '');
     c += `<div class="lp-ask lp-msg" tabindex="-1"><div class="who">你 · ${esc(flAgo(d.createdAt || b.createdAt))}</div>${prompt.length > 700 ? `<details data-k="prompt"><summary>${esc(prompt.slice(0, 300))}…（展开全文）</summary>${esc(prompt)}</details>` : esc(prompt)}${msgActs('p:' + id, prompt, { edit: '改了再派' })}</div>`;
@@ -725,7 +725,7 @@
     return `<div class="lp-tbar" role="img" aria-label="输入 ${UX.kTok(p.in)}，缓存读 ${UX.kTok(p.cached)}，输出 ${UX.kTok(p.out)}">${seg('cached', 'c')}${seg('in', 'i')}${seg('out', 'o')}</div>
       <ul class="lp-tleg"><li><i class="c"></i>缓存读 <b class="mono">${UX.kTok(p.cached)}</b></li><li><i class="i"></i>输入 <b class="mono">${UX.kTok(p.in)}</b></li><li><i class="o"></i>输出 <b class="mono">${UX.kTok(p.out)}</b></li></ul>`;
   }
-  const NO_CONN = '<p class="muted small">「技能与工具」页上线后，这里列出这一家装的插件和 Skills。</p>';
+  const NO_CONN = '<p class="muted small">这一家装了哪些插件和 Skills，到 <button type="button" class="link" data-lp-nav="tools">技能与工具</button> 页看。</p>';
   function jobInfoHtml(id, d) {
     const j = jobOf(id) || {}, b = { ...j, ...d };
     const node = UX.jobSourceLabel ? UX.jobSourceLabel(b, FL.nodes, FL.st?.localExec) : (b.node === 'local-pc' ? '这台电脑' : b.node && b.node !== 'vps' ? b.node : '未记录');
@@ -737,7 +737,7 @@
       ['机器', esc(node)],
       ['目录', esc(short(b.cwd || '')), true, b.cwd],
       ['权限', b.mode === 'write' ? '可改文件（先在副本里改）' : '只读'],
-      ['git', b.git ? '是仓库' : b.cwd ? '不是仓库' : ''],
+      ['git', b.git ? '是仓库' : b.cwd && (!b.node || b.node === 'vps') ? '不是仓库' : ''], // 别的机器上的单，这边不知道是不是仓库：不写
       ['会话', b.sid ? esc(String(b.sid).slice(0, 12)) + (String(b.sid).length > 12 ? '…' : '') : '', true, b.sid],
       ['单号', esc(id), true],
     ]);
@@ -1394,7 +1394,8 @@
     try { r = await post({}); } catch (e) {
       const pa = e.data && e.data.placeAsk; if (!pa) throw e;
       if (!origin.valid()) return;
-      const project = await flAskPlace(pa, '换到哪个子项目重做？'); if (!project || !origin.valid()) return;
+      const st = jobOf(id)?.status || FL.detail[id]?.status || '';
+      const project = await flAskPlace(live(st) ? { ...pa, why: (pa.why ? pa.why + '。' : '') + '这一单还没做完：换过去会先停掉它，在新位置从头重做，已有的改动留在原单里' } : pa, '换到哪个子项目重做？'); if (!project || !origin.valid()) return;
       r = await post({ project });
     }
     await flAfterJob(origin, r, '已换到「' + (r?.place?.label || r?.project || '所选文件夹') + '」重做');
@@ -1475,7 +1476,7 @@
     if (T.chat !== id) {
       Object.assign(C, { id, msgs: [], n: 0, running: false, queue: [], qi: [], hold: false, att: chatAttachments.get(id) || [],
         slot: '', model: '', title: '', cwd: '', master: '', terminal: false, terminalOpen: false, compactions: [], ctx: 0, ctxMax: 0,
-        cost: 0, tick: 0, err: '', loaded: false, next: '' });
+        cost: 0, tick: 0, err: '', loaded: false, next: '', follow: false });
       if (NARROW.matches) T.ci = undefined;
     }
     T.chat = id; put('lp.chat', id);
@@ -1512,9 +1513,11 @@
       return;
     }
     if (!current()) return;
+    // 看着的时候刚换号才跟过去；点开一个早就换过的旧对话是来看记录的，留在原页，上面有「打开新对话」
+    if (C.loaded && !C.next && d.autoNext) C.follow = true;
     C.next = d.autoNext || '';
     // 自动换号时，正在编辑的草稿仍归原对话。等用户主动打开新对话。
-    if (C.next && !UX.draftGet('c:' + id) && !C.att.length) return openChat(C.next);
+    if (C.next && C.follow && !UX.draftGet('c:' + id) && !C.att.length) return openChat(C.next);
     const was = C.running;
     for (const m of d.msgs) if (m.n > C.n) { C.msgs.push(m); C.n = m.n; }
     Object.assign(C, { loaded: true, err: '', running: Boolean(d.running), queue: d.queue || [], qi: UX.draftRows(d.queueItems, d.queue), hold: Boolean(d.queueHold), slot: d.slot, model: d.model || C.model, title: d.title, cwd: d.cwd,
@@ -1583,7 +1586,7 @@
   function chatHtml() {
     const warning = C.err ? `<div class="notice warn" role="status">没能更新对话，进度可能有变化。${esc(C.err)} <button class="btn sm" data-lpt="chat-retry">重新读取</button></div>` : '';
     if (!C.loaded && !C.msgs.length) return warning || UX.skel('chat', '正在读取对话…');
-    const moved = C.next ? `<div class="notice">主控已换到新对话。未发草稿还在这里。<button class="btn sm" data-lpt="chat" data-id="${esc(C.next)}">打开新对话</button></div>` : '';
+    const moved = C.next ? `<div class="notice">主控已换到新对话，这里是之前的记录${UX.draftGet('c:' + C.id) ? '，没发的草稿还在' : ''}。 <button class="btn sm" data-lpt="chat" data-id="${esc(C.next)}">打开新对话</button></div>` : '';
     const host = chatHost();
     const cards = jobs().filter((j) => j.chat && j.chat === C.id).map((j) => ({ t: j.createdAt, role: 'job', j }));
     const items = [...C.msgs, ...cards].sort((a, b) => a.t - b.t);
@@ -1755,7 +1758,7 @@
       if (other === 'claude' || agyOK()) opts.push([other + '|', (other === 'agy' ? '反重力' : 'Claude') + ' 主控（换一家）']);
       if (C.master !== 'agy') for (const s of (FL.link || []).map((x) => x.slot).filter((s) => s && s !== C.slot).slice(0, 5)) opts.push(['claude|' + s, `Claude 主控 · 账号 ${s}`]);
       if (!opts.length) return toast(other === 'agy' ? '反重力没装或没登录，也没有别的 Claude 账号可换' : '没有别的主控可换', 'err');
-      const v = await ask('换个主控接着聊？', { text: '会新开一个对话，第一条自动带上这里最后几轮和工作流现状，写明之前是谁在主控。已派的单照跑，这个对话留着；之后在这里发的话会转到新对话。', fields: [{ name: 'to', label: '换成', value: opts[0][0], options: opts }], ok: '换过去' });
+      const v = await ask('换个主控接着聊？', { text: '会新开一个对话，第一条自动带上这里最后几轮和工作流现状，写明之前是谁在主控。已派的单照跑，这个对话留着，随时能回来看。换成另一家以后，在这里发的话会转到新对话；只换账号的，两个对话各聊各的。', fields: [{ name: 'to', label: '换成', value: opts[0][0], options: opts }], ok: '换过去' });
       if (!v) return;
       if (!same()) return toast('已切换对话，这次换主控没有执行。', 'warn');
       if (C.running || C.terminalOpen) return toast(C.terminalOpen ? '终端里正在聊，请先关掉终端再换主控。' : '主控正在回复中，等这一轮结束或先点停止再换主控。', 'warn');
@@ -1784,7 +1787,8 @@
   const sending = new Set();
   async function send(btn) {
     const key = UX.draftKey(T.mode, T.job, T.chat);
-    if (btn.disabled || btn.classList.contains('busy') || sending.has(key)) return;
+    if (btn.disabled || btn.classList.contains('busy')) return;
+    if (sending.has(key)) return toast('上一条还在派单，等它派出去再发', 'warn');
     sending.add(key);
     btn.classList.add('busy'); btn.disabled = true;
     let retry = null;
@@ -2218,8 +2222,8 @@
     const s = $id('lp-pkm2'), m = $id('lp-pkm'); if (!s) return;
     if (pNarrow()) { s.hidden = true; return; }
     const rowEl = PK.open === 'model' && PK.sub !== null && m && m.querySelector(`[data-sub="${PK.sub}"]`);
-    if (!rowEl) { PK.sub = null; s.hidden = true; s.innerHTML = ''; return; }
-    if (!keepHtml) { s.innerHTML = PK.sub === 'more' ? moreMenu() : effMenu(); s.setAttribute('aria-label', PK.sub === 'more' ? '更多模型' : '思考强度'); }
+    if (!rowEl) { PK.sub = null; s.hidden = true; menuHtml(s, ''); return; }
+    if (!keepHtml) { menuHtml(s, PK.sub === 'more' ? moreMenu() : effMenu()); s.setAttribute('aria-label', PK.sub === 'more' ? '更多模型' : '思考强度'); }
     s.hidden = false;
     const mr = m.getBoundingClientRect(), rr = rowEl.getBoundingClientRect(), w = Math.min(SUB_W, document.documentElement.clientWidth - 16);
     s.style.width = w + 'px'; s.style.maxHeight = 'none';
@@ -2539,8 +2543,14 @@
     }
     if (a === 'm-retry') {
       const u = [...C.msgs].reverse().find((m) => m.role === 'user'); if (!u) return toast('前面没有你说的话');
-      await vps('/flow/chat', { method: 'POST', body: { action: 'send', id: C.id, text: u.text } });
-      return chatLoad();
+      // 连点两下会把同一句跑两遍（第二次进草稿箱，跑完自动再发）：和发送按钮共用一把锁
+      const key = UX.draftKey(T.mode, T.job, T.chat);
+      if (sending.has(key)) return;
+      if (C.running) return toast('主控正在回复中，等这一轮结束再重试', 'warn');
+      sending.add(key); b.disabled = true;
+      try { await vps('/flow/chat', { method: 'POST', body: { action: 'send', id: C.id, text: u.text } }); await chatLoad(); }
+      finally { sending.delete(key); b.disabled = false; }
+      return;
     }
     if (a === 'm-fork') {
       const n = Number(k.slice(2)), id = C.id, version = T.version;
@@ -2566,6 +2576,13 @@
       el.scrollIntoView({ block: 'start', behavior: 'smooth' }); el.focus({ preventScroll: true });
       el.classList.remove('fl-hit'); void el.offsetWidth; el.classList.add('fl-hit');
     }
+  }
+  // 每 3 秒的刷新也会重画开着的菜单：内容没变就不动，变了把键盘焦点放回同一项
+  function menuHtml(el, html) {
+    if (el.lpH === html) return;
+    const a = document.activeElement, was = html && a && el.contains?.(a) ? a : null;
+    el.lpH = html; el.innerHTML = html; // guard:ok 菜单内容由各菜单函数转义过
+    if (was) [...el.querySelectorAll('button, input')].find((x) => x.id === was.id && ['lpt', 'v', 'sub'].every((k) => x.dataset?.[k] === was.dataset?.[k]))?.focus({ preventScroll: true });
   }
   function renderMenu() {
     const spec = MENUS[PK.open], m = $id('lp-pkm'), btn = spec && $id(spec[0]);
@@ -2600,7 +2617,7 @@
     if (PK.sheet && !PK.sheet.closed) { PK.sheet.close({ restoreFocus: false, silent: true }); PK.sheet = null; }
     if (!m) return closeMenu();
     const keep = m.scrollTop;
-    m.innerHTML = spec[2]();
+    menuHtml(m, spec[2]());
     m.setAttribute('aria-label', spec[1]); m.hidden = false;
     const r = btn.getBoundingClientRect(), vw = document.documentElement.clientWidth, vh = innerHeight;
     const w = Math.min(spec[3], vw - 32);
@@ -2628,8 +2645,8 @@
   function closeMenu(focus) {
     const was = PK.open, sh = PK.sheet; PK.open = ''; PK.sub = null; PK.sheet = null; clearSubT(); subTrail.length = 0;
     if (sh && !sh.closed) sh.close({ restoreFocus: Boolean(focus), silent: true });
-    const m = $id('lp-pkm'); if (m) { m.hidden = true; m.innerHTML = ''; }
-    const s = $id('lp-pkm2'); if (s) { s.hidden = true; s.innerHTML = ''; }
+    const m = $id('lp-pkm'); if (m) { m.hidden = true; menuHtml(m, ''); }
+    const s = $id('lp-pkm2'); if (s) { s.hidden = true; menuHtml(s, ''); }
     Object.values(MENUS).forEach(([id]) => { const b = $id(id); if (b) b.setAttribute('aria-expanded', 'false'); });
     if (focus && was && !sh) { const b = $id(MENUS[was][0]); if (b) b.focus(); }
   }
@@ -2757,6 +2774,11 @@
       if (e.key === 'Enter') { if (L[GO.i]) gotoOpen(L[GO.i].path); return; }
       if (L.length) { GO.i = (GO.i + (e.key === 'ArrowDown' ? 1 : L.length - 1)) % L.length; gotoPaint(); }
       return;
+    }
+    // 其余菜单：↑↓ 在各项之间走
+    if (PK.open && !PK.sheet && !e.ctrlKey && !e.altKey && !e.metaKey && (e.key === 'ArrowDown' || e.key === 'ArrowUp')) {
+      const L = mBox ? [...mBox.querySelectorAll('button:not([disabled])')] : [], i = L.indexOf(document.activeElement);
+      if (i >= 0) { e.preventDefault(); e.stopPropagation(); L[(i + (e.key === 'ArrowDown' ? 1 : L.length - 1)) % L.length].focus(); return; }
     }
     if (PK.open === 'perm' && !e.ctrlKey && !e.altKey && !e.metaKey && PERMS[Number(e.key) - 1]) { e.preventDefault(); pickAct('pk-perm', PERMS[Number(e.key) - 1][0]); return; }
     // 「⋯」菜单开着：单键直接执行（灰掉的不执行）
@@ -3190,11 +3212,12 @@
     useProject: (v) => openNew(null, 't:' + v),
     repaint: () => { if (T.mode) { T.html = {}; paint(); } }, // 设置页改了发送方式：占位说明跟着换
     get mode() { return T.mode; }, get job() { return T.job; }, get version() { return T.version; },
-    deleted(id) {
+    // gone：不是在这个窗口删的，是读的时候发现记录没了，要说一声为什么离开
+    deleted(id, gone) {
       T.closed.delete(id); T.closedStack = T.closedStack.filter(x => x !== id);
       if (T.job !== id) return;
       T.job = null; put('lp.job', '');
-      if (T.mode === 'task') { T.edit = null; openNew(); }
+      if (T.mode === 'task') { T.edit = null; if (gone) toast('这张单的记录已经删了，看不了', 'warn'); openNew(); }
     },
     // UX-B 菜单用：当前在哪（单 / 主控对话 / 新任务页选的项目），只给 node+project 或 cwd 之一
     ctx() {

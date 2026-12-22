@@ -187,3 +187,16 @@ test('入口：功能关掉或手机端不显示；Flow 项目菜单、Code 文�
   assert.ok(LOOP_SCRIPTS.includes('loop-github'));
   assert.match(source('loop/loop.css'), /\.lp-gh-row\[aria-checked="true"\]/);
 });
+
+test('连接出错写在弹窗里（没连接、克隆中都看得到）；选仓库、克隆进度不整块重画', async () => {
+  const h = page(); h.gh.connect(); await tick(6);
+  h.back.posts.login = () => { throw Error('连不上 GitHub'); };
+  await h.act('start', { dataset: {} }).catch((e) => { h.G.err = e.message; h.G.busy = false; h.paint(); });
+  assert.match(h.html(), /role="alert">连不上 GitHub[\s\S]*开始连接/);
+  const run = (percent) => ({ connected: true, user: { login: 'o', avatar: '' }, clone: { state: 'running', repo: 'o/a', target: 'C:', stage: '接收', percent } });
+  h.G.err = ''; h.G.st = run(1); h.paint();
+  const stage = { textContent: '' }, bar = { value: 1 }; h.dlg().querySelector = (s) => (s === '#lp-gh-stage' ? stage : s === '.lp-gh-bar' ? bar : null);
+  const before = h.html(); h.G.st = run(40); h.paint();
+  assert.equal(h.html(), before); assert.equal(stage.textContent, '接收 40%'); assert.equal(bar.value, 40);
+  h.G.st = { ...run(40), clone: { state: 'done', repo: 'o/a', target: 'C:' } }; h.paint(); assert.match(h.html(), /已克隆到/);
+});

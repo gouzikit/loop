@@ -817,3 +817,21 @@ test('关闭控制面本地执行时，有登记命令的 Windows 节点仍可�
   assert.equal(f._t.patrol.state().items['node:local-pc/demo'].st, 'ok');
   assert.equal((await api(f, '/flow/patrol'))[1].enabled, true);
 });
+
+test('Codex 首次登录后模型清单文件晚一步出现：半分钟内就重新检测上报，不等十分钟', async t => {
+  const args = localRun(t), settings = require('../../local/node-config.js');
+  settings.save(args.dir, { ...settings.defaults(), enabled: true, isolation: 'off', projects: [args.project] });
+  let now = 1000, list = [], looks = 0;
+  const hellos = [];
+  const a = require('../../local/node-agent.js').agent({ dir: args.dir, token: 'fixture', hostPlatform: 'win32', now: () => now,
+    inspect: () => { looks++; return { codex: { installed: true, loggedIn: true, models: list } }; }, codexModels: async () => ({ models: list }),
+    gatewayService: { ensure() {}, stop() {}, status: () => ({ state: 'unconfigured' }) },
+    post: async (route, body) => { if (route === 'hello') { hellos.push(body); return { leaseMs: 90000 }; } return { jobs: [], apply: [], cancel: [] }; } });
+  t.after(a.stop);
+  await a.step(); const first = looks;
+  now += 31e3; await a.step(); assert.equal(looks, first, '文件还没出现，不反复检测');
+  list = ['gpt-test']; now += 31e3; await a.step(); await a.step();
+  assert.equal(looks, first + 1);
+  assert.match(JSON.stringify(hellos.at(-1)), /gpt-test/);
+  now += 31e3; await a.step(); assert.equal(looks, first + 1);
+});

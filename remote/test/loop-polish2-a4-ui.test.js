@@ -391,3 +391,18 @@ test('源码约束：复用现成拉取函数、不自己发请求；样式只�
   }
   assert.doesNotMatch(sec, /box-shadow|backdrop-filter/, '不加重投影、毛玻璃');
 });
+
+test('下拉刷新：借「刷新」按钮让手机壳作废缓存；电脑没连上先重查，还是不行就报失败，不说「已更新」', async () => {
+  const t = env(); let told = 0, checks = 0;
+  const ref = node('button', 'lp-ph-ref'); ref.dispatchEvent = (e) => { told++; assert.equal(e.type, 'click'); assert.equal(e.bubbles, false, '冒泡会再触发一遍读取'); };
+  t.sc.append(ref);
+  t.h.ctx.document.querySelector = (sel) => (sel === '.lp-ph-ref' ? ref : null);
+  t.h.ctx.Event = class { constructor(type, o) { this.type = type; this.bubbles = Boolean(o?.bubbles); } };
+  t.h.ctx.S.ready = false; t.h.ctx.refreshState = async () => { checks++; };
+  t.pull(t.card, 140); t.touch.end(t.card, 240); await flush(); await flush();
+  assert.equal(told, 1); assert.equal(checks, 1); assert.equal(t.calls.flow, 0);
+  assert.equal(t.ptr().dataset.state, 'fail'); assert.match(t.h.notices.at(-1)[0], /刷新失败：电脑没连上/);
+  t.h.ctx.refreshState = async () => { t.h.ctx.S.ready = true; };
+  t.pull(t.card, 140); t.touch.end(t.card, 240); await flush();
+  assert.equal(t.calls.flow, 1, '重新连上就接着读');
+});

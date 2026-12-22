@@ -549,6 +549,8 @@ module.exports = function codeSession({
     idleStore.close();
     bgQueue.close();
     for (const [, run] of [...runs.entries()]) {
+      // 已经派给节点的轮次在那台机器上接着跑，这里不喊停；下次打开再接回来（relinkNodeRun）
+      if (run.remote && run.spec && !run.stopped) continue;
       run.stopped = true;
       run.gate?.abort('回环已关闭');
       if (beforeLocalSpawn(run)) run.abortStartup();
@@ -883,17 +885,20 @@ module.exports = function codeSession({
       }
       const activeTurn = Array.isArray(s.turns) ? s.turns.findLast((t) => ['running', 'waiting_approval', 'waiting_question'].includes(t.status)) : null;
       if (s.running || s.pendingApproval || s.pendingQuestion || activeTurn) {
+        const lost = canRelink(s, activeTurn); // 派给节点的那一轮可能还在跑：先标断开，节点报来同一轮再接上
         s.running = false;
-        s.status = 'interrupted';
+        s.status = lost ? 'disconnected' : 'interrupted';
         s.activity = null;
         s.pendingApproval = null;
         s.pendingQuestion = null;
+        if (lost) { s.disconnectReason = '回环重启'; activeTurn.lost = true; }
         if (activeTurn) {
-          activeTurn.status = 'interrupted';
+          activeTurn.status = s.status;
           activeTurn.endedAt = now();
         }
         s.n = (s.n || 0) + 1;
-        s.msgs.push({ n: s.n, role: 'sys', text: '（服务重启，上一轮被打断；下一条消息将继续当前会话）', interrupted: true, t: now() });
+        s.msgs.push({ n: s.n, role: 'sys', text: lost ? '（回环关过，和这台机器断开了；重新连上后，任务还在就接着显示，不会重复执行）' : '（服务重启，上一轮被打断；下一条消息将继续当前会话）',
+          interrupted: true, ...(lost && { disconnected: true, turnN: activeTurn.n }), t: now() });
         changed = true;
       }
       const deferSoloRecover = flowSolo.isSoloSession(s) && s.solo.state === 'checking' && (
@@ -1455,7 +1460,7 @@ module.exports = function codeSession({
       ...(flowSolo.isSoloSession(s) && { solo: { state: s.solo.state, ...(s.solo.stage && { stage: s.solo.stage }), reason: s.solo.reason || '', reasonCode: s.solo.reasonCode || '', verify: s.solo.verify || '', job: s.solo.job || '', turn: s.solo.turn, ...(s.solo.turnId && { turnId: s.solo.turnId }) } }),
       running,
       status: running ? (s.pendingApproval ? 'waiting_approval' : s.pendingQuestion ? 'waiting_question' : 'running') : (final || 'idle'),
-      ...(s.status === 'disconnected' && { disconnectReason: s.disconnectReason || '节点断开' }),
+      ...(s.status === 'disconnected' && { disconnectReason: s.disconnectReason || '节点断开', ...(s.turns.at(-1)?.lost && { relink: true }) }),
       activity: done ? null : activity || null,
       hasPendingApproval: !done && Boolean(s.pendingApproval),
       hasPendingQuestion: !done && Boolean(s.pendingQuestion),
@@ -2462,8 +2467,59 @@ module.exports = function codeSession({
   }
 
   // ---------------------------------------------------------------- CM-B 节点通道收尾与断线处理
-  async function disconnectNodeRun(sessionId, run, reason = '节点断开') {
+  const LOST_TEXT = '（节点断开，上一轮未完成；节点重新上线后可继续发送）';
+  // 派给节点的最后一轮，没被停过：失联后还能接回来。单跳有自己的恢复办法，不走这条
+  function canRelink(s, turn) {
+    return Boolean(turn && isNodeSession(s) && s.turns.at(-1) === turn && turn.dispatchSeq > 0 && !turn.stopAsked && !flowSolo.isSoloSession(s));
+  }
+  // 回环重启、电脑休眠或断网后，节点又报来同一轮：接着收它的过程和结果。只接不发，绝不重跑
+  function relinkNodeRun(s, { turnN, seq }) {
+    const turn = s.turns?.at(-1);
+    if (closed || !turn?.lost || turn.n !== turnN || turn.dispatchSeq !== seq || !canRelink(s, turn) || s.running || runs.has(s.id) || deletingIds.has(s.id)) return null;
+    const run = {
+      remote: true, relinkedAt: now(), node: s.node, sessionId: s.id, turnN, seq,
+      spec: {}, nodeAcked: true, dispatchedAt: now(), leaseAt: now(), // spec 只表示已派发；nodeAcked 保证不会再派一次
+      stopped: false, stopRequested: false, stopReason: '', steer: false, forceDequeue: false, finishing: false,
+      turn, saveChain: Promise.resolve(), writeFailStreak: 0, fatalSaveError: null, pendingDecisions: new Map(),
+      abortForSaveError: () => { run.stopRequested = true; run.stopReason = 'stop'; nodes?.wake?.(s.node); },
+    };
+    runs.set(s.id, run);
+    delete turn.lost;
+    delete turn.disconnectReason;
+    turn.endedAt = null;
+    turn.status = 'running';
+    s.running = true;
+    s.status = 'running';
+    delete s.disconnectReason;
+    // 断开时还没得到答复的批准和提问重新亮出来；节点只在收到时报一次
+    const cards = s.nodeCards || [], asks = cards.filter((c) => c.kind === 'approval').map((c) => c.card), qs = cards.filter((c) => c.kind === 'question').map((c) => c.card);
+    s.pendingApproval = asks.shift() || null;
+    s.pendingQuestion = qs.shift() || null;
+    run.approvalQueue = asks;
+    run.questionQueue = qs;
+    if (s.pendingApproval) { turn.status = 'waiting_approval'; setActivity(s, 'waiting_approval', '等你批准', s.pendingApproval.title); }
+    else if (s.pendingQuestion) { turn.status = 'waiting_question'; setActivity(s, 'waiting_question', '等你回答', s.pendingQuestion.questions?.[0]?.question || '模型提出问题'); }
+    else setActivity(s, 'thinking', '已重新连上，接着跑');
+    const note = s.msgs.findLast((m) => m.disconnected && m.turnN === turn.n);
+    if (note) { note.text = '（中途断开过，已经接上）'; delete note.interrupted; delete note.disconnected; }
+    s.upd = now();
+    notifyPhone();
+    void queueTurnSave(s, run);
+    return run;
+  }
+  // 节点报来的这一轮对应哪个 run；没有就试着接回来，接不上返回 null
+  async function nodeRunFor(nodeName, ref) {
+    const s = await requireOwnedNodeSession(nodeName, ref.sessionId);
+    const losing = runs.get(s.id)?.losing;
+    if (losing) await losing;
+    return { s, run: runs.get(s.id) || relinkNodeRun(s, ref) };
+  }
+  async function disconnectNodeRun(sessionId, run, reason = '节点断开', gone = false) {
     if (!run || !run.remote || run.finishing) return;
+    run.losing = loseNodeRun(sessionId, run, reason, gone);
+    try { await run.losing; } finally { run.losing = null; }
+  }
+  async function loseNodeRun(sessionId, run, reason, gone) {
     const s = sessions.get(sessionId);
     if (!s) {
       clearRun(sessionId, run);
@@ -2476,7 +2532,10 @@ module.exports = function codeSession({
     await (run.saveChain || Promise.resolve()).catch(() => { /* 忽略前序写盘异常 */ });
     const endedAt = now();
     const turn = run.turn;
+    const lost = !gone && !run.stopped && !run.stopRequested && canRelink(s, turn);
+    if (!lost) delete s.nodeCards;
     if (turn) {
+      if (lost) turn.lost = true;
       turn.status = 'disconnected';
       turn.endedAt = endedAt;
       turn.disconnectReason = reason;
@@ -2490,7 +2549,7 @@ module.exports = function codeSession({
     s.activity = null;
     s.pendingApproval = null;
     s.pendingQuestion = null;
-    pushMsg(s, 'sys', '（节点断开，上一轮未完成；节点重新上线后可继续发送）', {
+    pushMsg(s, 'sys', lost ? '（节点断开，还没收到这一轮的结果；重新连上后，任务还在就接着显示，不会重复执行）' : LOST_TEXT, {
       interrupted: true,
       disconnected: true,
       ...(turn && { turnN: turn.n }),
@@ -2525,6 +2584,7 @@ module.exports = function codeSession({
   async function finalizeNodeRun(s, run, body) {
     if (!run || !run.remote || run.finishing) return;
     run.finishing = true;
+    delete s.nodeCards;
     const turn = run.turn;
     const t0 = turn.startedAt;
     await (run.saveChain || Promise.resolve()).catch(() => { /* 写盘异常已记入 fatalSaveError */ });
@@ -2666,6 +2726,18 @@ module.exports = function codeSession({
       const reportedMap = new Map();
       for (const r of codeRunning) {
         reportedMap.set(`${r.sessionId}:${r.turnN}:${r.seq}`, r);
+        try { await nodeRunFor(nodeName, r); } catch { /* 读不到的会话照旧当作废处理 */ }
+      }
+      // 节点连上了却没报这一轮：它那边已经没有了，不再等
+      for (const s of sessions.values()) {
+        const turn = s.node === nodeName && !runs.has(s.id) && s.turns?.at(-1);
+        if (!turn?.lost || reportedMap.has(`${s.id}:${turn.n}:${turn.dispatchSeq}`)) continue;
+        delete turn.lost;
+        delete s.nodeCards;
+        const note = s.msgs.findLast((m) => m.disconnected && m.turnN === turn.n);
+        if (note) note.text = LOST_TEXT;
+        s.upd = now();
+        void saveSessionAsync(s).catch(() => { /* 保留坏文件不覆盖 */ });
       }
       for (const [sid, run] of [...runs.entries()]) {
         if (!run.remote || run.node !== nodeName || run.finishing) continue;
@@ -2675,7 +2747,7 @@ module.exports = function codeSession({
           run.nodeAcked = true;
           run.leaseAt = at;
         } else if (reconcile && (run.nodeAcked || run.dispatchedAt > 0)) {
-          await disconnectNodeRun(sid, run, '节点断开');
+          await disconnectNodeRun(sid, run, '节点断开', true);
         }
       }
     },
@@ -2683,6 +2755,7 @@ module.exports = function codeSession({
       const codeTurns = [];
       const codeCancel = [];
       const codeDecisions = [];
+      if (closed) return { codeTurns, codeCancel, codeDecisions }; // 正在关：什么都不发，更不能让节点停下在跑的
       // 控制面重启或轮次已结束，但节点仍在跑旧轮次 -> 通知节点停止孤儿进程
       for (const r of codeRunning) {
         const run = runs.get(r.sessionId);
@@ -2713,8 +2786,8 @@ module.exports = function codeSession({
       return { codeTurns, codeCancel, codeDecisions };
     },
     async onEvents(nodeName, body) {
-      const s = await requireOwnedNodeSession(nodeName, body.sessionId);
-      const run = runs.get(s.id);
+      if (closed) throw fault(503, '回环正在关闭'); // 节点收到 503 会留着，下次连上再传
+      const { s, run } = await nodeRunFor(nodeName, body);
       if (!run || !run.remote || run.node !== nodeName || run.turnN !== body.turnN || run.seq !== body.seq || run.finishing) {
         throw fault(409, '轮次已失效');
       }
@@ -2725,6 +2798,7 @@ module.exports = function codeSession({
       for (const item of body.items) {
         if (item.evSeq <= (turn.lastNodeEvSeq || 0)) continue;
         turn.lastNodeEvSeq = item.evSeq;
+        dirtyKeys.add('turns'); // 收到第几条要和内容一起落盘，重启后补传才不会重复
         if (item.op === 'sid') {
           s.sid = item.sid;
           delete s.rewindCarry;
@@ -2804,6 +2878,8 @@ module.exports = function codeSession({
             ...(item.approval.command !== undefined && { command: redact(item.approval.command) }),
             ...(item.approval.file !== undefined && { file: redact(item.approval.file) }) };
           Object.assign(card, phoneApproval(s, card, item.approval));
+          (s.nodeCards ||= []).push({ kind: 'approval', id: card.aid, card });
+          dirtyKeys.add('nodeCards');
           if (!run.spec?.windowProof && !findNodeInfo(run.node)?.requiresApproval && allowedOnPhone(s, card)) {
             nodeDecision(run, card.aid, 'allow', '', true);
             nodes?.wake?.(s.node);
@@ -2817,6 +2893,7 @@ module.exports = function codeSession({
           dirtyKeys.add('pendingApproval'); dirtyKeys.add('turns'); dirtyKeys.add('activity');
         } else if (item.op === 'approval_done') {
           run.pendingDecisions.delete(item.aid);
+          s.nodeCards = (s.nodeCards || []).filter((c) => c.id !== item.aid); dirtyKeys.add('nodeCards');
           if (run.approvalQueue) run.approvalQueue = run.approvalQueue.filter(c => c.aid !== item.aid);
           if (s.pendingApproval?.aid === item.aid) {
             s.pendingApproval = run.approvalQueue?.shift() || null;
@@ -2825,6 +2902,7 @@ module.exports = function codeSession({
           if (!s.pendingApproval && turn.status === 'waiting_approval') turn.status = 'running';
           dirtyKeys.add('pendingApproval'); dirtyKeys.add('turns');
         } else if (item.op === 'question') {
+          (s.nodeCards ||= []).push({ kind: 'question', id: item.question.qid, card: item.question }); dirtyKeys.add('nodeCards');
           if (s.pendingQuestion && s.pendingQuestion.qid !== item.question.qid) {
             (run.questionQueue ||= []).push(item.question);
             continue;
@@ -2835,6 +2913,7 @@ module.exports = function codeSession({
           dirtyKeys.add('pendingQuestion'); dirtyKeys.add('turns'); dirtyKeys.add('activity');
         } else if (item.op === 'question_done') {
           run.pendingDecisions.delete(item.qid);
+          s.nodeCards = (s.nodeCards || []).filter((c) => c.id !== item.qid); dirtyKeys.add('nodeCards');
           const qIdx = (run.questionQueue || []).findIndex(q => q.qid === item.qid);
           const queuedQ = qIdx >= 0 ? run.questionQueue.splice(qIdx, 1)[0] : null;
           const pendingQ = s.pendingQuestion?.qid === item.qid ? s.pendingQuestion : queuedQ;
@@ -2862,10 +2941,11 @@ module.exports = function codeSession({
       return { ok: true };
     },
     async onResult(nodeName, body) {
+      if (closed) throw fault(503, '回环正在关闭');
       const s = await requireOwnedNodeSession(nodeName, body.sessionId);
       const alreadyDone = (s.turns || []).some((t) => t.n === body.turnN && t.dispatchSeq === body.seq && ['completed', 'failed', 'stopped'].includes(t.status));
       if (alreadyDone) return { ok: true, dup: true };
-      const run = runs.get(s.id);
+      const { run } = await nodeRunFor(nodeName, body);
       if (!run || !run.remote || run.node !== nodeName || run.turnN !== body.turnN || run.seq !== body.seq) {
         throw fault(409, '轮次已失效');
       }
@@ -2906,7 +2986,8 @@ module.exports = function codeSession({
       for (const [sid, run] of [...runs.entries()]) {
         if (!run.remote || run.finishing) continue;
         const expired = curNow - Math.max(run.leaseAt || 0, started) > leaseMs;
-        const offline = typeof online === 'function' && !online(run.node);
+        // 刚接回来的那一轮，节点可能还没重新登记上线，按租约等
+        const offline = typeof online === 'function' && !online(run.node) && !(curNow - run.relinkedAt < leaseMs);
         if (expired || offline) {
           await disconnectNodeRun(sid, run, '节点断开');
         }
@@ -4239,6 +4320,7 @@ module.exports = function codeSession({
         delete s.disconnectReason;
         s.pendingPlan = null;
         delete s.draft;
+        delete s.nodeCards;
         setActivity(s, 'starting', '等待节点领取并开始执行');
         run.turn = turn;
         step('保存会话');
@@ -4626,6 +4708,9 @@ module.exports = function codeSession({
       if (!run.turn) return; // 附件还没准备好，没有可以派发或结算的轮
       run.stopRequested = true;
       run.stopReason = steer ? 'steer' : 'stop';
+      run.turn.stopAsked = true; // 停过的不再接回来
+      delete s.nodeCards;
+      void queueTurnSave(s, run, ['turns', 'nodeCards']);
       run.pendingDecisions?.clear();
       if (run.questionQueue) run.questionQueue.length = 0;
       s.pendingApproval = null;

@@ -37,6 +37,8 @@ const ROPE = 'systemctl stop flow-fw-undo.timer 2>/dev/null; echo ok';
 // 令牌经 SSH 标准输入交给 worker 导入，不落执行机临时文件；旧登记（接过别的回环）作废。
 // 用 join -（读 fd 0）不用 /dev/stdin：worker 打不开 root 会话的管道
 const JOIN = 'rm -f /home/worker/.vpsc-node/node.token; runuser -u worker -- /opt/node22/bin/node /opt/vps-console/local/node-cli.js join - && systemctl enable --now flow-node && echo VPSC_JOIN_OK';
+// 节点上线后装 Claude、Codex（装机脚本放好的更新器，见 tools/worker/install.sh）。官方包从 npm 下载，不碰账号；没装成的定时器接着装
+const CLI_INSTALL = '/usr/local/sbin/flow-cli-update install && echo VPSC_CLI_OK';
 const WIPE = ['.vpsc-node', '.codex', '.codex-*', '.claude', '.claude-*', '.claude.json', '.gemini', '.config/opencode', '.local/share/opencode']
   .map((p) => '/home/worker/' + p).join(' ');
 // 移除前先看撤掉管理钥匙后人还能不能登上去（只读，不改任何东西）。装机时可能关了密码登录，直接撤会把人锁在外面。
@@ -68,8 +70,9 @@ function removeScript(adminPub, wipe, reopen) {
 // 不进命令行（ps 看得见）、不进输出；读回来的只有 协议://主机:端口。
 const asWorker = (js) => 'runuser -u worker -- /opt/node22/bin/node -e ' + q(js);
 const EXITS_READ = asWorker(`const c=require('/opt/vps-console/local/node-config.js');const cfg=c.read('/home/worker/.vpsc-node');
-const out={requireSlotProxy:cfg.requireSlotProxy===true,isolation:cfg.isolation||'off',executors:{}};
-for(const [id,ex] of Object.entries(cfg.executors||{})){const s=(ex&&ex.slotProxies)||{};out.executors[id]=Object.fromEntries(Object.entries(s).map(([k,v])=>[k,c.proxySummary(v)]));}
+const out={requireSlotProxy:cfg.requireSlotProxy===true,isolation:cfg.isolation||'off',executors:{},installed:{},loggedIn:{}};
+let checks={};try{checks=JSON.parse(require('fs').readFileSync('/home/worker/.vpsc-node/node-status.json','utf8')).checks||{};}catch{}
+for(const [id,ex] of Object.entries(cfg.executors||{})){const k=checks[id]||{};out.installed[id]=!!(ex&&ex.bin);out.loggedIn[id]=k.accounts?k.accounts.map(a=>a.slot):k.loggedIn?['default']:[];const s=(ex&&ex.slotProxies)||{};out.executors[id]=Object.fromEntries(Object.entries(s).map(([k,v])=>[k,c.proxySummary(v)]));}
 process.stdout.write('VPSC_EXITS'+JSON.stringify(out)+'\\n');`);
 // 一号一住宅 IP 要按「合并后的全部槽位」算：页面只提交改动的号，没动的老槽位账密只在执行机上，所以合并和查重都在那边做。
 // merged：现有槽位叠上本次改动（null 是删掉）；unique：同一条上游（主机 + 端口 + 用户名）不许给两个号；stamp：这套合并结果的指纹。
@@ -100,4 +103,14 @@ if(Object.keys(s).length)ex.slotProxies=s;else delete ex.slotProxies;executors[i
 return {executors,requireSlotProxy:p.requireSlotProxy===true};});
 process.stdout.write('VPSC_SAVE_OK\\n');});`);
 
-module.exports = { sshBin, BOOT, UNPACK, ROPE, JOIN, WIPE, doorScript, removeScript, q, EXITS_READ, EXITS_PROBE, EXITS_SAVE };
+// 登录前先看这个号能不能登：程序装了、有自己的专属出口、出口是通的 IPv4。真正开始登录时 node-cli 还会再查一遍（--own-exit）
+const LOGIN_CHECK = asWorker(`const c=require('/opt/vps-console/local/node-config.js');const b=[];process.stdin.on('data',d=>b.push(d)).on('end',async()=>{
+const {executor,slot}=JSON.parse(Buffer.concat(b)),cfg=c.read('/home/worker/.vpsc-node'),done=o=>process.stdout.write('VPSC_LOGIN'+JSON.stringify(o)+'\\n');
+if(!(cfg.executors[executor]||{}).bin)return done({error:'这台还没装这个程序'});
+const url=c.hasSlotProxy(cfg,executor,slot);if(!url)return done({error:'这个号没配专属出口'});
+const r=await require('/opt/vps-console/local/slot-proxy.js').probeExitIp(url,{timeoutMs:15000});
+if(!r.ok)return done({error:'专属出口不通：'+String(r.error||'').slice(0,200)});
+if(r.isIPv6)return done({error:'专属出口是 IPv6，账号要固定在一个 IPv4 住宅出口上'});
+done({ip:r.ip||'',country:r.country||'',city:r.city||'',org:r.org||''});});`);
+
+module.exports = { sshBin, BOOT, UNPACK, ROPE, JOIN, WIPE, doorScript, removeScript, q, EXITS_READ, EXITS_PROBE, EXITS_SAVE, LOGIN_CHECK, CLI_INSTALL };

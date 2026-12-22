@@ -169,3 +169,17 @@ test('执行机终端登录：写进会话读的账号目录，先报出口 IP�
   await assert.rejects(go('../x', { ok: true }), /账号槽位无效/);
   assert.equal(runs.length, 1);
 });
+
+test('回环的登录按钮（--own-exit）：节点允许直连、或只有执行者公共代理，没配专属出口照样不登', async t => {
+  const up = await upstream(t), home = temp(t), dir = temp(t);
+  t.mock.method(os, 'homedir', () => home);
+  const runs = [], opts = { ownExit: true, launch: async () => { runs.push(1); }, probeExit: async () => ({ ok: true, ip: '203.0.113.9' }) };
+  const cfg = { ...config('claude', { 2: up.url }), requireSlotProxy: false };
+  await assert.rejects(slotLogin(dir, cfg, 'claude', 'default', () => {}, opts), /没配专属出口，没有开始登录/);
+  cfg.executors.claude.proxy = up.url;
+  await assert.rejects(slotLogin(dir, cfg, 'claude', 'default', () => {}, opts), /没配专属出口，没有开始登录/);
+  assert.equal(runs.length, 0);
+  await slotLogin(dir, cfg, 'claude', '2', () => {}, opts);
+  assert.equal(runs.length, 1);
+  assert.deepEqual(require('../../local/node-cli.js').parse(['login', 'claude', '2', '--own-exit']), { pos: ['login', 'claude', '2'], opt: { verify: [], ignored: [], ownExit: true } });
+});

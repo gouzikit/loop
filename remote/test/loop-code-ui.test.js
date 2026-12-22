@@ -17,9 +17,24 @@ function code(handler, extra = {}, phone = false) {
   if (phone) h.ctx.document.documentElement.dataset.phone = '1';
   h.run('const FL = { nodes: [] }');
   h.store.set(h.ctx.LPUX.GUIDE_KEY, '1');
-  const p = h.load('code', 'CM, P, stop, narrowTopHtml, build, usePlayground, changeSession, refresh, loadSess, loadList, loadCaps, projects, envOf, fixDir, dirReady, sideHtml, obBar, paintPad, paintPicks, paintPanels, paintComposer, openMenu, renderMenu, sizeSide, pick, pickDir, streamHtml, guide, guideClose, send, syncDraft, dk, attachments, queueAct, attachFiles, paintImgs, addImg, decide, pendingHtml, sideTab, paintSide, loadView, changesTab, changesHtml, loadFiles, filesTab, readFile, rewind, editSave, rewindUndo, revertFile, revertTurn, viewKey, imgUrl, bigImg, loadModels, fitMenu, fillMenu, setSess, forkAt, bringBack, rowMenu, rowAct, sideAsk, copyContent, download, cmds, plusMenu, paintNarrowList, openFile, mountFile, cmPvHtml, renderSub, openFam, closeMenu, phoneDirEntries, phoneDirBlock, rowMenuTitle, loadSrc, stepBody, loadTools, pluginHtml, plugToggle, cmdList, actHtml, ctxMenu, paintCtxU, paintQuota, paintQBar, qbarRefresh');
+  const p = h.load('code', 'CM, P, waitPicks, voiceSend, checkRevision, acctPicked, stop, narrowTopHtml, build, usePlayground, changeSession, refresh, loadSess, loadList, loadCaps, projects, envOf, fixDir, dirReady, sideHtml, obBar, paintPad, paintPicks, paintPanels, paintComposer, openMenu, renderMenu, sizeSide, pick, pickDir, streamHtml, guide, guideClose, send, syncDraft, dk, attachments, queueAct, attachFiles, paintImgs, addImg, decide, pendingHtml, sideTab, paintSide, loadView, changesTab, changesHtml, loadFiles, filesTab, readFile, rewind, editSave, rewindUndo, revertFile, revertTurn, viewKey, imgUrl, bigImg, loadModels, fitMenu, fillMenu, setSess, forkAt, bringBack, rowMenu, rowAct, sideAsk, copyContent, download, cmds, plusMenu, paintNarrowList, openFile, mountFile, cmPvHtml, renderSub, openFam, closeMenu, phoneDirEntries, phoneDirBlock, rowMenuTitle, loadSrc, stepBody, loadTools, pluginHtml, plugToggle, cmdList, actHtml, ctxMenu, paintCtxU, paintQuota, paintQBar, qbarRefresh, act, editDrafts, askDrafts');
   return { ...h, ...p, ux: h.ctx.LPUX };
 }
+
+test('和执行机断开的会话：说清任务还在跑、不用重发；列表里一接上就自动重读', async () => {
+  let row = { id: s1, status: 'disconnected', relink: true }, reads = 0;
+  const h = code((k) => {
+    if (k === 'sessions') return { list: [row] };
+    if (k.startsWith('session?')) { reads++; return detail(s1, { env: 'node:exec-la', node: 'exec-la', nodeOnline: true, running: true, status: 'running' }); }
+  });
+  h.CM.id = s1; h.CM.sess = detail(s1, { env: 'node:exec-la', node: 'exec-la', nodeOnline: false, status: 'disconnected', relink: true });
+  assert.match(h.streamHtml(h.CM.sess), /正在等它重新连上[^<]*先不用重发/);
+  await h.loadList(true); await pause();
+  assert.equal(reads, 0, '还没接上不用重读');
+  row = { id: s1, status: 'running', running: true };
+  await h.loadList(true); await pause();
+  assert.equal(reads, 1);
+});
 
 test('执行机新会话能选账号：列那台机器上报的号和额度，发送带上选的号；开了以后只显示不能换', async () => {
   const sent = [], ready = { executors: [{ id: 'claude', available: true }, { id: 'codex', available: true }] };
@@ -5242,4 +5257,101 @@ test('存底不卡对话 C：存底进度、跳过、文件夹不存底和没存
   assert.match(off, /设了「不存底」/); assert.match(off, /data-cm="folder-nosnap" data-v="0"/);
   const t = { n: 1, status: 'completed', changedFiles: [{ path: 'a.txt', add: 1 }], noSnap: { reason: 'skipped', text: '' }, canRevert: false };
   assert.match(h.streamHtml(detail(s1, { isGit: true, canRevert: true, turns: [t] })), /这一轮没存上底[^<]*你点了「这一轮先不存底」/);
+});
+
+test('会话在跑时改的权限和模型：这一轮结束后存上，不被改回旧值；切走再回来也还在', async () => {
+  const calls = []; let running = true;
+  const h = code((k, b) => {
+    if (k.startsWith('session?')) return k.includes(s2) ? detail(s2, { permMode: 'ask' }) : detail(s1, { running, upd: 2, permMode: calls.length ? 'plan' : 'auto', pick: '旧' });
+    if (b) { calls.push(b); return { id: s1, upd: 3, permMode: b.permMode, pick: b.model ?? '旧' }; }
+  });
+  editor(h, s1); h.CM.sess = detail(s1, { running: true, permMode: 'auto', pick: '旧' });
+  h.CM.perm = 'plan'; h.setSess({ permMode: 'plan' });
+  assert.equal(calls.length, 0, '在跑时不改正在跑的这一轮');
+  await h.loadSess(); assert.equal(h.CM.perm, 'plan');
+  running = false; await h.loadSess(); await pause(); await pause();
+  assert.equal(h.CM.perm, 'plan', '一轮结束不能悄悄改回能改文件的档');
+  assert.deepEqual(JSON.parse(JSON.stringify(calls)), [{ action: 'set', id: s1, permMode: 'plan' }]);
+  assert.equal(h.waitPicks.size, 0);
+});
+
+test('选过的执行机账号不再报来：按钮写明不可用、不发送、不换成默认号；重选后才发', async () => {
+  const sent = [], ready = { executors: [{ id: 'claude', available: true }] };
+  const list = [{ id: 'local', supported: true, online: true }, { id: 'node:exec-la', supported: true, online: true }];
+  const h = code((k, body) => { if (k === 'envs') return { list }; if (k.startsWith('caps')) return ready; if (k === 'session' && body) { sent.push(body); return { id: s1 }; } });
+  h.run('FL.nodes = [{ name: "exec-la", online: true, projects: [{ id: "demo", label: "验收", path: "/srv/demo" }], executors: [{ id: "claude", accounts: [{ slot: "default" }] }] }]');
+  Object.assign(h.CM, { envs: { list }, caps: ready, capsEnv: 'node:exec-la', env: 'node:exec-la', dir: '/srv/demo', exec: 'claude', id: '', sess: null, acct: { 'node:exec-la|claude': '2' } });
+  for (const id of ['cm-pk-env', 'cm-pk-model', 'cm-pk-perm', 'cm-send', 'cm-stop', 'cm-queue', 'cm-imgs']) h.add(id);
+  const hint = h.add('cm-hint'), btn = h.add('cm-pk-acct'), pkm = h.add('cm-pkm', { offsetWidth: 260, offsetHeight: 160, scrollHeight: 160 });
+  btn.dataset.v = 'acct'; btn.getBoundingClientRect = () => ({ left: 10, top: 10, bottom: 20, width: 120 });
+  const input = h.add('cm-input', { dispatchEvent() {} });
+  h.paintPicks();
+  assert.equal(btn.hidden, false, '只剩一个号也要露出来'); assert.match(btn.innerHTML, /账号 2不可用/);
+  h.syncDraft(); input.value = '看一下'; await h.send(); await pause();
+  assert.equal(sent.length, 0); assert.equal(input.value, '看一下');
+  assert.match(hint.textContent + h.notices.map((n) => n[0]).join(), /账号 2在 .*用不了，没有发送/);
+  assert.match(pkm.innerHTML, /账号 2现在用不了/);
+  h.pick('acct', 'default'); await h.send(); await pause();
+  assert.equal(sent.find((b) => b.action === 'send')?.executor, 'claude'); assert.equal(sent.find((b) => b.action === 'send').slot, undefined);
+  // 那台机器一时没报账号：不当成默认号
+  h.run('FL.nodes[0].executors = []'); h.CM.acct = { 'node:exec-la|claude': '2' };
+  assert.equal(h.acctPicked('node:exec-la', 'claude'), '2');
+});
+
+test('等执行机接回来的会话：不给编辑和退回，免得那边的结果丢掉', () => {
+  const h = code(() => {}), msgs = [{ role: 'user', n: 1, turnN: 1, text: '跑一下' }], base = { msgs, turns: [{ n: 1 }], env: 'node:exec-la', node: 'exec-la' };
+  editor(h, s1); h.CM.sess = detail(s1, base);
+  assert.match(h.streamHtml(h.CM.sess), /data-cm="(?:rewind|edit)/); assert.equal(h.checkRevision(h.CM.sess)(), true);
+  h.CM.sess = detail(s1, { ...base, status: 'disconnected', relink: true });
+  assert.doesNotMatch(h.streamHtml(h.CM.sess), /data-cm="(?:rewind|edit)/);
+  assert.equal(h.checkRevision(h.CM.sess)(), false); assert.match(h.notices.at(-1)[0], /还没接回来.*丢掉它的结果/);
+});
+
+test('语音说一句时切走了：旧草稿写回原会话，不盖掉现在的输入框；没切走就接上新打的字', async () => {
+  for (const move of [true, false]) {
+    const wait = deferred(), h = code((k, b) => (b?.action === 'send' ? wait.promise : k.startsWith('session?') ? detail(k.includes(s2) ? s2 : s1) : undefined));
+    const t = editor(h, s1, '写了一半'); h.ux.draftPut('code:' + s1, '写了一半');
+    const p = h.voiceSend('说的这句'); await pause();
+    if (move) { h.changeSession(s2); h.CM.sess = detail(s2); }
+    t.value = '新打的字'; h.ux.draftPut(h.dk(), '新打的字');
+    wait.resolve({ id: s1 }); await p;
+    assert.equal(t.value, move ? '新打的字' : '写了一半\n新打的字');
+    assert.equal(h.ux.draftGet('code:' + s1), move ? '写了一半' : '写了一半\n新打的字');
+  }
+});
+
+test('执行机的模型清单按那台机器取，不拿本机的顶', async () => {
+  const asked = [], h = code(() => {}, { modelList: async (id, o) => { asked.push([id, o.node]); return [{ id: 'm' }]; } });
+  h.CM.env = 'node:exec-la'; await h.loadModels('codex');
+  h.CM.models = {}; h.CM.env = 'local'; await h.loadModels('codex');
+  assert.deepEqual(asked, [['codex', 'exec-la'], ['codex', '']]);
+});
+
+test('改到一半的消息按会话和消息记着：重画、切走再回来都写回，点取消才清', () => {
+  const h = code(); editable(h); h.CM.editN = 1;
+  const ta = h.add('cm-edit', { value: '原话' });
+  h.events.input.forEach((fn) => fn({ target: { id: 'cm-edit', value: '改到一半', closest: () => null } }));
+  h.paintPad(); assert.equal(ta.value, '改到一半');
+  h.CM.editN = 2; ta.value = '另一条'; h.paintPad(); assert.equal(ta.value, '另一条', '别的消息不串');
+  assert.deepEqual([...h.editDrafts.keys()], [s1 + ':1']);
+});
+test('选择题选到一半重画：选过的和自己写的都还在，答过的不写到下一道题', () => {
+  const h = code(); editable(h); h.CM.sess.pendingQuestion = { qid: 'q1', questions: [] };
+  const make = () => [{ type: 'radio', checked: false }, { type: 'radio', checked: false }, { type: 'text', value: '' }];
+  let inputs = make(), form = { querySelectorAll: () => inputs };
+  h.add('cm-request', { querySelector: () => form });
+  h.paintPad();
+  inputs[1].checked = true; inputs[2].value = '自己写';
+  h.events.input.forEach((fn) => fn({ target: { id: '', closest: (s) => (s === 'form.cm-ask' ? form : null) } }));
+  inputs = make(); form = { querySelectorAll: () => inputs }; h.paintPad();
+  assert.deepEqual([inputs[0].checked, inputs[1].checked, inputs[2].value], [false, true, '自己写']);
+  h.CM.sess.pendingQuestion.qid = 'q2'; inputs = make(); form = { querySelectorAll: () => inputs }; h.paintPad();
+  assert.equal(inputs[1].checked, false);
+});
+test('会话读不到时点按钮要说明，不能没反应；停止照常能点', async () => {
+  const posts = [], h = code((k, b) => { if (b) { posts.push(b.action); return { ok: true }; } if (k.startsWith('session?')) return detail(s1); });
+  editable(h); h.CM.err = '断开';
+  assert.equal(await h.act({ action: 'skip-snap' }), null);
+  assert.match(h.notices.at(-1)[0], /现在读不到/); assert.deepEqual(posts, []);
+  await h.act({ action: 'stop' }); assert.deepEqual(posts, ['stop']);
 });

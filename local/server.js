@@ -371,7 +371,7 @@ async function refreshVpsNodes() {
 }
 if (vpsHosts) setInterval(refreshVpsNodes, 10000).unref();
 // 账号出口：本机节点的号 → Clash 端口做建议分配；真账密只在本进程里现取（local/vps-exits.js）
-const vpsExits = vpsHosts && require('./vps-exits.js').exits({ runOn: vpsHosts.exec, localConfig: () => require('./node-config.js').read(STATE_DIR) });
+const vpsExits = vpsHosts && require('./vps-exits.js').exits({ runOn: vpsHosts.exec, openLogin: vpsHosts.openLogin, localConfig: () => require('./node-config.js').read(STATE_DIR) });
 // 回环「连接 GitHub」：令牌只在本进程里，不给页面、控制面、节点和执行者（docs/acceptance/loop-github-connect.md）
 const github = features.githubConnect && (() => {
   const settings = require('./node-config.js');
@@ -873,6 +873,7 @@ async function handle(req, res, u, uploadTimer) {
         if (b.action === 'toggle') return json(res, 200, { list: vpsHosts.toggle(b.name, b.on === true) });
         if (b.action === 'update') return json(res, 200, await vpsHosts.update(b.name));
         if (b.action === 'remove') return json(res, 200, await vpsHosts.remove(b.name, { wipe: b.wipe === true }));
+        if (b.action === 'login') return json(res, 200, await vpsExits.login(b.name, b.executor, b.slot));
         if (b.action === 'exits-get') return json(res, 200, await vpsExits.get(b.name));
         if (b.action === 'exits-import') return json(res, 200, vpsExits.importClash());
         if (b.action === 'exits-test') return json(res, 200, await vpsExits.test(b.name, b.assign));

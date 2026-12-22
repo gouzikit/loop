@@ -8,7 +8,7 @@ function page() {
     FL: { st: { localExec: false }, nodes: [{ name: 'local-pc' }, { name: '另一台' }] },
     LPT: { mode: 'tools', page() {} },
   });
-  const p = h.load('tools', 'TL, act, paint, load, rows, syncMachine, curNode, postAck, quickSync');
+  const p = h.load('tools', 'TL, act, paint, load, rows, syncMachine, curNode, postAck, quickSync, loadV2');
   p.TL.cat = [];
   return { ...h, ...p, select(name) { p.act({ dataset: { tl: 'node', v: name } }); } };
 }
@@ -103,4 +103,22 @@ test('搜索框输入法组字中不改搜索词不重画，选完字（composit
   box.value = '你a';
   for (const f of h.events.input) f({ target: box, isComposing: false });
   assert.equal(h.TL.q, '你a', '普通输入照常');
+});
+
+test('工具页重画：键盘焦点回到点过的那颗；搜索框正在组字时先不画', () => {
+  const h = page(); h.syncMachine(); h.TL.data = table(h.curNode());
+  let focused = '', writes = 0;
+  const btn = { dataset: { tl: 'kind', v: 'skill' } }, again = { dataset: { tl: 'kind', v: 'skill' }, focus: () => { focused = 'skill'; } };
+  const el = { firstChild: {}, set innerHTML(v) { writes++; }, get innerHTML() { return ''; }, contains: (x) => x === btn, querySelectorAll: () => [{ dataset: { tl: 'kind', v: 'mcp' }, focus: () => { focused = 'mcp'; } }, again] };
+  h.ctx.document.activeElement = btn; h.TL.html = ''; h.paint(el);
+  assert.equal(writes, 1); assert.equal(focused, 'skill');
+  h.ctx.document.activeElement = { id: 'lptl-q', dataset: {} }; h.TL.composing = true; h.TL.html = ''; h.paint(el);
+  assert.equal(writes, 1);
+});
+
+test('换分类先清掉上一类的卡片，读失败时不把旧卡片留在新分类下', async () => {
+  const h = page(); h.TL.f = { ...h.TL.f }; h.TL.items = [{ id: 'old', name: '旧的' }]; h.TL.total = 1;
+  h.ctx.vps = async () => { throw Error('断开'); };
+  await h.act({ dataset: { tl: 'cat', v: 'all' } }); await new Promise((r) => setImmediate(r));
+  assert.equal(h.TL.items.length, 0); assert.match(h.TL.catNote, /目录读不到/);
 });

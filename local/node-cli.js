@@ -5,7 +5,7 @@
 //   node local/node-cli.js executor <id> <绝对路径>   设执行者程序（codex / claude / agy / opencode；空串表示不用）
 //   node local/node-cli.js project add <编号> <仓库顶层目录> [--label 名称] [--verify 命令]... [--executors codex,claude] [--ignored 模式]... [--untracked|--no-untracked] [--deps|--no-deps]（依赖目录默认用得上才带，--deps 有就带，--no-deps 不带）
 //   node local/node-cli.js project rm <编号>
-//   node local/node-cli.js login <id> [账号槽位]       在这台上登录官方账号，走这个号自己的专属出口；槽位默认 default
+//   node local/node-cli.js login <id> [账号槽位] [--own-exit]  在这台上登录官方账号，走这个号自己的专属出口；槽位默认 default。--own-exit：没配专属出口就不登（回环的登录按钮用）
 //   node local/node-cli.js enable | disable | show | check
 // 状态目录默认 ~/.vpsc-node，可用 --dir 或 VPSC_NODE_DIR 改。改完节点程序自己会读到新配置。
 const fs = require('fs');
@@ -23,6 +23,7 @@ function parse(argv) {
     else if (a === '--no-untracked') opt.untracked = false;
     else if (a === '--deps') opt.deps = true;
     else if (a === '--no-deps') opt.deps = false;
+    else if (a === '--own-exit') opt.ownExit = true;
     else if (/^--(dir|label|executors|verify|ignored)$/.test(a)) {
       if (i + 1 >= argv.length) throw Error(a + ' 后面缺值');
       const k = a.slice(2), v = argv[++i];
@@ -71,10 +72,11 @@ async function login(dir, cfg, executor, slot, home, args, launch, ready = () =>
   } finally { await exit.close(); }
 }
 // 人在执行机终端里直接登录：写进 Code 会话和派单读的那个账号目录；先报出口 IP，出口不通就不开始
-async function slotLogin(dir, cfg, executor, slot, out, { launch = terminalLogin, probeExit = require('./slot-proxy.js').probeExitIp } = {}) {
+async function slotLogin(dir, cfg, executor, slot, out, { ownExit = false, launch = terminalLogin, probeExit = require('./slot-proxy.js').probeExitIp } = {}) {
   const { capsOf } = require('../remote/executor-caps.js'), caps = settings.ids.includes(executor) && capsOf(executor);
   if (!caps) throw Error('执行者只能是 ' + settings.ids.join(' / '));
   if (!cfg.executors[executor].bin) throw Error('这台没装 ' + executor);
+  if (ownExit && !settings.hasSlotProxy(cfg, executor, slot)) throw Error('这个号没配专属出口，没有开始登录');
   const { accountHome, safeSlot } = require('../remote/node-proto.js'), multi = caps.accounts.multiSlot;
   if (!safeSlot(slot) || !multi && slot !== 'default') throw Error('账号槽位无效');
   if (multi) fs.mkdirSync(accountHome(os.homedir(), executor, slot), { recursive: true, mode: 0o700 });
@@ -101,7 +103,7 @@ async function main(argv, out = s => process.stdout.write(s + '\n')) {
     case 'browser-login':
       return officialLogin(dir, rest[0]);
     case 'login':
-      return slotLogin(dir, cfg(), rest[0], rest[1] || 'default', out);
+      return slotLogin(dir, cfg(), rest[0], rest[1] || 'default', out, { ownExit: opt.ownExit });
     case 'join': {
       if (!rest[0]) throw Error('用法：join <登记文件 | - 读标准输入>');
       if (fs.existsSync(tokenFile)) throw Error('这台已经登记过；要换名先在窗口工作流页移除旧节点，再删 ' + tokenFile);

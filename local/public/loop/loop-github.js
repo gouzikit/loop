@@ -78,10 +78,11 @@
       ${G.err ? `<p class="lp-bug-p bad" role="alert">${esc(G.err)}</p>` : ''}
       <div class="lp-bug-a"><button type="button" class="btn primary sm" data-gh="clone" disabled>克隆并加成项目</button><span class="lp-grow"></span><button type="button" class="btn sm ghost" data-gh="close">关闭</button></div>`;
   }
+  const stageText = (c) => c.stage + (Number.isFinite(c.percent) ? ' ' + c.percent + '%' : '…');
   function cloneView(c) {
     if (c.state === 'running') {
       return `<p class="lp-bug-p">正在把 <b class="mono">${esc(c.repo)}</b> 克隆到 <span class="mono">${esc(c.target)}</span></p>
-        <p class="lp-bug-p" role="status">${esc(c.stage)}${Number.isFinite(c.percent) ? ' ' + c.percent + '%' : '…'}</p>
+        <p class="lp-bug-p" role="status" id="lp-gh-stage">${esc(stageText(c))}</p>
         ${Number.isFinite(c.percent) ? `<progress class="lp-gh-bar" max="100" value="${c.percent}"></progress>` : ''}
         <div class="lp-bug-a"><button type="button" class="btn sm ghost" data-gh="clone-cancel">取消克隆</button><span class="lp-grow"></span><button type="button" class="btn sm ghost" data-gh="close">放到后台</button></div>`;
     }
@@ -98,6 +99,11 @@
     const d = document.getElementById('lp-gh');
     if (!d || !G.open) return;
     const st = G.st;
+    // 克隆进度一秒一变：只改字和进度条，不重画（「取消克隆」上的焦点会丢）
+    const c = st?.clone, bar = d.querySelector?.('.lp-gh-bar'), stage = d.querySelector?.('#lp-gh-stage');
+    const run = !G.err && c?.state === 'running' ? [c.repo, c.target, Number.isFinite(c.percent)].join('|') : '';
+    if (run && run === d.lpRun && stage) { stage.textContent = stageText(c); if (bar) bar.value = c.percent; return; }
+    d.lpRun = run;
     let body;
     if (!st) body = G.err ? `<p class="lp-bug-p bad" role="alert">${esc(G.err)}</p><div class="lp-bug-a"><button type="button" class="btn sm" data-gh="reload">重试</button><span class="lp-grow"></span><button type="button" class="btn sm ghost" data-gh="close">关闭</button></div>`
       : '<p class="lp-bug-p" role="status">正在读取…</p>';
@@ -105,7 +111,7 @@
     else if (st.connected) body = reposView(st);
     else if (st.login && !st.login.error) body = codeView(st.login);
     else body = introView(st);
-    setHtml(d, `<h2 id="lp-gh-h">${icon}连接 GitHub</h2>${body}`);
+    setHtml(d, `<h2 id="lp-gh-h">${icon}连接 GitHub</h2>${st && G.err && (st.clone || !st.connected) ? `<p class="lp-bug-p bad" role="alert">${esc(G.err)}</p>` : ''}${body}`);
     if (document.getElementById('lp-gh-list')) paintList();
   }
 
@@ -143,7 +149,7 @@
   async function act(k, b) {
     if (k === 'close') return document.getElementById('lp-gh')?.close();
     if (k === 'reload') { G.err = ''; paint(); return load(); }
-    if (k === 'start') { await post({ action: 'login' }); paint(); return schedule(); }
+    if (k === 'start') { G.err = ''; await post({ action: 'login' }); paint(); return schedule(); }
     if (k === 'copy-open') {
       const lg = G.st?.login; if (!lg) return;
       try { await navigator.clipboard.writeText(lg.userCode); toast('验证码已复制', 'ok'); } catch { toast('复制不了：请手动抄下验证码', 'warn'); }
@@ -152,7 +158,15 @@
     }
     if (k === 'cancel-login') { await post({ action: 'login-cancel' }); return paint(); }
     if (k === 'refresh') { G.repos = null; paint(); return loadRepos(); }
-    if (k === 'pick') { G.pick = b.dataset.v; return paintList(); }
+    if (k === 'pick') {
+      // 只换选中标记：整块重画会把列表弹回顶部、丢掉焦点
+      G.pick = b.dataset.v;
+      const box = document.getElementById('lp-gh-list'), rows = [...(box?.querySelectorAll?.('[data-gh="pick"]') || [])];
+      if (!rows.some((x) => x.dataset.v === G.pick)) return paintList();
+      rows.forEach((x) => x.setAttribute('aria-checked', String(x.dataset.v === G.pick)));
+      box.lpH = listHtml();
+      return syncClone();
+    }
     if (k === 'parent') {
       const r = await call({ action: 'pick-parent' }).catch((e) => { G.err = errText(e) + '（可以先用默认的文件夹）'; return null; });
       if (r?.path) G.parent = r.path;

@@ -125,7 +125,8 @@ function toast(msg, kind = '') {
 
 // 简易对话框：fields = [{ name, label, value, type, placeholder, options }]
 // 正文 text 按纯文本显示（\n 换行）；要加粗、代码等排版才传 html，内容只能是常量或 esc 过的拼接（守卫 ask-html 查）。
-function ask(title, { text = '', html = '', fields = [], ok = '确定', cancel = '取消' } = {}) {
+// key：这个框针对的对象（如单号），草稿按它分开存；draft: false 不留草稿（框里可能填账密）
+function ask(title, { text = '', html = '', fields = [], ok = '确定', cancel = '取消', key = '', draft = true } = {}) {
   const dlg = $('#dlg');
   // close 事件有可能晚于下一次调用，同一个确认不能同时答复两件事。
   if (dlg.open || dlg.askPending) {
@@ -149,7 +150,7 @@ function ask(title, { text = '', html = '', fields = [], ok = '确定', cancel =
   dlg.returnValue = ''; // 按 Esc 关不会改 returnValue：不清掉的话上一次点过「确定」，这次 Esc 也算确定
   dlg.showModal();
   // 回环：按 Esc / 点遮罩 / 取消直接关，填了的内容留成草稿，下次打开同一个框自动填回（loop-ux.js dlgDraft）
-  if (typeof LPUX === 'object' && LPUX?.dlgDraft) LPUX.dlgDraft(dlg, 'ask:' + title, { closers: '#dlg-cancel', where: () => $('#dlg-body') });
+  if (typeof LPUX === 'object' && LPUX?.dlgDraft) LPUX.dlgDraft(dlg, draft ? 'ask:' + title + (key ? '|' + key : '') : '', { closers: '#dlg-cancel', where: () => $('#dlg-body') });
   const okBtn = $('#dlg-ok');
   const reqRadios = fields.filter((f) => f.type === 'radio' && f.required);
   const syncOk = () => { if (okBtn) okBtn.disabled = reqRadios.some((f) => !$(`[name="${f.name}"]:checked`, dlg)); };
@@ -505,7 +506,7 @@ async function stateOnce(seq) {
     if (stale()) return;
     $('#conn').className = 'conn down'; $('#conn-text').textContent = e.status === 401 ? '请从启动器重新打开窗口' : '连不上本机程序';
     if ($('#lp-boot')) return e;
-    if (S.st?.edition === 'loop') S.ready = false;
+    if (S.st?.edition === 'loop') { const was = S.ready; S.ready = false; if (was) window.lpPhone?.linkLost?.(); }
     return;
   }
   const wasReady = S.ready;
@@ -809,16 +810,18 @@ window.addEventListener('lp:acct', () => {
 // 空清单只记 30 秒：节点刚连上时反重力的模型还没探完（agy models 要二三十秒），空的记 10 分钟会让 Code 页这家一直只有「默认」，
 // 而派单页读的是节点后来报上的清单（12-15 两页对不上）。strict（Code 页）读到空的按没读到处理：显示「重试」，下次打开菜单再读。
 const MODELS_TTL = 600e3, MODELS_EMPTY_TTL = 30e3;
-async function modelList(tool, { strict = false } = {}) {
-  const c = MODELS[tool], generation = modelGeneration;
+// node：看哪台执行机的清单（不给就是默认那台），各记各的
+async function modelList(tool, { strict = false, node = '' } = {}) {
+  const key = node ? tool + '@' + node : tool;
+  const c = MODELS[key], generation = modelGeneration;
   if (c && Date.now() - c.at < (c.list.length ? MODELS_TTL : MODELS_EMPTY_TTL)) {
     if (strict && !c.list.length) throw Error('没读到模型列表');
     return c.list;
   }
   try {
-    const r = await vps('/flow/models?tool=' + tool, { timeout: 15000 });
+    const r = await vps('/flow/models?tool=' + tool + (node ? '&node=' + encodeURIComponent(node) : ''), { timeout: 15000 });
     if (!Array.isArray(r?.list) || generation !== modelGeneration) throw Error('模型清单有变化，请重新读取。');
-    MODELS[tool] = { at: Date.now(), list: r.list };
+    MODELS[key] = { at: Date.now(), list: r.list };
     if (strict && !r.list.length) throw Error('没读到模型列表');
     return r.list;
   } catch (e) {

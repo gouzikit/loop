@@ -4303,8 +4303,9 @@ const procCpu = require('./proc-cpu.js');
     }
     return list;
   }
-  async function models(tool, force) {
-    if (nodeOnly) return { list: remoteCatalog(nodes.describe(cfg.defaultNode).executors.find(e => e.id === tool), cfg.defaultNode) };
+  async function models(tool, force, node = '') {
+    const at = node && node !== 'vps' ? node : nodeOnly ? cfg.defaultNode : '';
+    if (at) return { list: remoteCatalog(nodes.describe(at).executors.find(e => e.id === tool), at) };
     if (!MODEL_SRC[tool]) throw new Error('bad tool');
     const c = modelCache[tool];
     if (c && !force && Date.now() - c.at < MODEL_TTL && c.list.length) return c;
@@ -7482,7 +7483,7 @@ const procCpu = require('./proc-cpu.js');
         const b = await body();
         return [200, await toolsCatalog.inspectGithubRepo(b.url)];
       }
-      if (p === '/flow/models' && M === 'GET') return [200, await models(q.get('tool'), q.get('force') === '1')];
+      if (p === '/flow/models' && M === 'GET') return [200, await models(q.get('tool'), q.get('force') === '1', q.get('node') || '')];
       if (p === '/flow/autopick' && M === 'GET') {
         const node = q.get('node') || (nodeOnly ? cfg.defaultNode : '');
         const cwd = q.get('cwd') ? (node && node !== 'vps' ? String(q.get('cwd')) : pickDir(q.get('cwd'))) : '';

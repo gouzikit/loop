@@ -10,7 +10,7 @@ const fs = require('fs');
 const path = require('path');
 const crypto = require('crypto');
 const vm = require('vm');
-const { EXITS_READ, EXITS_PROBE, EXITS_SAVE } = require('../remote/platform/vps-remote.js');
+const { EXITS_READ, EXITS_PROBE, EXITS_SAVE, LOGIN_CHECK } = require('../remote/platform/vps-remote.js');
 const nodeConfig = require('./node-config.js');
 
 const SLOT_RE = /^[A-Za-z0-9][\w-]{0,31}$/;
@@ -67,7 +67,7 @@ function why(r) {
 }
 const upstreamKey = (url) => { try { const u = new URL(url); return `${u.hostname}:${u.port}:${decodeURIComponent(u.username)}`; } catch { return url; } };
 
-function exits({ runOn, localConfig = () => ({}), clashFile = defaultClashFile(), now = Date.now } = {}) {
+function exits({ runOn, openLogin, localConfig = () => ({}), clashFile = defaultClashFile(), now = Date.now } = {}) {
   const verified = new Map(); // 名字 → { hash, stamp, at }
 
   async function get(name) {
@@ -153,7 +153,19 @@ function exits({ runOn, localConfig = () => ({}), clashFile = defaultClashFile()
     verified.delete(name);
     return get(name);
   }
-  return { get, importClash, test, save, DIRECT_ACK };
+  // 登录一个号：先在执行机上确认它自己的出口是通的，才开登录终端。允许过机房直连的机器也一样，这里从不直连
+  async function login(name, executor, slot) {
+    if (!nodeConfig.ids.includes(executor)) throw Error('执行者无效');
+    if (typeof slot !== 'string' || !SLOT_RE.test(slot)) throw Error('账号名无效');
+    const r = await runOn(name, LOGIN_CHECK, { input: JSON.stringify({ executor, slot }), timeout: 45000 });
+    const m = /VPSC_LOGIN(\{.*\})/.exec(r.out);
+    if (!m) throw Error('没有开始登录，执行机上查不了出口：' + why(r));
+    const exit = JSON.parse(m[1]);
+    if (exit.error) throw Error('没有开始登录：' + exit.error);
+    await openLogin(name, executor, slot);
+    return { ok: true, exit };
+  }
+  return { get, importClash, test, save, login, DIRECT_ACK };
 }
 
 module.exports = { exits, readPool, localPorts, defaultClashFile, DIRECT_ACK };

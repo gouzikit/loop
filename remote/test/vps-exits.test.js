@@ -182,3 +182,39 @@ test('执行机上真跑：预先放好只有出口的 node.json，join 补齐�
   assert.deepEqual(got.executors.claude, { 2: '192.0.2.2:2002', default: 'socks5://192.0.2.1:1000' });
   assert.deepEqual(got.executors.codex, { default: '192.0.2.3:3003' });
 });
+
+test('登录按钮：执行机上核对出口通过才开终端；没配、不通、查不了都不开', async () => {
+  const opened = [];
+  let reply = '';
+  const ex = exits({ runOn: async (name, command, opts) => { assert.deepEqual(JSON.parse(opts.input), { executor: 'claude', slot: '2' }); return reply; }, openLogin: async (...a) => { opened.push(a); } });
+  const say = (o) => { reply = { code: 0, err: '', out: 'VPSC_LOGIN' + JSON.stringify(o) + '\n' }; };
+  for (const error of ['这个号没配专属出口', '专属出口不通：超时']) {
+    say({ error });
+    await assert.rejects(ex.login('exec-a', 'claude', '2'), new RegExp('没有开始登录：' + error));
+  }
+  reply = { code: 255, err: 'Connection timed out', out: '' };
+  await assert.rejects(ex.login('exec-a', 'claude', '2'), /没有开始登录.*Connection timed out/);
+  await assert.rejects(ex.login('exec-a', 'claude', '2 x'), /账号名无效/);
+  await assert.rejects(ex.login('exec-a', 'nobody', '2'), /执行者无效/);
+  assert.deepEqual(opened, []);
+  say({ ip: '203.0.113.9', city: 'X' });
+  assert.deepEqual(await ex.login('exec-a', 'claude', '2'), { ok: true, exit: { ip: '203.0.113.9', city: 'X' } });
+  assert.deepEqual(opened, [['exec-a', 'claude', '2']]);
+});
+
+test('执行机上真跑登录前检查：允许过机房直连、配了公共代理也不放过没有专属出口的号；读回来带装没装、登没登', (t) => {
+  const remote = require('../platform/vps-remote.js');
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'vps-exits-login-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const run = runner(dir);
+  require('../platform/index.js').privateWrite(path.join(dir, 'node.json'), JSON.stringify({ name: 'exec-a', enabled: true, isolation: 'off', concurrency: 0, projects: [], executors: { ...Object.fromEntries(nodeConfig.ids.map((id) => [id, { bin: '' }])),
+    claude: { bin: process.execPath, proxy: 'http://127.0.0.1:3', slotProxies: { 2: 'http://ua:p1@127.0.0.1:1' } } } }));
+  const check = (executor, slot) => JSON.parse(/VPSC_LOGIN(\{.*\})/.exec(run(remote.LOGIN_CHECK, JSON.stringify({ executor, slot })))[1]);
+  assert.match(check('codex', 'default').error, /还没装/);
+  assert.match(check('claude', 'default').error, /没配专属出口/);
+  const dead = check('claude', '2').error;
+  assert.match(dead, /专属出口不通/); assert.doesNotMatch(dead, /ua:|p1/);
+  fs.writeFileSync(path.join(dir, 'node-status.json'), JSON.stringify({ checks: { claude: { installed: true, loggedIn: true, accounts: [{ slot: '2' }] }, opencode: { loggedIn: true } } }));
+  const got = JSON.parse(/VPSC_EXITS(\{.*\})/.exec(run(remote.EXITS_READ))[1]);
+  assert.deepEqual([got.installed.claude, got.installed.codex, got.loggedIn.claude, got.loggedIn.codex, got.loggedIn.opencode], [true, false, ['2'], [], ['default']]);
+});

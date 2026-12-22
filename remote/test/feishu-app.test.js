@@ -405,7 +405,7 @@ test('只收私聊，绑定码十分钟失效且一次性，换人必须在窗�
   }
   await f.msg('me', '做个任务');
   assert.equal(f.chats[0].text, '做个任务');
-  assert.equal(f.chats[0].model, 'claude-opus-5-5', '手机派的新对话没选过模型时用 Opus');
+  assert.equal(f.chats[0].model, 'claude-opus-5-6', '手机派的新对话没选过模型时用 Opus');
   for (let n = 0; n < 7; n++) f.flow._t.jobs().push({ id: 'j' + n, title: '工作 ' + n, executor: 'codex', status: 'running' });
   await f.msg('me', '进展'); assert.equal(f.chats.length, 1);
   for (let n = 0; n < 7; n++) assert.ok(JSON.parse(f.messages.at(-1).content).text.includes('工作 ' + n));

@@ -219,3 +219,137 @@ test('server.js 接线：本机控制面放行 /api/vps-hosts（12-21 走查发�
   assert.match(build, /if \(loop\) \{[^\n]*copyFileSync\(path\.join\(ROOT, 'tools', 'worker', 'install\.sh'\), path\.join\(STAGE, 'app', 'tools', 'worker', 'install\.sh'\)\)/);
   assert.match(fs.readFileSync(path.join(__dirname, '..', '..', 'local', 'vps-hosts.js'), 'utf8'), /installScript = path\.join\(__dirname, '\.\.', 'tools', 'worker', 'install\.sh'\)/);
 });
+
+test('账号出口：A 机没读完就换到 B 机，A 的结果不进 B 的弹窗；测、存的迟到结果也一样', async () => {
+  const h = page({ ask: async () => true });
+  const gate = {}, hold = (k) => new Promise((ok, no) => { gate[k] = { ok, no }; });
+  h.B.posts['exits-get'] = (b) => hold(b.name);
+  const cfg = (host) => ({ requireSlotProxy: true, executors: { claude: { default: host + ':1' } } });
+  const a = h.vps.exits('exec-a'); h.dlgs['lp-vps-ex'].close();
+  const b = h.vps.exits('exec-b');
+  gate['exec-b'].ok(cfg('b-host')); await b;
+  gate['exec-a'].ok(cfg('a-host')); await a;
+  assert.match(h.html(), /账号出口 · exec-b[\s\S]*现在：b-host:1/);
+  assert.doesNotMatch(h.html(), /a-host/);
+  // B 的保存还没回来就换到 A：A 的弹窗不变，但要说 B 存没存上
+  h.B.posts['exits-save'] = () => hold('save');
+  h.X.rows[0].pick = 'drop';
+  const s = h.xAct('save'); await tick();
+  h.dlgs['lp-vps-ex'].close();
+  const a2 = h.vps.exits('exec-a'); gate['exec-a'].ok(cfg('a-host')); await a2;
+  gate.save.no(Error('执行机没应答')); await s;
+  assert.match(h.html(), /账号出口 · exec-a[\s\S]*现在：a-host:1/);
+  assert.doesNotMatch(h.html(), /执行机没应答/);
+  assert.match(h.notices.at(-1)[0], /exec-b 的账号出口没保存：.*执行机没应答/);
+  assert.equal(h.X.busy, false);
+});
+
+test('弹窗关掉马上又打开：浏览器晚到的 close 事件不能把新打开的这次作废', async () => {
+  const h = page(), late = [];
+  h.B.posts['exits-get'] = async (b) => { await tick(2); return { requireSlotProxy: true, executors: { claude: { default: b.name + ':1' } } }; };
+  await h.vps.exits('exec-a');
+  const d = h.dlgs['lp-vps-ex']; d.close = function () { this.open = false; late.push(() => d.on.close.forEach((f) => f())); };
+  d.close(); const b = h.vps.exits('exec-b'); late.forEach((f) => f()); await b;
+  assert.match(h.html(), /账号出口 · exec-b[\s\S]*现在：exec-b:1/);
+});
+
+test('账号出口：手填代理一有内容「测试出口」就能点，不重画输入框', async () => {
+  const h = page();
+  h.B.posts['exits-get'] = () => ({ requireSlotProxy: true, executors: { claude: { default: 'x:1' } } });
+  h.inputs['[data-va="test"]'] = { disabled: true }; h.inputs['[data-va="save"]'] = { disabled: true };
+  await h.vps.exits('exec-a');
+  const d = h.dlgs['lp-vps-ex'];
+  h.X.rows[0].pick = 'url'; h.xPaint();
+  const before = d.innerHTML;
+  d.on.input[0]({ target: { dataset: { vxUrl: '0' }, value: 'http://127.0.0.1:1' } });
+  assert.equal(h.inputs['[data-va="test"]'].disabled, false);
+  assert.equal(h.inputs['[data-va="save"]'].disabled, true, '没测过不能存');
+  assert.equal(d.innerHTML, before);
+  assert.equal(d.on.focusout, undefined, '失焦不重画，免得吃掉点按钮的那一下');
+});
+
+test('添加 VPS：核对指纹时关掉，迟到的指纹作废；进度断网一次恢复后报错消失；回环重启过就停下不再问', async () => {
+  const h = page();
+  let ok; h.B.posts.probe = () => new Promise((r) => { ok = r; });
+  await h.vps.add();
+  const p = h.aAct('probe'); await tick();
+  h.dlgs['lp-vps'].close(); await h.vps.add();
+  ok({ fingerprint: 'SHA256:old' }); await p;
+  assert.equal(h.A.step, 'form');
+  assert.doesNotMatch(h.html(), /SHA256:old/);
+  h.B.posts.probe = () => ({ fingerprint: 'SHA256:new' });
+  h.B.posts.add = () => ({ id: 'job-9' });
+  let n = 0; h.B.posts['add-status'] = () => { if (!n++) throw Error('网络断了一下'); return { steps: [{ s: '装机 3/9' }], done: false }; };
+  await h.aAct('probe'); await h.aAct('start');
+  assert.match(h.html(), /网络断了一下/);
+  await [...h.timers.values()].pop().fn(); await tick();
+  assert.match(h.html(), /装机 3\/9/);
+  assert.doesNotMatch(h.html(), /网络断了一下/);
+  h.B.posts['add-status'] = () => { throw Error('没有这次添加的记录'); };
+  await [...h.timers.values()].pop().fn(); await tick();
+  assert.equal(h.A.job, '');
+  assert.match(h.html(), /回环重启过/);
+});
+
+test('执行机列表：刷新失败要说明，旧状态不当成最新的', async () => {
+  const h = page();
+  h.B.list = [{ name: 'exec-a', host: '203.0.113.10', port: 22, enabled: true, online: true, tunnel: { state: 'up' } }];
+  await h.vps.load();
+  assert.doesNotMatch(h.vps.panel.innerHTML, /没读到最新状态/);
+  Object.defineProperty(h.B, 'list', { get() { throw Error('控制台没应答'); }, configurable: true });
+  await h.vps.load();
+  assert.match(h.vps.panel.innerHTML, /role="alert">刚才没读到最新状态：.*控制台没应答[\s\S]*exec-a/);
+});
+
+test('加一个号：名字不合规时填的内容留着，加成功才清空', async () => {
+  const h = page();
+  h.B.list = [{ name: 'exec-a', host: '203.0.113.10', port: 22, enabled: true, online: true, tunnel: { state: 'up' } }];
+  h.B.posts['exits-get'] = () => ({ requireSlotProxy: true, executors: {} });
+  await h.vps.load(); await h.vps.exits('exec-a');
+  h.inputs['#lp-vx-slot'].value = '账号二';
+  // 真浏览器重画会换掉输入框：假元素在写 innerHTML 时清空来模拟
+  const d = h.dlgs['lp-vps-ex']; let html = d.innerHTML;
+  Object.defineProperty(d, 'innerHTML', { get: () => html, set(v) { html = v; h.inputs['#lp-vx-slot'].value = ''; h.inputs['#lp-vx-ex'].value = 'claude'; } });
+  await h.xAct('add-row');
+  assert.match(html, /只能用英文/);
+  assert.equal(h.inputs['#lp-vx-slot'].value, '账号二'); assert.equal(h.inputs['#lp-vx-ex'].value, 'codex');
+  h.inputs['#lp-vx-slot'].value = 'two'; await h.xAct('add-row');
+  assert.equal(h.X.rows.length, 1); assert.equal(h.inputs['#lp-vx-slot'].value, ''); assert.equal(h.inputs['#lp-vx-ex'].value, 'codex');
+});
+
+test('账号出口里登录：存好出口的号才有按钮；拦下时说原因；登上后自己变成已登录', async () => {
+  const h = page();
+  let cur = { requireSlotProxy: true, executors: { claude: { default: 'a:1', 2: 'b:1' }, opencode: { default: 'c:1' } }, installed: { claude: true, opencode: false }, loggedIn: { claude: ['default'] } };
+  h.B.posts['exits-get'] = () => JSON.parse(JSON.stringify(cur));
+  await h.vps.exits('exec-a'); await tick();
+  const at = (k) => h.X.rows.findIndex((r) => r.ex + '/' + r.slot === k), press = (k) => h.xAct('login', { dataset: { vxLogin: String(at(k)) } });
+  assert.match(h.html(), /已登录<\/span><button[^>]*>重新登录<\/button>/);
+  assert.match(h.html(), /没登录<\/span><button[^>]*>登录<\/button>/);
+  assert.match(h.html(), /没装 OpenCode/);
+  h.B.posts.login = () => { throw Error('没有开始登录：专属出口不通：超时'); };
+  await press('claude/2');
+  assert.match(h.html(), /role="alert">[^<]*专属出口不通/);
+  assert.equal(h.X.timer, 0);
+  h.B.posts.login = () => ({ ok: true, exit: { ip: '203.0.113.9', city: 'X', country: 'US' } });
+  await press('claude/2');
+  assert.deepEqual(h.calls.filter((c) => c[1]?.action === 'login').at(-1)[1], { action: 'login', name: 'exec-a', executor: 'claude', slot: '2' });
+  assert.match(h.html(), /出口已核对：203\.0\.113\.9 · X · US/);
+  // 等的时候别的行改了还没存：读回登录状态不能冲掉
+  h.X.rows[at('claude/default')].pick = 'drop';
+  cur = { ...cur, loggedIn: { claude: ['default', '2'] } };
+  await h.timers.get(h.X.timer).fn(); await tick();
+  assert.match(h.html(), /Claude · 2 已登录。/);
+  assert.equal(h.X.rows[at('claude/default')].pick, 'drop');
+  assert.equal(h.X.timer, 0, '登上就不再读');
+  assert.match(h.html(), /先保存出口再登录/);
+});
+
+test('添加完成但 Claude / Codex 没装上：照样算接上，把原因写出来', async () => {
+  const h = page();
+  h.B.posts.retry = () => ({ id: 'j1' });
+  h.B.posts['add-status'] = () => ({ steps: [], done: true, error: '', result: { name: 'exec-a', online: true, warning: 'Claude / Codex 没全装上：<查不到>' } });
+  await h.vps.add({ resume: 'exec-a' }); await tick();
+  assert.match(h.html(), /已接上 <b>exec-a<\/b>，节点在线/);
+  assert.match(h.html(), /role="alert">Claude \/ Codex 没全装上：&lt;查不到&gt;/);
+  assert.match(h.html(), /配置账号出口/);
+});
