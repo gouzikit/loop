@@ -633,6 +633,30 @@ function chatting(extra = {}) {
   return h;
 }
 
+test('语音：新任务页和单子页只有听写，语音模式只在主控对话；说一句直接发、草稿和附件不动；停止、换页都对得上', async () => {
+  const posts = [], mounts = []; let fail = false, chat = chatData('c1', { cwd: 'D:/work/demo', msgs: [{ n: 1, role: 'user', text: '旧的' }] });
+  const h = chatting({ vps: async (p, o) => { if (o?.body) { if (fail) throw Error('断了'); posts.push(o.body); return { id: o.body.id }; } return chat; } });
+  h.ctx.window.LPV = { mount: (slot, o) => { const m = { o, seen: [], exits: 0, vm: null }; if (o.mode) m.vm = { onSess: s => m.seen.push(s), exit: () => { m.exits++; } }; mounts.push(m); return m; } };
+  for (const kind of ['new', 'task', 'chat']) assert.match(h.composer(kind), /<span id="lp-voice" hidden><\/span>\s*<button class="lp-send"/, kind);
+  h.openNew(); assert.equal(mounts.at(-1).o.mode, undefined, '新任务不能靠说话直接派出去');
+  await h.openChat('c1');
+  const v = mounts.at(-1), { mode } = v.o;
+  assert.ok(mode && !mode.approve, '主控对话没有口头批准'); assert.equal(mode.active(), true);
+  assert.deepEqual([...v.o.hints()], ['demo']);
+  assert.equal(v.seen.at(-1).id, 'c1'); assert.equal(v.seen.at(-1).msgs.length, 1);
+  h.input.value = '写了一半'; h.C.att = ['资料.md'];
+  assert.equal(await mode.stop(), false, '没在回复时没什么可停');
+  chat = chatData('c1', { running: true, msgs: [{ n: 2, role: 'user', text: '看看进展' }] });
+  assert.equal(await mode.send('看看进展'), true);
+  assert.deepEqual({ ...posts.at(-1) }, { action: 'send', id: 'c1', text: '看看进展' });
+  assert.equal(h.input.value, '写了一半'); assert.deepEqual([...h.C.att], ['资料.md']);
+  assert.equal(v.seen.at(-1).running, true);
+  assert.equal(await mode.stop(), true); assert.deepEqual({ ...posts.at(-1) }, { action: 'stop', id: 'c1' });
+  fail = true; assert.equal(await mode.send('再说一句'), false); fail = false;
+  h.C.terminalOpen = true; const n = posts.length; assert.equal(await mode.send('终端开着'), false); assert.equal(posts.length, n);
+  h.openNew(); assert.equal(v.exits, 1, '离开对话就关麦克风'); assert.equal(mode.active(), false);
+});
+
 test('主控进度失败保留对话、重试并去重，旧回包不能倒退或误记第一轮已完成，空闲停刷', async () => {
   const old = deferred(); let result = old.promise;
   const h = chatting({ vps: async () => result });

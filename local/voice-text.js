@@ -7,6 +7,15 @@
 // 两张表合成一张「词表」：每行 { word: 写法, say: 读法, heard: [常被听成的写法] }，内置一份，用户可在听写设置里增改。
 
 const DEFAULT_WORDS = [
+  // 回环自己的词放最前：高精度识别的热词名额有限（24 个），按顺序取
+  { word: 'Codex', say: 'code X', heard: ['codex', 'codecs', 'code x', '扣带克斯', '扣得克斯', '扣的克斯', '扣德克斯'] },
+  { word: 'Claude', say: 'claude', heard: ['克劳德', '克洛德', '克劳的'] },
+  { word: 'Claude Code', say: 'claude code', heard: ['cloud code', '克劳德 code'] },
+  { word: '回环', say: '', heard: ['回还', '回寰'] },
+  { word: 'Flow', say: 'flow', heard: [] },
+  { word: '反重力', say: '', heard: ['反中立', '反重利'] },
+  { word: 'SOCKS5', say: 'socks 五', heard: ['socks 5', 'socks 五', 'sox 5', 'sox 五'] },
+  { word: 'worktree', say: 'work tree', heard: ['work tree'] },
   { word: 'npm', say: 'N P M', heard: ['mpm', 'n p m', 'NPM'] },
   { word: 'npx', say: 'N P X', heard: ['n p x'] },
   { word: 'pnpm', say: 'P N P M', heard: ['p n p m'] },
@@ -30,9 +39,18 @@ const DEFAULT_WORDS = [
   { word: 'SSH', say: 'S S H', heard: ['s s h'] },
   { word: 'HTTP', say: 'H T T P', heard: [] },
   { word: 'HTTPS', say: 'H T T P S', heard: [] },
-  { word: 'Codex', say: 'code X', heard: ['codex'] },
-  { word: 'Claude', say: 'claude', heard: [] },
   { word: 'commit', say: 'commit', heard: [] },
+  { word: 'Docker', say: 'docker', heard: ['docker'] },
+];
+
+// 光看词分不清、要看前后文才改的：cloud 可能真是「云」，只在明显说的是 Claude 时改；「code 页」「新建绘画」同理。
+// word：对应词表里的哪个词（用户删掉那个词，这条也不再改；空 = 总是生效）
+const CONTEXT = [
+  { word: 'Claude', re: /(?<![A-Za-z0-9一-鿿]*云端\s*)(?<![\w./\\-])cloud(?=\s*(?:的\s*)?(?:账号|帐号|会话|订阅|额度|余量|登录|模型|官方))/gi, to: 'Claude' },
+  { word: 'Claude', re: /((?:别用|不用|改用|使用|用|让|叫|换成|换到|切到|切换到|交给|问|问问|打开|启动)\s*)cloud(?![\w./\\-]|\s*(?:目录|文件夹|端|服务|平台|存储|[A-Za-z]))/gi, to: '$1Claude' },
+  { word: 'SOCKS5', re: /(?<![A-Za-z0-9])socket\s*[5五](?=\s*(?:的\s*)?(?:代理|节点|端口))/gi, to: 'SOCKS5' },
+  { word: '', re: /(?<![A-Za-z0-9])code(?=\s*(?:页面|页|会话))/gi, to: 'Code' },
+  { word: '', re: /(新建|新开|开|切换|打开|删掉|恢复)((?:一?个|这个|那个)?)绘画/g, to: '$1$2会话' },
 ];
 
 const WORD_MAX = 60, ROWS_MAX = 300;
@@ -75,7 +93,7 @@ const isAscii = (s) => /^[\x20-\x7e]+$/.test(s);
 // 英文写法前后不能紧挨着英文字母或数字（不把 mpmx 里的 mpm 换掉）；空格、连字符在识别结果里可有可无
 function variantRe(v) {
   const body = v.trim().split(/[\s-]+/).map(reEsc).join('[\\s-]*');
-  return isAscii(v) ? new RegExp('(?<![A-Za-z0-9])' + body + '(?![A-Za-z0-9])', 'gi') : new RegExp(body, 'g');
+  return isAscii(v) ? new RegExp('(?<![A-Za-z0-9])' + body + '(?![A-Za-z0-9])', 'gi') : new RegExp(body, 'gi');
 }
 
 // ---------------------------------------------------------------- 数字还原
@@ -155,6 +173,21 @@ function fixNumbers(text) {
 }
 
 // rows：合并后的词表；hints：当前会话里有意义的词（项目文件夹名等），只纠大小写和连接符
+// 英文词只听错一个字母（typecript、drcker）：按词表改回来。只看 6 个字母以上、首字母相同、差一处的；
+// 只是多了或少了词尾（commits / commit）不算听错，词表里本来就有的词、连着别的符号的（路径、文件名）不动
+function oneOff(a, b) {
+  if (a === b || Math.abs(a.length - b.length) > 1) return false;
+  let i = 0; while (i < a.length && a[i] === b[i]) i++;
+  if (a.slice(i + 1) === b.slice(i + 1) || a.slice(i) === b.slice(i + 1) || a.slice(i + 1) === b.slice(i)) return true;
+  return a.length === b.length && a[i] === b[i + 1] && a[i + 1] === b[i] && a.slice(i + 2) === b.slice(i + 2);
+}
+function nearWord(w, words) {
+  const t = w.toLowerCase();
+  if (t.length < 6 || words.some((x) => x.toLowerCase() === t)) return '';
+  const hit = words.filter((x) => { const y = x.toLowerCase(); return y.length >= 6 && y[0] === t[0] && !y.startsWith(t) && !t.startsWith(y) && oneOff(t, y); });
+  return hit.length === 1 ? hit[0] : '';
+}
+
 function fixHeard(text, rows, hints = []) {
   let t = String(text || '');
   const pairs = [];
@@ -169,10 +202,61 @@ function fixHeard(text, rows, hints = []) {
   for (const [v, w] of pairs) {
     t = t.replace(variantRe(v), () => { marks.push(w); return '\u0000' + (marks.length - 1) + '\u0001'; });
   }
+  const known = [...new Set([...rows.map((r) => r.word), ...hints.map((h) => clean(h))])].filter((w) => /^[A-Za-z]+$/.test(w));
+  t = t.replace(/(?<![\w./\\@:-])[A-Za-z]{6,}(?![\w/\\@:-]|\.\w)/g, (w) => nearWord(w, known) || w);
+  for (const c of CONTEXT) if (!c.word || rows.some((r) => r.word === c.word)) t = t.replace(c.re, c.to);
   t = fixNumbers(t); // 换好的词已是占位符，词表里写成中文数字的词不会被转
   t = t.replace(/\u0000(\d+)\u0001/g, (_, i) => marks[Number(i)]);
   // 中文和英文词、数字之间补个空格，读起来清楚（识别结果常常粘在一起：把readme里 → 把 README 里，第320行 → 第 320 行）
   return t.replace(/([一-鿿])([A-Za-z][\w.+-]*)/g, '$1 $2').replace(/([一-鿿])(\d)/g, '$1 $2').replace(/([A-Za-z0-9%])([一-鿿])/g, '$1 $2');
+}
+
+// ---------------------------------------------------------------- 按停顿校正标点
+// 标点模型只看字、不听声音，会断成「跑一遍，全量测试」「先告诉我是哪一条，没过」。识别结果带每个字的时间，
+// 真正停顿的地方更可信：模型的逗号落在没停顿处、而附近就有一处停顿没标点 → 挪过去；停得久又没标点 → 补一个逗号；
+// 这个人每句之间都有停顿、偏偏这个逗号处没停 → 去掉（合起来不超过 16 个字才去）。
+// 说得一气呵成（附近没有停顿）时听模型的；问号、句号不动。时间对不上字就原样返回。
+const GAP_LONG = 0.55, GAP_NONE = 0.35, MOVE_MAX = 10, CLAUSE_MIN = 3, JOIN_MAX = 16;
+const PUNCT = /[，。！？、；：,.!?;:]/;
+function pausePunct(marked, tokens, times) {
+  const text = String(marked || '');
+  if (!Array.isArray(tokens) || !times || tokens.length < 2 || times.length < tokens.length) return text;
+  const chars = [], gap = [], word = []; // 去掉空格、标点后的每个字；gap[i]：第 i 个字前面停了多久
+  tokens.forEach((tok, k) => {
+    [...String(tok)].filter((c) => !/\s/.test(c) && !PUNCT.test(c)).forEach((c, j) => { chars.push(c); gap.push(j || !k ? 0 : times[k] - times[k - 1]); });
+  });
+  const out = [], mark = []; // out[i]：第 i 个字连同前面的空格；mark[i]：第 i 个字前面的标点
+  let lead = '', m = '', tail = '';
+  for (const c of text) {
+    if (/\s/.test(c)) lead += c;
+    else if (PUNCT.test(c) && !(/[.:]/.test(c) && /[A-Za-z0-9]$/.test(out[out.length - 1] || ''))) { m += c; lead = ''; }
+    else { word.push(c); out.push(lead + c); mark.push(m); lead = ''; m = ''; }
+  }
+  tail = m;
+  if (word.join('') !== chars.join('')) return text;
+  const n = out.length, latin = (i) => /[A-Za-z0-9]/.test(chars[i] || '');
+  // 英文词本身念得长，它后面的间隔不能当停顿，听模型的；「的」「了」这类字前面不断句
+  const pause = (i) => i > 0 && i < n && gap[i] >= GAP_LONG && !latin(i - 1) && !/[的了吗呢吧啊]/.test(chars[i]);
+  const room = (i, skip = -1) => { // 前后两截都不能太短，免得断出一两个字
+    for (let k = 1; k < CLAUSE_MIN; k++) if (i - k <= 0 || i + k >= n || (mark[i - k] && i - k !== skip) || (mark[i + k] && i + k !== skip)) return false;
+    return true;
+  };
+  for (let i = 1; i < n; i++) {
+    if (mark[i] !== '，' || gap[i] >= GAP_NONE) continue;
+    for (let d = 1; d <= MOVE_MAX; d++) {
+      const to = [i - d, i + d].find((x) => pause(x) && !mark[x] && !mark.slice(Math.min(i, x) + 1, Math.max(i, x)).some(Boolean) && room(x, i));
+      if (to) { mark[to] = '，'; mark[i] = ''; break; }
+    }
+  }
+  for (let i = 1; i < n; i++) if (!mark[i] && pause(i) && room(i)) mark[i] = '，';
+  if (mark.filter((x, i) => x && pause(i)).length >= 2) for (let i = 1; i < n; i++) {
+    if (mark[i] !== '，' || gap[i] >= GAP_NONE) continue;
+    let a = i - 1, b = i + 1;
+    while (a > 0 && !mark[a]) a--;
+    while (b < n && !mark[b]) b++;
+    if (b - a <= JOIN_MAX) mark[i] = '';
+  }
+  return out.map((c, i) => mark[i] + (mark[i] ? c.trimStart() : c)).join('') + tail;
 }
 
 // ---------------------------------------------------------------- 朗读规范化
@@ -207,4 +291,4 @@ function readable(text, rows, lexicon = null) {
   return t.replace(/[ \t]{2,}/g, ' ').replace(/\s+([，。！？；：,.!?;:])/g, '$1').trim();
 }
 
-module.exports = { DEFAULT_WORDS, normalizeRows, mergeRows, diffRows, fixHeard, fixNumbers, readable };
+module.exports = { DEFAULT_WORDS, normalizeRows, mergeRows, diffRows, fixHeard, fixNumbers, pausePunct, readable };

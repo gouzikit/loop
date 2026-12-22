@@ -77,12 +77,28 @@ test('朗读流的帧可以被网络从任意位置切开', () => {
   assert.deepEqual(got, [[44100, [1, -2, 3]], [22050, [7]]]);
 });
 
-test('插到光标处：替换选中部分，和英文数字相邻时补空格；降采样到 16k', () => {
+test('降到 16k：先滤掉 8 kHz 以上（不折回来变杂音），说话的频段不变；一块块来不丢采样、和整段一次的结果一样', () => {
+  const { V } = page();
+  const tone = (hz, rate, n) => Float32Array.from({ length: n }, (_, i) => 0.5 * Math.sin(2 * Math.PI * hz * i / rate));
+  const amp = (a) => { const m = plain([...a]).slice(200, -200); return Math.sqrt(m.reduce((s, x) => s + x * x, 0) / m.length) * Math.SQRT2 / 32767; };
+  for (const rate of [48000, 44100]) {
+    assert.ok(Math.abs(amp(V.resampler(rate)(tone(1000, rate, rate))) - 0.5) < 0.01, rate + '：1 kHz 原样');
+    assert.ok(amp(V.resampler(rate)(tone(5000, rate, rate))) > 0.48, rate + '：5 kHz 还在');
+    assert.ok(amp(V.resampler(rate)(tone(11000, rate, rate))) < 0.005, rate + '：11 kHz 滤掉，不折成 5 kHz');
+    const x = tone(700, rate, rate), whole = [...V.resampler(rate)(x)], part = [], step = V.resampler(rate);
+    for (let i = 0; i < x.length; i += 2048) part.push(...step(x.subarray(i, i + 2048)));
+    assert.equal(part.length, whole.length);
+    assert.ok(whole.every((v, i) => Math.abs(v - part[i]) <= 1), rate + '：分块和整段一样');
+    assert.ok(Math.abs(part.length - 16000) <= 20, '1 秒还是 1 秒：' + part.length);
+  }
+  const same = V.resampler(16000)(tone(1000, 16000, 16000));
+  assert.ok(Math.abs(amp(same) - 0.5) < 0.01, '本来就是 16k 也能用');
+});
+
+test('插到光标处：替换选中部分，和英文数字相邻时补空格', () => {
   const { V } = page();
   assert.deepEqual(plain(V.insertAt('跑一下test', 3, 3, 'npm')), { value: '跑一下npm test', caret: 7 });
   assert.deepEqual(plain(V.insertAt('abc XXX def', 4, 7, '你好')), { value: 'abc 你好 def', caret: 6 });
-  assert.equal(V.downsample(new Float32Array(4800).fill(0.5), 48000).length, 1600);
-  assert.equal(V.downsample(new Float32Array(4800).fill(0.5), 48000)[10], Math.round(0.5 * 32767));
 });
 
 test('听写：开始录音、再点结束后识别并插到光标处；取消则丢弃不识别', async () => {
@@ -127,8 +143,8 @@ test('听写：还没下载识别模型时打开设置提示下载，不开麦�
 });
 
 test('语音模式：断出一句就发给执行者，回复做完念正文，念完接着听；朗读时开口就打断', async () => {
-  let listenQ = [];
-  const { V } = page({ routes: { state: () => READY, warm: () => ({ ok: true }), listen: (p) => (p.includes('end=1') ? { speech: false, texts: [] } : listenQ.shift() || { speech: false, texts: [] }) } });
+  let listenQ = [], heard = '';
+  const { V } = page({ routes: { peek: () => ({ text: heard }), state: () => READY, warm: () => ({ ok: true }), listen: (p) => (p.includes('end=1') ? { speech: false, texts: [] } : listenQ.shift() || { speech: false, texts: [] }) } });
   const mics = fakeMic(V);
   const spoken = [];
   let finishSpeak, stopped = 0;
@@ -163,11 +179,9 @@ test('语音模式：断出一句就发给执行者，回复做完念正文，�
   await until(() => spoken.length === 2);
   assert.equal(spoken[1], '测试都过了。');
   assert.equal(m.state, 'speaking');
-  // 朗读时连着两块有人声 → 停掉朗读，回到听
-  listenQ.push({ speech: true, texts: [] }, { speech: true, texts: [] });
-  mics[0].sink(new Int16Array(4000));
-  await until(() => listenQ.length === 1);
-  mics[0].sink(new Int16Array(4000));
+  // 朗读时连着听到别的话 → 停掉朗读，回到听
+  heard = '先别发布';
+  for (let i = 0; i < 4; i++) { const n = listenQ.push({ speech: true, texts: [] }); mics[0].sink(new Int16Array(4000)); await until(() => listenQ.length < n); }
   await until(() => m.state === 'listening');
   assert.equal(stopped, 1);
   // 结束语音模式：关麦克风
@@ -198,7 +212,7 @@ test('语音模式：念完不自动听（设置关掉）就退出；本机朗�
 test('页面接线：Code 页挂听写 + 语音模式、会话刷新通知语音模式；Flow 对话框换成同一套，旧按钮只做兜底', () => {
   const code = fs.readFileSync(path.join(PUB, 'loop/loop-code.js'), 'utf8');
   assert.match(code, /<span id="cm-voice" hidden><\/span>/);
-  assert.match(code, /window\.LPV\?\.mount\(\$id\('cm-voice'\), \{[\s\S]*?mode: \{ send: voiceSend, sess: S0, active: onCode \}/);
+  assert.match(code, /window\.LPV\?\.mount\(\$id\('cm-voice'\), \{[\s\S]*?mode: \{ send: voiceSend, stop: voiceStop, add: voiceAdd, approve: voiceApprove, sess: S0, active: onCode \}/);
   assert.match(code, /CM\.sess = d; CM\.err = '';\s*CM\.voice\?\.vm\?\.onSess\(d\);/);
   const flow = fs.readFileSync(path.join(PUB, 'flow.js'), 'utf8');
   assert.match(flow, /window\.LPV && window\.LPV\.mount\(\$\('#fc-voice'\), \{ input: \(\) => \$\('#fc-text'\), onSync:/);

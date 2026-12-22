@@ -535,6 +535,7 @@ async function waitStartup(promise, signal) {
 }
 
 function createCodeDriver({
+  intoWaitMs = 20e3, // 结果出来时还有没回执的补充，最多再等这么久
   HOME = os.homedir(),
   CONF_DIR = '',
   bins = {},
@@ -954,7 +955,8 @@ function createCodeDriver({
             version = /\b(\d+\.\d+\.\d+(?:[-+][\w.]+)?)\b/.exec(vOut)?.[1] || '';
           } catch { /* --version 不可用时忽略 */ }
         }
-        info = { supportsAuto, supportsPromptTool, supportsSettings, ...(version && { version }), probed: true };
+        const supportsInto = /--replay-user-messages\b/.test(out); // 一轮中途能再送话进去，而且有回执
+        info = { supportsAuto, supportsPromptTool, supportsSettings, supportsInto, ...(version && { version }), probed: true };
       } else if (driver.protocol === 'codex-app-server') {
         info = { appServer: true, probed: true };
       } else if (driver.protocol === 'acp') {
@@ -1472,6 +1474,8 @@ function createCodeDriver({
       },
     };
 
+    // 这一轮中途能不能再送话进去。命令和 @ 引用照旧走原来的输入方式，免得解析不一样
+    const into = Boolean((probeExecutorCli(executor, bin) || {}).supportsInto) && !/^\s*\/|@/.test(promptText);
     const runOnce = (resumeSid, allowFallback) => new Promise((resolve) => {
       const env = buildExecutorEnv(executor, slot, permSocket ? {
         VPSC_CODE_PERM_URL: cbUrl,
@@ -1487,7 +1491,8 @@ function createCodeDriver({
         '--mcp-config', mcpConfigArg,
         '--permission-prompt-tool', 'mcp__vpsc_perm__approve',
       ];
-      if (turnImages.length) cliArgs.push('--input-format', 'stream-json');
+      if (turnImages.length || into) cliArgs.push('--input-format', 'stream-json');
+      if (into) cliArgs.push('--replay-user-messages');
       if (hook?.settingsFile) cliArgs.push('--settings', hook.settingsFile);
       if (toolsProbe?.ok && Array.isArray(toolsProbe.tools) && toolsProbe.tools.length) {
         cliArgs.push('--tools', toolsProbe.tools.join(','));
@@ -1532,13 +1537,29 @@ function createCodeDriver({
       }
       if (p.stdin) {
         p.stdin.on('error', () => { /* 子进程可能提前关闭 stdin */ });
-        p.stdin.end(turnImages.length
+        const first = turnImages.length || into
           ? JSON.stringify({ type: 'user', message: { role: 'user', content: [
             { type: 'text', text: promptText },
             ...turnImages.map((im) => ({ type: 'image', source: { type: 'base64', media_type: im.mime, data: im.data } })),
           ] } }) + '\n'
-          : promptText);
+          : promptText;
+        if (into) p.stdin.write(first); else p.stdin.end(first);
       }
+      // 中途补充：写进去后等执行者把这句原样回放，才算收到。这一轮出了结果、又没有还没回执的，就关掉输入让它退出
+      const waiting = [];
+      let inputOpen = Boolean(into && p.stdin), inputTimer = null;
+      const closeInput = () => {
+        clearTimeout(inputTimer);
+        if (!inputOpen) return;
+        inputOpen = false; run.addInput = null;
+        try { p.stdin.end(); } catch { /* 已经退了 */ }
+      };
+      if (inputOpen) run.addInput = (text, ack) => {
+        if (!inputOpen || run.stopped) return false;
+        waiting.push({ text, ack });
+        p.stdin.write(JSON.stringify({ type: 'user', message: { role: 'user', content: [{ type: 'text', text }] } }) + '\n');
+        return true;
+      };
 
       const onLine = (line) => {
         try {
@@ -1547,6 +1568,17 @@ function createCodeDriver({
           if (!e || typeof e !== 'object') return;
           if (typeof e.session_id === 'string' && e.session_id) {
             onSid?.(e.session_id);
+          }
+          if (into && e.type === 'user' && e.isReplay) {
+            const c = e.message?.content, said = typeof c === 'string' ? c : (Array.isArray(c) ? c : []).map((x) => x?.text || '').join('');
+            const i = waiting.findIndex((w) => w.text === said);
+            if (i >= 0) waiting.splice(i, 1)[0].ack?.();
+            return;
+          }
+          if (into && e.type === 'result') {
+            // 刚好在收尾时送进去的那句，它会接着做一轮再给一次结果；等不到回执就不等了
+            if (waiting.length && !e.is_error && !run.stopped) { clearTimeout(inputTimer); inputTimer = setTimeout(closeInput, intoWaitMs); }
+            else closeInput();
           }
           if (e.type === 'system' && e.subtype === 'init') {
             execCwd = e.cwd ? String(e.cwd) : cwd;
@@ -1688,8 +1720,10 @@ function createCodeDriver({
               if (first) onContext?.({ ctxMax: Number(first.contextWindow) });
             }
             if (Number.isFinite(e.total_cost_usd)) {
-              cost += Number(e.total_cost_usd);
-              onCost?.(Number(e.total_cost_usd));
+              // 输入一直开着时，花费是从头累计的：第二次结果只加多出来的
+              const add = into ? Math.max(0, Number(e.total_cost_usd) - cost) : Number(e.total_cost_usd);
+              cost += add;
+              onCost?.(add);
             }
             if (e.usage && usage?.addTokens) tok = usage.addTokens(tok, e);
             else if (e.usage) {
@@ -1739,6 +1773,7 @@ function createCodeDriver({
         if (finished) return;
         finished = true;
         flush();
+        clearTimeout(inputTimer); inputOpen = false; run.addInput = null;
         stderrText += stderrDecoder.end();
         const failed = !run.stopped && (isErr || (Boolean(code) && !gotText));
         const combinedErr = errText || stderrText;
@@ -2560,6 +2595,10 @@ function createCodeDriver({
               } else {
                 turnDoneResolve(params);
               }
+            } else if (method === 'error' && params?.willRetry === true) {
+              // 断线了它会自己重连，这一轮还在；没说完的半句话重连后会从头再说。真连不上时会再发一条不重试的
+              textBuf = '';
+              onActivity?.('thinking', ('连接断了，正在重连 ' + (/\d+\/\d+/.exec(params.error?.message || '') || [''])[0]).trim());
             } else if (method === 'error' || method === 'turn/failed') {
               turnDoneReject(Error(params?.error?.message || params?.message || 'Codex 执行失败'));
             }
@@ -2691,6 +2730,12 @@ function createCodeDriver({
         sandboxPolicy: { type: permCap.sandboxPolicyType || (permCap.sandbox === 'read-only' ? 'readOnly' : 'workspaceWrite') },
       });
       run.turnId = startRes?.turn?.id || startRes?.turnId || '';
+      // 中途补充：Codex 收下就回成功；旧版没有这个接口、或这一轮刚好结束会报错，那句就留在待发里
+      if (run.turnId) run.addInput = (text, ack) => {
+        if (run.stopped) return false;
+        client.request('turn/steer', { threadId: tid, expectedTurnId: run.turnId, input: [{ type: 'text', text }] }).then(() => ack?.(), () => { /* 留在待发，下一轮发 */ });
+        return true;
+      };
       if (run.stopped) return { ok: false, failed: false, cost: 0, tok: null, errText: '', ...(contextLost && { contextLost }) };
       await turnDone;
       flushBuf();
@@ -2702,6 +2747,7 @@ function createCodeDriver({
       if (failed) onSys?.(errText, { err: true });
       return { ok: false, failed, cost: 0, tok, errText, ...(contextLost && { contextLost }) };
     } finally {
+      run.addInput = null;
       if (client) await client.close().catch(() => { /* 已关闭 */ });
     }
   }

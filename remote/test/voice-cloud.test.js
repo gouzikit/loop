@@ -174,6 +174,11 @@ test('云端失败回落本机并提示；服务商回显的 Key 在提示和日
   const l = await r.json();
   assert.deepEqual(l.texts, ['本机听到的']);
   assert.match(l.note, /改用本机识别/);
+  // 执行者干活时听到的声音（local=1）：选了云端也不发出去，只在本机识别
+  const before = v.seen.length;
+  r = await h.post('listen?sid=abcdef2&end=1&local=1', null, pcm(1600));
+  assert.deepEqual(await r.json(), { speech: true, texts: ['本机听到的'] });
+  assert.equal(v.seen.length, before);
   // 服务商出错、回的不是 JSON 也回落
   v.on(() => [500, 'not json']);
   r = await h.post('recognize', null, pcm());
@@ -223,7 +228,7 @@ test('接口地址：只收 https，http 只许本机回环；不许带账号密
   r = await h.post('settings', { cloud: { openai: { model: 'a b' } } });
   assert.equal(r.status, 400);
   r = await h.post('settings', { asr: 'nope' });
-  assert.equal((await r.json()).settings.asr, 'local', '不认识的引擎不改');
+  assert.equal((await r.json()).settings.asr, 'auto', '不认识的引擎不改');
   r = await h.post('settings', { cloud: { openai: { base: 'https://api.groq.com/openai/v1', model: 'whisper-large-v3-turbo' } } });
   const st = await r.json();
   assert.equal(st.cloud.openai.base, 'https://api.groq.com/openai/v1');

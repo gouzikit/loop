@@ -204,6 +204,36 @@
     } else {
       sec.innerHTML = `<div class="lp-wf closed"><div class="lp-conv"><div class="lp-pad lp-newpad"><div class="lp-col lp-newcol" id="lp-col"></div></div>${composer('new')}</div></div>`;
     }
+    mountVoice();
+  }
+  // 语音：三种页面都能听写（文字插到光标处，不自动发）。语音模式只给主控对话：派新单、对一单提要求会花额度、改文件，要自己点发送
+  let voice = null;
+  function mountVoice() {
+    voice?.vm?.exit();
+    voice = window.LPV?.mount($id('lp-voice'), {
+      input: () => $id('lp-input'),
+      hints: () => { const d = String(T.mode === 'chat' ? C.cwd : $id('lp-c-proj')?.value || '').replace(/[\\/]+$/, ''); return d ? [d.split(/[\\/]/).pop()] : []; },
+      bar: () => $id('lp-voice')?.closest('.lp-composer'),
+      ...(T.mode === 'chat' && { mode: { send: chatSay, stop: chatHush, sess: chatSess, active: () => T.mode === 'chat' && onChat(C.id) } }),
+    }) || null;
+  }
+  // 语音模式看的会话状态。主控对话里没有批准卡；派出去的单要「批准并合并」一律在屏幕上点
+  const chatSess = () => (C.id ? { id: C.id, running: C.running, msgs: C.msgs, queue: C.queue, queueHold: C.hold } : null);
+  // 说完一句直接发，输入框里的草稿和附件不动；它还在回就排进草稿箱，说完自动发
+  async function chatSay(text) {
+    const id = C.id;
+    if (!onChat(id) || !C.loaded || C.err || C.terminalOpen || text.length > 20000) return false;
+    try { const r = await vps('/flow/chat', { method: 'POST', body: { action: 'send', id, text } }); if (r?.id !== id) return false; }
+    catch (e) { toast('没发出去：' + friendlyErr(e), 'err'); return false; }
+    if (onChat(id)) await chatLoad();
+    return true;
+  }
+  async function chatHush() {
+    const id = C.id;
+    if (!onChat(id) || !C.running) return false;
+    try { await vps('/flow/chat', { method: 'POST', body: { action: 'stop', id } }); } catch (e) { toast(friendlyErr(e), 'err'); return false; }
+    if (onChat(id)) await chatLoad();
+    return true;
   }
   // 第 2 批 · B2：拖文件遮罩的两句话。拖进窗口时露「拖到这里…」（虚线）；拖到输入框上换成「松手附到…」（实线），由 loop.css 按 lp-filedrag-on 切换
   const dropText = (to) => `<span class="lp-dm-go">拖到这里，附到${to}</span><span class="lp-dm-on">松手附到${to}</span>`;
@@ -233,6 +263,7 @@
         <div class="lp-bar">${attach}${ins}${more}
           ${chips}<span class="lp-hint" id="lp-hint"></span>${ring}
           ${kind === 'task' ? `<button type="button" class="lp-send cm-stop" id="lp-task-stop" data-act="fl-do" data-a="cancel" aria-label="停止这一单" title="停止这一单（Ctrl+.）" hidden>${I.stop}</button>` : ''}
+          <span id="lp-voice" hidden></span>
           <button class="lp-send" data-lpt="send" aria-label="发送">${I.up}</button></div>
       </div>${kind === 'new' ? `<div class="lp-under">
         <button type="button" class="lp-pick" data-lpt="pk" data-v="proj" id="lp-pk-proj" aria-haspopup="menu" aria-expanded="false" title="在哪个项目里做；没有就在菜单里添加本地项目">${I.folder}<span class="lp-pk-t">项目</span>${I.chev}</button>
@@ -1527,6 +1558,7 @@
       const last = C.msgs.findLast(m => m.role === 'user' || m.role === 'assistant' || m.err || m.role === 'sys' && /已停止/.test(m.text));
       if (last?.role === 'assistant' && !last.err && last.text?.trim()) UX.obFirstDone();
     }
+    voice?.vm?.onSess(chatSess()); // 语音模式：回复做完就念
     paintChat(); lpRender();
     if (!current()) return;
     chatLater(id, C.running ? 1200 : C.terminalOpen ? 3000 : 0);

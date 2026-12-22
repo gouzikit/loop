@@ -40,16 +40,42 @@
   V.refresh = refresh;
 
   // ---------------------------------------------------------------- 录音：麦克风 → 16 kHz 单声道 PCM16
-  // 把任意采样率的 Float32 降到 16 kHz（线性插值），输出 Int16Array
-  function downsample(f, rate) {
-    const ratio = rate / 16000, n = Math.floor(f.length / ratio), out = new Int16Array(n);
-    for (let i = 0; i < n; i++) {
-      const x = i * ratio, a = Math.floor(x), t = x - a, v = f[a] + ((f[a + 1] ?? f[a]) - f[a]) * t;
-      out[i] = Math.max(-32768, Math.min(32767, Math.round(v * 32767)));
-    }
-    return out;
+  // 把任意采样率的 Float32 降到 16 kHz，输出 Int16Array。先滤掉 8 kHz 以上再取点：不滤的话「s、sh、c」的高频会折回来变成杂音，影响识别。
+  // 录音是一块块来的：记住上一块的尾巴和取点位置，块与块之间不丢采样、不断开（整体晚约 1 毫秒）
+  function resampler(rate) {
+    const ratio = rate / 16000, wide = Math.max(1, ratio), half = Math.ceil(16 * wide), fc = 0.92 / wide;
+    const kernels = new Map(); // 取点落在两个采样之间的哪个位置 → 滤波系数（48k 只有 1 种，44.1k 有 160 种）
+    const kernel = (frac) => {
+      const key = Math.round(frac * 4096);
+      let k = kernels.get(key);
+      if (k) return k;
+      k = new Float32Array(2 * half + 1);
+      let sum = 0;
+      for (let i = 0; i < k.length; i++) {
+        const d = i - half - key / 4096;
+        k[i] = Math.abs(d) >= half ? 0 : (0.5 + 0.5 * Math.cos(Math.PI * d / half)) * (d ? Math.sin(Math.PI * fc * d) / (Math.PI * d) : fc);
+        sum += k[i];
+      }
+      for (let i = 0; i < k.length; i++) k[i] /= sum;
+      kernels.set(key, k);
+      return k;
+    };
+    let buf = new Float32Array(half), at = half; // at：下一个取点在 buf 里的位置（带小数）
+    return (f) => {
+      const b = new Float32Array(buf.length + f.length); b.set(buf); b.set(f, buf.length);
+      const n = Math.max(0, Math.ceil((b.length - half - 1 - at) / ratio)), out = new Int16Array(n);
+      for (let i = 0; i < n; i++, at += ratio) {
+        const c = Math.floor(at), k = kernel(at - c);
+        let v = 0;
+        for (let j = 0, p = c - half; j < k.length; j++, p++) v += b[p] * k[j];
+        out[i] = Math.max(-32768, Math.min(32767, Math.round(v * 32767)));
+      }
+      const cut = Math.max(0, Math.floor(at) - half);
+      buf = b.slice(cut); at -= cut;
+      return out;
+    };
   }
-  V.downsample = downsample;
+  V.resampler = resampler;
   const level = (f) => { let s = 0; for (let i = 0; i < f.length; i++) s += f[i] * f[i]; return Math.min(1, Math.sqrt(s / (f.length || 1)) * 6); };
 
   // 一个打开的麦克风。onLevel(0..1) 给电平；sink(Int16Array) 收数据（不设就只看电平）
@@ -69,12 +95,13 @@
     if (ctx.state === 'suspended') await ctx.resume().catch(() => {});
     const src = ctx.createMediaStreamSource(stream);
     const proc = ctx.createScriptProcessor(2048, 1, 1); // AudioWorklet 要单独脚本文件，页面的 nonce 规则不放行；这个够用
+    const to16k = resampler(ctx.sampleRate);
     const m = { ctx, stream, sink, onLevel, closed: false };
     proc.onaudioprocess = (e) => {
       if (m.closed) return;
       const d = e.inputBuffer.getChannelData(0);
       if (m.onLevel) m.onLevel(level(d));
-      if (m.sink) m.sink(downsample(d, ctx.sampleRate));
+      if (m.sink) m.sink(to16k(d));
     };
     src.connect(proc); proc.connect(ctx.destination); // 不接到输出不会触发回调；输出是静音
     m.close = () => {
@@ -122,8 +149,33 @@
 
   // ---------------------------------------------------------------- 听写
   const MAX_MS = 120000;
+  const PEEK_MS = 1000, PEEK_N = 100000; // 边说边出字：约每 1 秒一次；最近 6 秒多一点的录音
+  // 边说边出字：拿正在说的这几秒去识别个大概，只给人看。上一次没回来就跳过；clear() 之后才回来的旧结果不显示
+  function peeker(show) {
+    const p = { busy: false, at: 0, off: false, gen: 0 };
+    p.clear = () => { p.gen++; show(''); };
+    p.go = async (path, pcm) => {
+      if (p.busy || p.off || Date.now() - p.at < PEEK_MS) return;
+      p.busy = true; p.at = Date.now();
+      const g = p.gen;
+      try { const r = await call('peek' + path, undefined, pcm || new Uint8Array(0)); if (r && r.off) p.off = true; if (g === p.gen && r && r.text) show(r.text); }
+      catch { p.off = true; } // 旧版服务没有这个接口、或识别出错：这次就不显示，不打扰
+      p.busy = false;
+    };
+    return p;
+  }
   function dictation(input, hints, paint) {
-    const d = { state: 'idle', parts: [], mic: null, timer: 0, gen: 0 };
+    const d = { state: 'idle', parts: [], mic: null, timer: 0, gen: 0, live: '' };
+    let peek = null;
+    const hintQ = (sep) => { const h = (hints && hints()) || []; return h.length ? sep + 'hints=' + encodeURIComponent(h.join(',')) : ''; };
+    function onPcm(p) {
+      d.parts.push(p);
+      if (d.state !== 'rec' || !peek || peek.busy || pcmPeak(p) < SPOKEN) return;
+      const tail = []; let n = 0; // 从后往前取够最近几秒
+      for (let i = d.parts.length - 1; i >= 0 && n < PEEK_N; i--) { tail.unshift(d.parts[i]); n += d.parts[i].length; }
+      const pcm = joinPcm(tail);
+      if (pcm.length >= 8000) peek.go(hintQ('?'), new Uint8Array(pcm.buffer));
+    }
     async function start() {
       if (d.state !== 'idle') return;
       // 先占住 starting：按住说话（PTT）可能在读状态时就松开了，松开走 finish → cancel（gen 变了），下面就不开麦克风
@@ -138,10 +190,11 @@
       let mic;
       d.parts = [];
       try {
-        mic = await V.openMic({ sink: (p) => { if (d.gen === g) d.parts.push(p); }, onLevel: (l) => paint(l) });
+        mic = await V.openMic({ sink: (p) => { if (d.gen === g) onPcm(p); }, onLevel: (l) => paint(l) });
       } catch (e) { if (mine()) { d.state = 'idle'; paint(); } return say(micErr(e), 'err'); }
       if (!mine()) { mic.close(); return; } // 等授权时已经取消（或松开了）
-      d.mic = mic;
+      d.mic = mic; d.live = '';
+      peek = peeker((t) => { if (d.gen === g && (d.state === 'rec' || d.state === 'busy')) { d.live = t; paint(); } });
       d.state = 'rec'; paint();
       d.timer = setTimeout(() => { if (d.state === 'rec' && d.gen === g) { say('一次最多听写 2 分钟，先识别这一段', 'warn'); finish(); } }, MAX_MS);
     }
@@ -149,7 +202,7 @@
       d.gen++;
       clearTimeout(d.timer);
       if (d.mic) d.mic.close();
-      d.mic = null; d.parts = []; d.state = 'idle'; paint();
+      d.mic = null; d.parts = []; d.live = ''; d.state = 'idle'; paint();
     }
     async function finish() {
       if (d.state === 'starting') return cancel();
@@ -159,8 +212,7 @@
       const pcm = joinPcm(d.parts); d.parts = [];
       d.state = 'busy'; paint();
       try {
-        const h = (hints && hints()) || [];
-        const r = await call('recognize' + (h.length ? '?hints=' + encodeURIComponent(h.join(',')) : ''), undefined, new Uint8Array(pcm.buffer));
+        const r = await call('recognize' + hintQ('?'), undefined, new Uint8Array(pcm.buffer));
         const t = (r && r.text || '').trim();
         if (r && r.note) say(r.note, 'warn'); // 云端识别失败，这次改用了本机
         const el = input();
@@ -175,7 +227,7 @@
       } catch (e) {
         if (e.code === 'need-download' || e.code === 'need-key') V.openSettings({ need: 'dictation' });
         else say('识别没成功：' + e.message, 'err');
-      } finally { d.state = 'idle'; paint(); }
+      } finally { d.live = ''; d.state = 'idle'; paint(); }
     }
     d.toggle = () => (d.state === 'idle' ? start() : finish());
     Object.assign(d, { start, cancel, finish });
@@ -228,6 +280,8 @@
     const local = s.tts === 'qwen' || (s.tts !== 'system' && st.ready.melo);
     return local ? speakLocal(textToSay, s) : speakSystem(textToSay, s);
   }
+  // 选的是本机声音、但模型还没下载（或删了）：实际念的是系统声音，要让人知道
+  V.voiceMissing = (st) => Boolean(st && st.settings && (st.settings.tts || 'melo') === 'melo' && st.ready && !st.ready.melo && !(st.packs && st.packs.melo && st.packs.melo.state === 'unsupported'));
   let ttsNoteSaid = '';
   function ttsNote(n) {
     if (n && n !== ttsNoteSaid) say(n, 'warn'); // 同一条原因只说一次，云端好了再坏才再说
@@ -261,13 +315,23 @@
   function speakSystem(t, s) {
     const ss = window.speechSynthesis;
     if (!ss) return { done: Promise.resolve(), stop() {} };
-    const u = new SpeechSynthesisUtterance(t);
     const vs = ss.getVoices();
-    u.voice = vs.find((v) => v.name === s.systemVoice) || vs.find((v) => /^zh/i.test(v.lang) && v.localService) || vs.find((v) => /^zh/i.test(v.lang)) || null;
-    u.lang = 'zh-CN'; u.rate = s.speed || 1;
-    const done = new Promise((res) => { u.onend = res; u.onerror = res; });
-    ss.cancel(); ss.speak(u);
-    return { done, stop() { ss.cancel(); } };
+    const voice = vs.find((v) => v.name === s.systemVoice) || vs.find((v) => /^zh/i.test(v.lang) && v.localService) || vs.find((v) => /^zh/i.test(v.lang)) || null;
+    // 一口气念太长的会中途没声音：切成小段排着念
+    const parts = String(t).match(/[\s\S]{1,80}(?:[。！？!?；;，,]|$)|[\s\S]{1,80}/g) || [''];
+    let cur = 0, us = [];
+    const done = new Promise((res) => {
+      us = parts.map((x, i) => {
+        const u = new SpeechSynthesisUtterance(x);
+        u.voice = voice; u.lang = 'zh-CN'; u.rate = s.speed || 1;
+        u.onstart = () => { cur = i; };
+        u.onend = u.onerror = () => { if (i === parts.length - 1) res(); };
+        return u;
+      });
+    });
+    ss.cancel(); for (const u of us) ss.speak(u);
+    // near：正在念的这一小段和前后各一段，认回声时只跟它们比
+    return { done, near: () => parts.slice(Math.max(0, cur - 1), cur + 2).join(''), stop() { for (const u of us) u.onend = u.onerror = null; ss.cancel(); } };
   }
   V.speak = speak;
   V.speakSystem = speakSystem;
@@ -276,10 +340,14 @@
   // ---------------------------------------------------------------- 语音模式（Code 页）
   // ---- 连续语音的轻量防抖：杂音最容易冒出「嗯」「啊」或很轻、很短的一小段，这些不发；正常说话断完句照常立刻发
   const FILLER = /^(?:[嗯啊呃哦噢喔唔哎诶欸额呀哈嘿哼咦嗐]|um+|uh+|ah+|oh+|hm+|mm+)+$/i;
+  const SPOKEN = 0.02; // 这一小块有这么响才值得边说边出字：说完停顿时不再起新的识别，最后那次不用排队等
   const QUIET = 0.012; // 这段里最响的 0.1 秒也低于它（约 -38 dBFS，麦克风开着自动增益，正常说话远高于此）：算太轻
   const MIN_GAP = 1500; // 两次自动发送最少隔这么久，期间断出来的句子合成一条
   const STALL = 600; // 等着合并时麦克风这么久没新数据（卡了 / 拔了）就不等了
   const PEND_MAX = 15000; // 一直在说也最多攒这么久
+  // 断句器停 0.55 秒就先断出来识别；识别的同时再看一小会儿有没有接着说，接上了就合成一条
+  const HOLD = 200, HOLD_OPEN = 900, HOLD_MAX = 600; // 平常 / 听着没说完 / 有声音但还没判成说话时最多多等
+  const LOUD = 0.03; // 等的这会儿录音里有这么响：可能又开口了，再等等
   const DROP_HINT = 3; // 连着丢这么多段，状态条提示可能有杂音
   // 一段 PCM16 里最响的 0.1 秒的均方根（0..1）
   function pcmPeak(pcm) {
@@ -304,6 +372,9 @@
   V.dropWhy = dropWhy;
   const joinSaid = (a, b) => (!a ? b : a + (/[。！？!?，,；;.…、]$/.test(a) ? '' : /[A-Za-z0-9]$/.test(a) && /^[A-Za-z0-9]/.test(b) ? ' ' : '，') + b);
   V.joinSaid = joinSaid;
+  // 听着没说完：停在连词、语气填充或「把 / 和」这类后面必有下文的字上
+  const unfinished = (t) => /(?:然后|而且|但是|不过|因为|所以|如果|就是说?|那个|还有|以及|或者|比如说?|的话|把|和|跟|嗯|呃|额)$/.test(String(t || '').replace(/[\s\p{P}]+$/u, ''));
+  V.unfinished = unfinished;
 
   // ---- 执行者提问：念问题和选项（简短），回答可以说也可以点
   const plainText = (s) => String(s || '').replace(/!?\[([^\]]*)\]\([^)]*\)/g, '$1').replace(/[`*_~#>|]/g, '').replace(/\s+/g, ' ').trim();
@@ -359,13 +430,117 @@
 
   // host：{ send(text) → Promise<bool>, sess() → 当前会话, hints(), answer(问题卡, { labels } | { other }) → bool }
   const CHUNK = 4000; // 0.25 秒
+  const SEND_MAX = 48000; // 一次最多送 3 秒
+  const FAST = 1600; // 0.1 秒：有人在说、正在念（等人打断）、攒着话等发时送得勤一点
+  const BARGE = 4800; // 朗读时连续这么多录音（0.3 秒）都有人声才算打断
   const HEAR = new Set(['listening', 'speaking', 'asking', 'answer']); // 这些状态收录音
   const WAITING = ['thinking', 'blocked', 'asking', 'answer']; // 这些状态看会话刷新
+  const WORK = new Set(['thinking', 'blocked']); // 执行者在干活：也听，但只认下面这几句明确的说法，别的一概不理、不发
+  const ADD_WAIT = 8000; // 只说了「补充一句」就停下来想：这么久以内的下一句算补充的内容
+  // 干活久了报进展：这一轮跑了 20 秒以上才报，每次一句，两次至少隔 15 秒，攒了几条只念最新的；一直没新话说，3 分钟报一次还在做
+  const REPORT_AFTER = 20000, REPORT_GAP = 15000, STILL_GAP = 180000;
+  // ---- 喇叭的声音会被麦克风收回来（系统声音不经过浏览器，回声消除管不到）：听到的先和正在念的比一比，一样的当回声
+  const TAIL = 400; // 念完后这么快就开始的声音，也算在念的时候开始的
+  const HUSH = /^(?:别|不用|不要)(?:再)?(?:念|说|读|讲)了?$|^等一?下$|^等等$/; // 只是叫它别念了
+  const HUSH_IN = /停一下|停下来|[听等]一下|(?:别|不用|不要)再?(?:念|说|读|讲)了/; // 夹在喇叭声里的叫停；「停一下」常听成「听一下」
+  // 拿来比的字：汉字（数字除外，「3 条」会听成「三条」）；念的几乎没有汉字时才比英文词
+  function echoToks(s, latin) {
+    const out = [];
+    for (const x of String(s || '').matchAll(/\p{Script=Han}|[a-z]+/giu)) {
+      const han = /\p{Script=Han}/u.test(x[0]);
+      if (han ? !/[零〇一二三四五六七八九十百千万亿两]/.test(x[0]) : latin) out.push({ t: x[0].toLowerCase(), i: x.index, e: x.index + x[0].length });
+    }
+    return out;
+  }
+  // a 开头有多少个字是在 b 里某处连着念的（允许听错约三分之一）。只碰巧有一两个字一样不算
+  function echoRun(a, b, min = 3) {
+    let prev = new Array(b.length + 1).fill(0), best = 0, at = 0;
+    for (let i = 1; i <= a.length; i++) {
+      const row = [i]; let low = i;
+      for (let j = 1; j <= b.length; j++) { row[j] = Math.min(prev[j - 1] + (a[i - 1] === b[j - 1] ? 0 : 1), prev[j] + 1, row[j - 1] + 1); low = Math.min(low, row[j]); }
+      if (i - 3 * low >= best) { best = i - 3 * low; at = i; }
+      prev = row;
+    }
+    return at === a.length || best >= min ? at : 0;
+  }
+  // 念着的时候听到 heard：去掉和 spoken 一样的头尾，剩下的才是人说的；分不出来的返回空。
+  // sure：已经确认是人在说（刚把朗读打断），这时宁可多留，别把人说的话切短
+  function notEcho(heard, spoken, sure = false) {
+    const n = normAns(heard), s = normAns(spoken);
+    if (!n) return '';
+    if ((HUSH.test(n) || (workCommand(heard) || {}).kind === 'stop') && !s.includes(n)) return String(heard).trim();
+    const latin = echoToks(spoken).length < 2;
+    const a = echoToks(heard, latin), b = echoToks(spoken, latin).map((x) => x.t);
+    const min = sure ? 4 : 3, head = echoRun(a.map((x) => x.t), b, min);
+    let rest = a.slice(head);
+    const tail = echoRun(rest.map((x) => x.t).reverse(), b.slice().reverse(), min);
+    rest = rest.slice(0, rest.length - tail);
+    // 「嘿嘿嘿嘿」只算一个字：回声里常有这种叠字
+    const fresh = new Set(rest.map((x) => x.t).filter((x) => !b.includes(x))).size, w = (HUSH_IN.exec(n) || [''])[0];
+    // 夹着叫停的话、又没别的内容：只当叫停。念的话里本来就有「看一下」这类的不算；听成「听一下」的只停朗读，不去停正在干的活
+    if (w && fresh < 5 && !s.includes(w.endsWith('一下') ? '一下' : w)) return /^停/.test(w) ? w : '别念了';
+    // 剩得太少的多半是听错的字，不当成人说的
+    if (sure ? !rest.length : fresh < 2 || rest.length < (head || tail ? 4 : 2)) return '';
+    return String(heard).slice(head ? rest[0].i : 0, tail ? rest[rest.length - 1].e : undefined).trim();
+  }
+  V.notEcho = notEcho;
+  const ECHO_MS = 1500; // 念完这么久以内听到的、和刚念的一样的话，当成喇叭的回声
+  // 口头批准：说了「批准」先等 2 秒，这时能撤回；到点时还在说话就再等，等太久当撤回（宁可不批）
+  const UNDO_MS = 2000, UNDO_MAX = 7000, AFTER_READ = 300;
+  // 只认明确的说法。「好」「可以」「行」太容易随口说出来，不算
+  function approvalWord(text) {
+    const c = String(text || '').replace(/[\s\p{P}\p{S}]/gu, '').replace(/^(?:嗯|呃|额|啊|那个|好的?)+/, '');
+    if (/^我?(?:不批准|不同意|不允许|拒绝|别批准|不要批准)(?:这个|这一步|吧|了)?$/.test(c)) return 'reject';
+    return /^我?(?:批准|同意批准|确认批准|可以批准|同意|允许)(?:这个|这一步|这一次|吧|了|执行)?$/.test(c) ? 'allow' : '';
+  }
+  V.approvalWord = approvalWord;
+  function approvalText(a) {
+    const what = a.kind === 'execute' && a.command ? '运行 ' + clip(a.command, 60) : a.kind === 'edit' && a.file ? '修改 ' + clip(a.file, 60) : clip(a.title || a.tool || '一步操作', 40);
+    return a.voiceOk === true ? `要你批准：${what}。同意就说批准，不要就说拒绝。` : `${clip(a.title || a.tool || '这一步', 40)}，要在屏幕上手动确认。不要的话可以说拒绝。`;
+  }
+  V.approvalText = approvalText;
+  const READ_MAX = 1500, REPORT_MAX = 300; // 回复 / 进展最多念这么多字，再长的说「其余见屏幕」
+  const progressText = (md) => speechText(md, REPORT_MAX);
+  V.progressText = progressText;
+  const ADD_GONE = 10000; // 补充的那句迟迟没开始做，最多等这么久就照常念回复
+  // 干活时说的话：整句就是「停一下」才停；「补充……」开头才收。返回 { kind: 'stop' } / { kind: 'add', text } / null
+  function workCommand(text) {
+    const t = String(text || '').trim().replace(/^(?:(?:嗯|呃|额|啊|哎|诶|欸|那个|好了?|等等|等一下)[\s，,。.、！!]*)+/, '');
+    const c = t.replace(/[\s\p{P}\p{S}]/gu, '').replace(/^(.{2,5}?)\1+$/u, '$1'); // 着急时会连着喊「停一下停一下」
+    if (/^(?:先|快|赶紧|马上|立刻)?(?:停一下|停一停|停下来?|停止|暂停(?:一下)?|停停停?|别做了|不要做了|不用做了)(?:吧|啊|呀|了)?$/.test(c)) return { kind: 'stop' };
+    // 一轮里可以补充很多次，说法也不用一字不差：「再补充……」「还要补充一点……」「补充第二点……」；「捕充」是常见的听错
+    const a = /^(?:(?:我|那|然后|另外|此外|还|再|继续|要|想|需要)[\s，,]*){0,4}(?:[补捕]充(?!协议|材料|剂)(?:(?:一|两|几)?(?:句话?|下|点|条)|第[一二三四五六七八九十\d]+[点条句个])?|再?加一[句条])[\s，,。.、：:；;！!]*([\s\S]*)$/.exec(t);
+    return a ? { kind: 'add', text: a[1].trim() } : null;
+  }
+  V.workCommand = workCommand;
   function voiceMode(host, paint) {
     const m = { on: false, state: 'off', note: '', mic: null, q: [], sending: false, sid: '', base: 0, sawRun: false, sess: '', play: null, hits: 0,
-      said: '', qid: '', pend: '', pendAt: 0, lastSend: 0, lastResp: 0, talking: false, peak: 0, voicedMs: 0, drops: 0, dropLog: [] };
-    const set = (state, note = '') => { m.state = state; m.note = note; paint(); };
-    const stopPlay = () => { if (m.play) { const p = m.play; m.play = null; p.stop(); } };
+      said: '', qid: '', pend: '', pendAt: 0, holdTo: 0, holdEnd: 0, lastSend: 0, lastResp: 0, talking: false, peak: 0, voicedMs: 0, drops: 0, dropLog: [],
+      canWork: false, local: false, tip: '', addTo: 0, added: [], addN: 0, idleAt: 0, stopping: false, lastStop: 0, live: '',
+      runAt: 0, seenN: 0, saidAt: 0, saidOne: '', saidN: 0, echo: '', echoTo: 0,
+      aid: '', apReady: 0, voiceAt: 0, confirm: null, spoke: '', playEnd: 0, novel: 0, broke: false, hush: false, last: null, log: [] };
+    V.trace = m.log; // 朗读为什么停、什么被当成回声：只放在内存里，查问题用
+    const note = (k, x) => { m.log.push([Date.now(), k, String(x || '').slice(0, 80)]); if (m.log.length > 200) m.log.shift(); };
+    const spoken = () => (m.last && m.last.near ? m.last.near() : m.spoke);
+    const peek = peeker((t) => { if (t && m.state !== 'listening' && m.state !== 'answer') return; m.live = t; paint(); });
+    const set = (state, note = '', tip = '') => { m.state = state; m.note = note; m.tip = tip; m.live = ''; paint(); };
+    const working = () => WORK.has(m.state);
+    const hears = () => HEAR.has(m.state) || (working() && m.canWork);
+    const stopPlay = () => { if (m.play) { const p = m.play; m.play = null; m.playEnd = Date.now(); p.stop(); } };
+    const overPlay = () => Boolean(m.spoke) && (Boolean(m.play) || m.voiceAt < m.playEnd + TAIL); // 这句是念的时候开始的
+    // 念的时候有人声：听听是什么。是它自己的声音就接着念；连着两次都有别的话（或一听就是叫停）才算开口打断
+    async function barged() {
+      const p = m.play;
+      let r = null;
+      try { r = await call('peek?sid=' + m.sid, undefined, new Uint8Array(0)); } catch { /* 听不了就等这句说完再判断 */ }
+      if (!m.on || !p || m.play !== p) return false;
+      const t = notEcho(r && r.text, spoken());
+      m.novel = t ? m.novel + 1 : 0;
+      note(t ? '念时听到别的' : '念时听到回声', r && r.text);
+      m.hush = Boolean(t) && isHush(t);
+      return m.novel >= 2 || m.hush;
+    }
+    const isHush = (t) => HUSH.test(normAns(t)) || (workCommand(t) || {}).kind === 'stop';
     async function enter() {
       if (m.on) return;
       let st;
@@ -374,9 +549,11 @@
       call('warm', { what: 'dictation' }).catch(() => {});
       if (st.ready.melo && st.settings.tts !== 'system') call('warm', { what: 'melo' }).catch(() => {});
       m.sid = 'vm' + Math.random().toString(36).slice(2, 12);
-      Object.assign(m, { q: [], pend: '', qid: '', said: '', drops: 0, peak: 0, voicedMs: 0, talking: false, lastSend: 0, lastResp: Date.now() });
-      m.on = true; set('listening');
-      try { m.mic = await V.openMic({ sink: (p) => { if (HEAR.has(m.state)) m.q.push(p); }, onLevel: (l) => paint(l) }); }
+      m.canWork = Boolean(st.ready.local && host.stop); // 干活时只用本机识别：没下载本机识别就不听
+      Object.assign(m, { local: false, addTo: 0, added: [], stopping: false, lastStop: 0, q: [], pend: '', qid: '', said: '', spoke: '', playEnd: 0, novel: 0, drops: 0, peak: 0, voicedMs: 0, talking: false, lastSend: 0, lastResp: Date.now() });
+      m.on = true; set('listening', V.voiceMissing(st) ? '朗读先用系统声音' : '');
+      const now = host.sess(); if (now) joinRun(now);
+      try { m.mic = await V.openMic({ sink: (p) => { if (hears()) m.q.push(p); }, onLevel: (l) => paint(l) }); }
       catch (e) { m.on = false; set('off'); return say(micErr(e), 'err'); }
       if (!m.on) { m.mic.close(); m.mic = null; return; }
       pump();
@@ -385,19 +562,95 @@
       if (!m.on) return;
       m.on = false;
       stopPlay();
+      m.confirm = null; m.aid = '';
       if (m.mic) { m.mic.close(); m.mic = null; }
       call('listen?sid=' + m.sid + '&end=1', undefined, new Uint8Array(0)).catch(() => {});
       m.q = []; m.pend = ''; m.qid = ''; set('off');
     }
     // 攒着的话能不能发了：没在接着说（或麦克风卡住）、离上次自动发送够 1.5 秒；一直在说也有上限
-    const ready = () => Boolean(m.pend) && (m.state !== 'listening' || Date.now() - m.lastSend >= MIN_GAP)
+    const queued = () => m.q.reduce((s, p) => s + p.length, 0);
+    const paced = () => m.state === 'listening' || working();
+    const ready = () => Boolean(m.pend) && (!paced() || Date.now() >= m.holdTo) && (!paced() || Date.now() - m.lastSend >= MIN_GAP)
       && (!m.talking || Date.now() - m.lastResp > STALL || Date.now() - m.pendAt > PEND_MAX);
     async function flush() {
       const t = m.pend; m.pend = '';
       if (m.state === 'answer') return answerText(t);
+      if (working()) return workText(t);
       if (m.state !== 'listening') return; // 攒的时候状态变了（退出、换会话…）：不发
+      const c = workCommand(t), s = host.sess();
+      if (HUSH.test(normAns(t)) && Date.now() - m.playEnd < 5000) return set('listening', '不念了，接着说');
+      if (c && c.kind === 'stop') return s && s.running && host.stop ? stopWork() : set('listening', '停了，接着说'); // 打断朗读说的「停一下」：别当成新任务发出去
+      if (m.local) return set('listening', '刚才那句没发：是它干活时开始说的，要发就再说一次'); // 可能是旁边人在说话
       m.lastSend = Date.now();
-      await sendText(t);
+      await sendText(c && c.text ? c.text : t);
+    }
+    // 正在念 / 刚念完的话里就有这几个字：多半是喇叭的声音又被麦克风收进来，不能当成命令
+    const echoed = (t) => Boolean(m.echo) && (m.play || Date.now() < m.echoTo) && normAns(m.echo).includes(normAns(t));
+    // 干活时听到的话
+    async function workText(t) {
+      if (echoed(t)) return;
+      const c = workCommand(t);
+      if (c && c.kind === 'stop') return stopWork();
+      const text = c ? c.text : Date.now() < m.addTo ? t : '';
+      if (c && !text) { m.addTo = Date.now() + ADD_WAIT; return set(m.state, m.note, '说吧，补充什么？'); }
+      if (!text) return set(m.state, m.note, '没照做：干活时只认「停一下」和「补充……」');
+      m.addTo = 0; m.lastSend = Date.now();
+      let ok = false;
+      try { ok = await (host.add || host.send)(text); } catch { ok = false; }
+      if (!m.on) return;
+      if (ok !== false) { m.added.push(text); m.addN++; }
+      if (working()) set(m.state, m.note, ok === false ? '没加上，请再说一次或打字发' : `已补充${m.addN > 1 ? '第 ' + m.addN + ' 条' : ''}「${clip(text, 16)}」，它忙完手上这一步就看，赶不上就下一轮做。还能接着补充`);
+    }
+    // 干活时一听到就办的：撤回批准、停、批准 / 拒绝。返回 true = 办了
+    async function instant(t) {
+      const c = workCommand(t), stop = Boolean(c && c.kind === 'stop'), w = m.state === 'blocked' && m.aid && host.approve ? approvalWord(t) : '';
+      if (m.confirm && (stop || w === 'reject' || /^(?:取消|撤回|不要|算了|等等|等一下)$/.test(normAns(t)))) { undo(); return true; }
+      if (stop) { await stopWork(); return true; }
+      if (!w) return false;
+      const a = (host.sess() || {}).pendingApproval, aid = m.aid;
+      if (!a || a.aid !== aid) return true;
+      if (m.play || !m.apReady || m.voiceAt < m.apReady) { set('blocked', m.note, '等我念完再说'); return true; } // 念的时候听到的「批准」可能是喇叭里的
+      if (w === 'allow' && a.voiceOk !== true) { set('blocked', m.note, '这一步不能口头批准，请在屏幕上点'); return true; }
+      if (w === 'allow') {
+        m.confirm = { aid, at: Date.now() + UNDO_MS, end: Date.now() + UNDO_MAX };
+        say('听到「批准」：2 秒后批准这一步，说「停一下」可以撤回');
+        set('blocked', m.note, '2 秒后批准，说「停一下」撤回');
+      } else await decideNow(aid, 'reject');
+      return true;
+    }
+    function undo() { m.confirm = null; set('blocked', m.note, '撤回了，没有批准'); }
+    async function decideNow(aid, decision) {
+      m.confirm = null;
+      let ok = false;
+      try { ok = await host.approve(aid, decision); } catch { ok = false; }
+      if (!m.on || m.state !== 'blocked' || m.aid !== aid) return;
+      set('blocked', m.note, ok === true ? (decision === 'allow' ? '已批准这一次' : '已拒绝') : '没成功，请在屏幕上点');
+    }
+    // 到点了才真正批准。卡片换了、状态变了、还在说话，都不批
+    async function confirmDue() {
+      const c = m.confirm, a = (host.sess() || {}).pendingApproval;
+      if (m.state !== 'blocked' || !a || a.aid !== c.aid || m.aid !== c.aid || a.voiceOk !== true) { m.confirm = null; return; }
+      if (Date.now() >= c.end) return undo();
+      if (Date.now() >= c.at && !m.talking) await decideNow(c.aid, 'allow');
+    }
+    // 新的批准卡：念清楚是什么，念完才开始听「批准」「拒绝」
+    async function askApprove(a) {
+      Object.assign(m, { aid: a.aid, apReady: 0, confirm: null, pend: '', echo: '', hits: 0 });
+      stopPlay();
+      set('blocked', a.voiceOk === true ? '可以说「批准」或「拒绝」' : '需要你在屏幕上确认');
+      await play(approvalText(a)).catch(() => {});
+      if (m.on && m.aid === a.aid) m.apReady = Date.now() + AFTER_READ;
+    }
+    async function stopWork() {
+      if (m.stopping || Date.now() - m.lastStop < MIN_GAP) return; // 防抖：连着喊几声只停一次
+      m.lastStop = Date.now(); m.stopping = true; m.pend = ''; m.addTo = 0;
+      if (!working()) { m.sawRun = true; set('thinking', m.said); }
+      set(m.state, m.note, '正在停下…');
+      let ok = false;
+      try { ok = await host.stop(); } catch { ok = false; }
+      if (!m.on || ok !== false) return;
+      m.stopping = false;
+      if (working()) set(m.state, m.note, '没停成，请在屏幕上点停止');
     }
     function dropped(t, why) {
       m.drops++;
@@ -409,18 +662,22 @@
     async function pump() {
       while (m.on) {
         if (host.active && !host.active()) { exit(); break; } // 离开 Code 页或输入框被重建：关麦克风
-        const n = m.q.reduce((s, p) => s + p.length, 0);
-        if (!HEAR.has(m.state) || n < CHUNK) {
+        if (m.confirm) await confirmDue();
+        const n = queued();
+        if (!hears() || n < (m.pend || m.talking || m.state === 'speaking' || m.state === 'asking' ? FAST : CHUNK)) {
           if (ready()) await flush(); else await new Promise((r) => setTimeout(r, 80));
           continue;
         }
-        const pcm = joinPcm(m.q); m.q = [];
+        let take = 0; // 识别卡了一阵（刚加载模型）会攒下很多：分几次送，一次太长会被拒收
+        for (let k = 0; take < m.q.length && k + m.q[take].length <= SEND_MAX; take++) k += m.q[take].length;
+        const pcm = joinPcm(m.q.splice(0, Math.max(1, take))), t0 = Date.now();
         const pk = pcmPeak(pcm);
         m.peak = Math.max(m.peak, pk);
+        if (working()) m.local = true; // 从干活时开始的声音，直到安静下来为止都只在本机识别
         let r;
         try {
           const h = (host.hints && host.hints()) || [];
-          r = await call('listen?sid=' + m.sid + (h.length ? '&hints=' + encodeURIComponent(h.join(',')) : ''), undefined, new Uint8Array(pcm.buffer));
+          r = await call('listen?sid=' + m.sid + (m.local ? '&local=1' : '') + (h.length ? '&hints=' + encodeURIComponent(h.join(',')) : ''), undefined, new Uint8Array(pcm.buffer));
         } catch (e) {
           if (!m.on) return;
           say('语音模式出错：' + e.message, 'err'); return exit();
@@ -429,34 +686,72 @@
         if (r.note && r.note !== m.cloudNote) say(r.note, 'warn'); // 云端识别失败、这段改用本机：同一条提示只说一次（m.note 是状态条文字，别占）
         m.cloudNote = r.note || '';
         m.lastResp = Date.now();
+        if (!m.talking) m.voiceAt = t0 - pcm.length / 16; // 这句最早从什么时候开始说的
         m.talking = Boolean(r.speech);
         if (r.speech) m.voicedMs += pcm.length / 16;
-        if (m.state === 'speaking' || m.state === 'asking') { // 朗读时用户开口：连续两块都有人声才算，免得被回声误触发
-          m.peak = 0; m.voicedMs = 0;
-          m.hits = r.speech ? m.hits + 1 : 0;
-          if (m.hits >= 2) { m.hits = 0; stopPlay(); set(m.state === 'asking' ? 'answer' : 'listening'); }
-          continue;
+        else if (!working() && !m.pend && !(r.texts || []).length) m.local = false;
+        let t = (r.texts || []).join('').trim();
+        const early = m.state === 'blocked' && Boolean(approvalWord(t)); // 念批准卡时说的「批准」：不算数，但要提示念完再说（instant 里拦）
+        if (t && overPlay() && !early) { // 念的时候开始的一句：去掉喇叭里的，剩下的才是人说的
+          const all = t;
+          t = notEcho(t, spoken(), m.broke);
+          note(t ? '断句：人说的' : '断句：回声', all);
+          if (t && !working() && (isHush(t) || (m.hush && [...normAns(t)].length < 8))) { // 只是叫停：剩下的零碎字别当消息发出去
+            m.hush = false; stopPlay(); m.hits = 0; m.novel = 0; m.peak = 0; m.voicedMs = 0;
+            set(m.state === 'asking' || m.state === 'answer' ? 'answer' : 'listening', '停了，接着说');
+            continue;
+          }
+          if (!t && !m.play) { m.peak = r.speech ? pk : 0; m.voicedMs = 0; }
         }
-        const t = (r.texts || []).join('').trim();
+        if (m.play) { // 正在念（回复、问题、进展、批准卡）
+          const reading = m.state === 'speaking' || m.state === 'asking';
+          m.hits = r.speech ? m.hits + pcm.length : 0;
+          if (!r.speech) m.novel = 0;
+          let cut = Boolean(t) && !early;
+          if (!cut && m.hits >= BARGE) { m.hits = 0; cut = await barged(); if (!m.on) return; }
+          if (cut) { note('打断朗读', t); m.hits = 0; m.novel = 0; stopPlay(); m.broke = !t; if (reading) set(m.state === 'asking' ? 'answer' : 'listening'); }
+          // 有人声就留着音量：打断的话说得短，靠它才不会被当成「声音太轻」丢掉
+          if (!t && !r.speech) { m.peak = 0; m.voicedMs = 0; }
+          if (!t && (reading || !cut)) continue;
+        }
+        if (!r.speech) m.broke = m.hush = false; // 打断的那句说完了
+        // 干活时不出字：那可能是旁边人在说话；念的时候开始的也不出：多半是喇叭
+        if (r.speech && !t && pk >= SPOKEN && !working() && !m.local && !overPlay()) peek.go('?sid=' + m.sid + (host.hints && host.hints().length ? '&hints=' + encodeURIComponent(host.hints().join(',')) : ''));
         if (t) {
+          peek.clear();
           const why = dropWhy(t, { peak: m.peak, voicedMs: m.voicedMs });
           // 这一块里已经开始下一段了：下一段从这块算起
           m.peak = r.speech ? pk : 0; m.voicedMs = r.speech ? pcm.length / 16 : 0;
           if (why) dropped(t, why);
-          else { if (!m.pend) m.pendAt = Date.now(); m.pend = joinSaid(m.pend, t); m.drops = 0; }
-        } else if (!r.speech) { m.peak = 0; m.voicedMs = 0; }
-        if (ready()) await flush();
+          else if (working() && !echoed(t) && await instant(t)) m.pend = ''; // 停、批准这类马上办，不等有没有下文
+          else { if (!m.pend) m.pendAt = Date.now(); m.pend = joinSaid(m.pend, t); m.drops = 0; m.holdTo = t0 + (unfinished(t) ? HOLD_OPEN : HOLD); m.holdEnd = t0 + HOLD_MAX; }
+        } else if (!r.speech) {
+          m.peak = 0; m.voicedMs = 0;
+          if (m.pend && pk >= LOUD) m.holdTo = Math.max(m.holdTo, Math.min(t0 + HOLD, m.holdEnd));
+        }
+        if (ready() && queued() < FAST) await flush(); // 识别时又录到的先看完：可能已经接着说了
       }
     }
     async function sendText(t) {
       const s = host.sess();
       m.base = s && Array.isArray(s.msgs) ? s.msgs.reduce((x, y) => Math.max(x, Number(y && y.n) || 0), 0) : 0;
-      m.sess = s ? s.id : ''; m.sawRun = false; m.said = t;
+      m.sess = s ? s.id : ''; m.sawRun = false; m.said = t; m.added = []; m.addN = 0; m.idleAt = 0; m.stopping = false; m.addTo = 0;
+      Object.assign(m, { runAt: 0, seenN: m.base, saidAt: 0, saidOne: '', saidN: 0 });
       set('thinking', t);
       let ok = false;
       try { ok = await host.send(t); } catch { ok = false; }
       if (!m.on) return;
       if (ok === false) set('listening', '没发出去，再说一次');
+    }
+    // 活不是从这里发出去的（先跑了才开语音模式、换到正在跑的会话、打字发的、待发里自己开跑的）：
+    // 也算在干活，别把旁边的话当新消息发出去。正说到一半的不接：那句是它空着时开始说的，照发
+    function joinRun(s) {
+      if (!s.running || m.pend || m.talking) return;
+      const msgs = Array.isArray(s.msgs) ? s.msgs : [], mine = msgs.filter((x) => x && x.role === 'user').pop();
+      const top = msgs.reduce((x, y) => Math.max(x, Number(y && y.n) || 0), 0);
+      Object.assign(m, { base: mine ? Number(mine.n) || 0 : top, sess: s.id, sawRun: true, said: String((mine && mine.text) || ''), added: [], addN: 0, idleAt: 0, stopping: false, addTo: 0 });
+      Object.assign(m, { runAt: 0, seenN: top, saidAt: 0, saidOne: '', saidN: 0 });
+      set('thinking', m.said);
     }
     // 等回答时说了一句：对上选项就勾上提交；没对上填进「其他」，等用户在屏幕上点
     async function answerText(t) {
@@ -474,10 +769,17 @@
     }
     // 会话每次刷新时调：等回复做完、遇到要确认的卡片暂停、遇到提问念出来
     function onSess(s) {
+      if (m.on && s && m.state === 'listening') joinRun(s);
       if (!m.on || !s || !WAITING.includes(m.state)) return;
       if (m.sess && s.id !== m.sess) { stopPlay(); m.qid = ''; return set('listening', '换了会话，接着听'); } // 不替别的会话念
       if (!m.sess) m.sess = s.id;
       if (s.running) m.sawRun = true;
+      if (s.pendingApproval && m.canWork && host.approve && s.pendingApproval.aid) {
+        if (m.stopping || (m.state === 'blocked' && m.aid === s.pendingApproval.aid)) return;
+        askApprove(s.pendingApproval);
+        return;
+      }
+      m.aid = ''; m.confirm = null;
       if (s.pendingApproval) {
         if (m.state === 'blocked') return;
         stopPlay(); m.pend = '';
@@ -497,27 +799,64 @@
       m.qid = '';
       if (m.state !== 'thinking') { stopPlay(); m.pend = ''; set('thinking', m.said); }
       const msgs = Array.isArray(s.msgs) ? s.msgs : [];
-      const asked = msgs.some((x) => x && x.role === 'user' && Number(x.n) > m.base);
-      if (s.running || !(m.sawRun || asked)) return;
+      const mine = msgs.filter((x) => x && x.role === 'user' && Number(x.n) > m.base);
+      if (s.running) { m.idleAt = 0; report(s, msgs); }
+      if (s.running || !(m.sawRun || mine.length)) return;
+      if (m.stopping) { m.stopping = false; m.pend = ''; return set('listening', (s.queue || []).length ? '停下了，补充的话留在待发里' : '停下了，接着说'); }
+      // 补充的那句排在这一轮后面：等它也做完再念回复（暂停了自动发送、或等太久就不等了）
+      const took = msgs.filter((x) => x && Number(x.n) > m.base && (x.role === 'user' || x.into)); // into：这一轮中途就看到了
+      m.added = m.added.filter((t) => !took.some((x) => String(x.text || '').includes(t)));
+      if (m.added.length && !s.queueHold) {
+        if (!m.idleAt) m.idleAt = Date.now();
+        if (Date.now() - m.idleAt < ADD_GONE) return;
+      }
+      m.added = [];
       const replies = msgs.filter((x) => x && x.role === 'assistant' && Number(x.n) > m.base && x.text);
       const last = replies[replies.length - 1];
+      if (m.play) return; // 进展还没念完：念完再念结果（report 里接着办）
       if (!last) return set('listening', m.sawRun ? '这一轮没有回复正文' : '');
-      readOut(last.text);
+      readOut(last.text, Number(last.n) === m.saidN ? m.saidOne : '');
+    }
+    // 干活久了念一句进展。状态还是「正在想」：念的时候照样能说「停一下」
+    async function report(s, msgs) {
+      const now = Date.now();
+      if (!m.runAt) m.runAt = now;
+      if (m.state !== 'thinking' || m.stopping || m.play || m.talking || m.pend || now < m.addTo) return;
+      if (!V.st || (V.st.settings || {}).progress === false) return;
+      if (now - m.runAt < REPORT_AFTER || (m.saidAt && now - m.saidAt < REPORT_GAP)) return;
+      const fresh = msgs.filter((x) => x && x.role === 'assistant' && Number(x.n) > m.seenN && x.text);
+      const last = fresh[fresh.length - 1];
+      let t = '';
+      if (last) {
+        m.seenN = Number(last.n); t = progressText(last.text);
+        if (t) { m.saidOne = t; m.saidN = m.seenN; }
+        for (const x of fresh.slice(0, -1).reverse()) { const y = progressText(x.text); if (y.length + t.length > REPORT_MAX) break; t = y + t; } // 前面没来得及念的一起念，太多就只念新的
+      }
+      if (!t && now - (m.saidAt || m.runAt) >= STILL_GAP) t = `还在做，已经 ${Math.round((now - m.runAt) / 60000)} 分钟了。`;
+      if (!t) return;
+      m.saidAt = now; m.hits = 0; m.echo = t;
+      await play(t).catch(() => {});
+      m.saidAt = Date.now(); m.echoTo = m.saidAt + ECHO_MS;
+      const c = host.sess();
+      if (m.on && m.state === 'thinking' && c && c.id === m.sess && !c.running) onSess(c); // 念的时候活已经干完了
     }
     // 念一段；念完返回设置（真），被打断 / 退出返回 null。本机声音出错这一段改用系统声音
     async function play(t) {
       const st = V.st || await refresh().catch(() => null);
       if (!m.on || !st) return null;
-      let p = m.play = V.speak(t, st);
+      Object.assign(m, { spoke: t, hits: 0, novel: 0, broke: false, hush: false });
+      let p = m.play = m.last = V.speak(t, st);
+      note('开始念 ' + t.length + ' 字', t);
       try { await p.done; } catch (e) {
         if (m.on && m.play === p) {
           say(((st.settings || {}).tts === 'qwen' ? '' : '本机') + '朗读没成功，改用系统声音：' + e.message, 'warn');
-          p = m.play = V.speakSystem(t, st.settings || {});
+          p = m.play = m.last = V.speakSystem(t, st.settings || {});
           await p.done;
         }
       }
+      note(m.play === p ? '念完' : '没念完');
       if (!m.on || m.play !== p) return null; // 被打断或退出
-      m.play = null;
+      m.play = null; m.playEnd = Date.now();
       return st;
     }
     async function askOut(q) {
@@ -528,8 +867,10 @@
       if (!st || m.state !== 'asking') return;
       if (one) set('answer', '说出选项，或在屏幕上点'); else set('blocked', '有几个问题：在屏幕上回答');
     }
-    async function readOut(md) {
-      const t = speechText(md);
+    // said：报进展时已经念过这条的第一句，不再重复
+    async function readOut(md, said = '') {
+      const whole = speechText(md, READ_MAX);
+      const t = said && whole.startsWith(said) ? whole.slice(said.length) : whole;
       if (!t) return set('listening');
       set('speaking');
       m.hits = 0;
@@ -538,7 +879,7 @@
       if (st.settings && st.settings.autoListen === false) return exit();
       set('listening');
     }
-    Object.assign(m, { enter, exit, onSess, toggle: () => (m.on ? exit() : enter()) });
+    Object.assign(m, { enter, exit, onSess, undo: () => { if (m.confirm) undo(); }, toggle: () => (m.on ? exit() : enter()) });
     return m;
   }
   V.voiceMode = voiceMode;
@@ -547,7 +888,7 @@
   const STATE_TEXT = { listening: '正在听', thinking: '正在想', blocked: '等你确认', speaking: '正在说', asking: '它在问你', answer: '等你回答' };
   const MIC_TITLE = '听写（说完再点一下，文字会插到光标处；也可以按住 Alt+V 说、松开出字）';
   const off = (el, why) => { if (window.LPUX && typeof window.LPUX.whyOff === 'function') window.LPUX.whyOff(el, why); else el.disabled = Boolean(why); };
-  // slot：放按钮的位置；opts：{ input() → 文本框, hints(), mode: { send, sess } 有才显示语音模式, bar() → 放语音条的容器 }
+  // slot：放按钮的位置；opts：{ input() → 文本框, hints(), mode: { send, sess, stop } 有才显示语音模式（没给 stop 就不在干活时听）, bar() → 放语音条的容器 }
   function mount(slot, opts) {
     if (!slot || slot.dataset.lpv) return slot && slot._lpv;
     slot.dataset.lpv = '1';
@@ -576,26 +917,43 @@
       paintBar();
     };
     const dict = dictation(opts.input, opts.hints, paint);
-    const vm = opts.mode ? voiceMode({ send: opts.mode.send, sess: opts.mode.sess, hints: opts.hints, answer: opts.mode.answer || answerByForm, active:() => document.contains(slot) && !slot.hidden && (!opts.mode.active || opts.mode.active()) }, paint) : null;
+    const vm = opts.mode ? voiceMode({ send: opts.mode.send, stop: opts.mode.stop, add: opts.mode.add, approve: opts.mode.approve, sess: opts.mode.sess, hints: opts.hints, answer: opts.mode.answer || answerByForm, active:() => document.contains(slot) && !slot.hidden && (!opts.mode.active || opts.mode.active()) }, paint) : null;
+    const nLive = (bar, on) => bar.classList.toggle('live', Boolean(on));
+    // 听写时的临时文字：输入框上方一行，说完就撤；最后插进去的以整段识别为准
+    function paintLive(host) {
+      let el = host.querySelector('.lpv-live');
+      if (!dict.live) { if (el) el.remove(); return; }
+      if (!el) { el = document.createElement('div'); el.className = 'lpv-live'; el.setAttribute('aria-hidden', 'true'); host.prepend(el); }
+      if (el.textContent !== dict.live) { el.textContent = dict.live; el.scrollTop = el.scrollHeight; }
+    }
     function paintBar() {
-      if (!vm || !opts.bar) return;
+      if (!opts.bar) return;
       const host = opts.bar();
       if (!host) return;
+      paintLive(host);
+      if (!vm) return;
       let bar = host.querySelector('.lpv-bar');
       if (!vm.on) { if (bar) bar.remove(); return; }
       if (!bar) {
         bar = document.createElement('div');
         bar.className = 'lpv-bar';
         bar.innerHTML = '<span class="lpv-lv" aria-hidden="true"><i></i><i></i><i></i><i></i><i></i></span><span class="lpv-st" role="status" aria-live="polite"></span><span class="lpv-note"></span>'
+          + '<button type="button" class="lpv-get" hidden title="本机朗读声音还没下载，现在念的是系统声音">下载朗读声音</button>'
+          + '<button type="button" class="lpv-undo" hidden>撤回批准</button>'
           + '<button type="button" class="lpv-end">结束语音模式</button>';
+        bar.querySelector('.lpv-undo').addEventListener('click', () => vm.undo());
         bar.querySelector('.lpv-end').addEventListener('click', () => vm.exit());
+        bar.querySelector('.lpv-get').addEventListener('click', () => V.openSettings({ need: 'melo' }));
         host.prepend(bar);
       }
       bar.dataset.state = vm.state;
       const st = bar.querySelector('.lpv-st'), txt = STATE_TEXT[vm.state] || '';
       if (st.textContent !== txt) st.textContent = txt;
-      const note = vm.state === 'blocked' ? vm.note || '需要你在屏幕上确认' : vm.state === 'thinking' ? '“' + vm.note.slice(0, 40) + (vm.note.length > 40 ? '…' : '') + '”' : vm.note;
+      const note = vm.state === 'blocked' ? vm.tip || vm.note || '需要你在屏幕上确认' : vm.state === 'thinking' ? vm.tip || (vm.canWork ? '可以说「停一下」「补充……」（能补充多次） ' : '') + (vm.note ? '“' + vm.note.slice(0, 40) + (vm.note.length > 40 ? '…' : '') + '”' : '') : vm.live || vm.note;
+      nLive(bar, vm.live);
       const nEl = bar.querySelector('.lpv-note'); if (nEl.textContent !== note) nEl.textContent = note;
+      const get = bar.querySelector('.lpv-get'); if (get) get.hidden = !V.voiceMissing(V.st);
+      const un = bar.querySelector('.lpv-undo'); if (un) un.hidden = !vm.confirm;
       const live = vm.state === 'listening' || vm.state === 'answer' ? lvl : 0;
       bar.querySelectorAll('.lpv-lv i').forEach((x, i) => { x.style.transform = `scaleY(${(0.25 + Math.min(1, live * (1 + (i % 3) * 0.4))).toFixed(2)})`; });
     }
@@ -687,7 +1045,8 @@
   // 按给哪个输入框：焦点所在的那个优先，否则最后挂上的、还显示着的那个
   function pttTarget() {
     for (let i = mounted.length - 1; i >= 0; i--) if (!document.contains(mounted[i].slot)) mounted.splice(i, 1);
-    const live = mounted.filter((a) => !a.slot.hidden);
+    // 几个页面各有一个：只看现在露着的，免得在 Flow 页按下、字却插到看不见的输入框里
+    const live = mounted.filter((a) => !a.slot.hidden && (typeof a.slot.getClientRects !== 'function' || a.slot.getClientRects().length));
     const ae = document.activeElement;
     return live.find((a) => a.input && ae && a.input() === ae) || live[live.length - 1] || null;
   }
@@ -735,6 +1094,7 @@
     dlg.dataset.need = need || '';
     renderSettings();
     if (!dlg.open) dlg.showModal();
+    if (need === 'melo') { const b = dlg.querySelector('[data-dl="melo"]'); if (b) { b.scrollIntoView({ block: 'center' }); b.focus({ preventScroll: true }); } } // 只在打开时滚过去一次
     refresh().then(renderSettings).catch((e) => say('语音服务没响应：' + e.message, 'err'));
   }
   V.openSettings = openSettings;
@@ -768,14 +1128,14 @@
     const rowsHtml = st.words.map((w, i) => `<tr data-i="${i}"><td><input data-k="w${i}" data-f="word" value="${esc(w.word)}" aria-label="写法"></td><td><input data-k="s${i}" data-f="say" value="${esc(w.say)}" aria-label="读法"></td>`
       + `<td><input data-k="h${i}" data-f="heard" value="${esc((w.heard || []).join('，'))}" aria-label="常被听成"></td><td><button type="button" class="lpv-x" data-del="${i}" aria-label="删掉 ${esc(w.word)}" title="删掉这一行">×</button></td></tr>`).join('');
     dlg.innerHTML = `<div class="lpv-box"><h2 id="lpv-dlg-h">听写和语音设置</h2>
-      ${need ? (cloudOf(st, s) && need !== 'listen'
+      ${need === 'melo' ? '<p class="lpv-need">本机朗读声音还没下载，现在念的是系统声音。在下面「语音模式」里下载，只需一次。<button type="button" class="btn sm ghost" data-v="tts-system">一直用系统声音，不再提示</button></p>' : need ? (cloudOf(st, s) && need !== 'listen'
         ? `<p class="lpv-need">选了${esc(cloudOf(st, s).vendor)}识别：先在下面填 Key；也可以下载本机识别，云端没成功时自动改用。</p>`
         : `<p class="lpv-need">第一次用${need === 'listen' ? '语音模式' : '听写'}要先下载语音识别，只需一次。识别在这台电脑上做，录音不上传。</p>`) : ''}
       <section><h3>识别</h3>
         ${packLine(st, 'listen', '语音识别', '本机识别（Fun-ASR-Nano），下载到回环数据目录，可随时删除')}
         ${packLine(st, 'punct', '自动加标点', '不下载也能用，只是识别结果没有标点')}
         <label class="lpv-row"><input type="checkbox" data-v="punct" ${s.punct ? 'checked' : ''} ${st.ready.punct ? '' : 'disabled'}> 识别后自动加标点</label>
-        ${st.packs.qwen3 ? `${packLine(st, 'qwen3', '高精度识别（Qwen3-ASR）', '准确优先，占内存约 1.5 GB，首次加载较慢；下载后在下面「识别引擎」里选')}` : ''}
+        ${st.packs.qwen3 ? `${packLine(st, 'qwen3', '高精度识别（Qwen3-ASR）', '英文词和专有名词准很多，占内存约 1.5 GB，首次加载较慢。下载后「自动」档就会用上，也可以在下面「识别引擎」里固定用它')}` : ''}
         <label class="lpv-row">语言 <select data-v="lang">${st.langs.map((k) => `<option value="${k}" ${k === s.lang ? 'selected' : ''}>${esc(LANG_NAME[k] || k)}</option>`).join('')}</select></label>
         ${engineRows(st, s)}
       </section>
@@ -787,6 +1147,7 @@
         ${ttsRows(st, s, sysVoices)}
         <label class="lpv-row">语速 <input type="range" data-v="speed" min="0.5" max="2" step="0.1" value="${s.speed}"> <span class="lpv-sub">${s.speed}×</span></label>
         <label class="lpv-row"><input type="checkbox" data-v="autoListen" ${s.autoListen !== false ? 'checked' : ''}> 念完自动继续听</label>
+        <label class="lpv-row"><input type="checkbox" data-v="progress" ${s.progress !== false ? 'checked' : ''}> 干活久了念一句进展（20 秒以后，最多每 15 秒一句）</label>
       </section>
       <div class="lpv-foot"><button type="button" class="btn sm ghost" data-rm="all">删除全部语音文件</button><span class="grow"></span><button type="button" class="btn sm primary" data-v="close">完成</button></div></div>`;
     const back = focus && dlg.querySelector(`[data-k="${focus}"],[data-dl="${focus}"],[data-v="${focus}"]`);
@@ -804,9 +1165,9 @@
   function engineRows(st, s) {
     const list = (st.engines && st.engines.asr) || [];
     if (list.length < 2) return '';
-    const cur = list.some((e) => e.id === s.asr) ? s.asr : 'local';
+    const cur = list.some((e) => e.id === s.asr) ? s.asr : 'local', base = (id) => id === 'local' || id === 'auto'; // 这两个用基础的语音识别，不用另外下载
     const c = cloudOf(st, s);
-    const sel = `<label class="lpv-row">识别引擎 <select data-v="asr">${list.map((e) => { const off = !e.cloud && e.id !== 'local' && !e.ready; return `<option value="${esc(e.id)}" ${e.id === cur ? 'selected' : ''}${off ? ' disabled' : ''}>${esc((e.cloud ? '云端 · ' : '') + e.label + (off ? '（先在上面下载）' : ''))}</option>`; }).join('')}</select></label>`;
+    const sel = `<label class="lpv-row">识别引擎 <select data-v="asr">${list.map((e) => { const off = !e.cloud && !base(e.id) && !e.ready; return `<option value="${esc(e.id)}" ${e.id === cur ? 'selected' : ''}${off ? ' disabled' : ''}>${esc((e.cloud ? '云端 · ' : '') + e.label + (off ? '（先在上面下载）' : ''))}</option>`; }).join('')}</select></label>`;
     if (!c) return sel;
     const id = esc(c.id);
     return sel + `<p class="lpv-need" role="note">声音会发给你选的服务商（${esc(c.vendor)}）识别，不再只在这台电脑上处理。云端没成功时自动改用本机识别（要先下载）。</p>
@@ -859,6 +1220,7 @@
   async function onClick(e) {
     const b = e.target.closest('button'); if (!b) return;
     if (b.dataset.v === 'close') return dlg.close();
+    if (b.dataset.v === 'tts-system') { try { V.st = await call('settings', { tts: 'system' }); dlg.dataset.need = ''; } catch (er) { say(er.message, 'err'); } renderSettings(); return mounted.forEach((a) => a.paint()); }
     if (b.dataset.dl) { try { V.st = await call('download', { what: b.dataset.dl }); } catch (er) { say(er.message, 'err'); } return renderSettings(); }
     if (b.dataset.v === 'pause') { V.st = await call('pause', {}).catch(() => V.st); return renderSettings(); }
     if (b.dataset.v === 'key-save') {
@@ -889,7 +1251,7 @@
     const t = e.target;
     if (t.dataset.f) return save({ wordsFull: collectWords() });
     const k = t.dataset.v;
-    if (k === 'punct' || k === 'autoListen') return save({ [k]: t.checked });
+    if (k === 'punct' || k === 'autoListen' || k === 'progress') return save({ [k]: t.checked });
     if (k === 'speed') return save({ speed: Number(t.value) }).then(renderSettings);
     if (k === 'lang' || k === 'systemVoice') return save({ [k]: t.value });
     if (k === 'tts') return save({ tts: t.value }).then(renderSettings);

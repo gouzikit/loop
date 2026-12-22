@@ -5,6 +5,7 @@
 // 消息：{ id, op, ... } → { id, ok, ... }；朗读另外多次回 { id, chunk, rate } 再回 { id, ok, done }。
 const path = require('path');
 const Q = require('./voice-qwen3.js');
+const { pausePunct } = require('./voice-text.js');
 
 const RT = process.env.VPSC_VOICE_RT;
 let sh;
@@ -21,7 +22,8 @@ function get(kind, cfg, make) {
   return obj;
 }
 
-const asr = (c) => get('asr', c, () => new (load().OfflineRecognizer)({
+// 默认识别和高精度各留一个：「自动」档一句话可能两个都用，共用一格会来回重新加载
+const asr = (c) => get(c.qwen3 ? 'asr-qwen3' : 'asr', c, () => new (load().OfflineRecognizer)({
   featConfig: { sampleRate: 16000, featureDim: 80 },
   modelConfig: c.qwen3 // 高精度档：Qwen3-ASR（自带标点；热词写在配置里，换词要重建，键里带着热词所以词表变了下次自动重建）
     ? { qwen3Asr: { convFrontend: c.convFrontend, encoder: c.encoder, decoder: c.decoder, tokenizer: c.tokenizer, hotwords: c.hotwords || '' }, tokens: '', numThreads: c.threads || 4, provider: 'cpu', debug: 0 }
@@ -47,31 +49,70 @@ const tts = (c) => get('tts', c, () => new (load().OfflineTts)({
   ruleFsts: c.ruleFsts || '', maxNumSentences: 1,
 }));
 
-// 语音模式：每个会话一个 VAD，边收边断句
+// 语音模式：每个会话一个 VAD，边收边断句。断句器判「开口」偏晚：平常少句首约 0.2 秒（「停一下」听成「听一下」），
+// 开头说得轻时整个词都会漏（「打开回环，看一下…」只剩「看一下…」）。调高它的灵敏度会让杂音、回声更容易误触发，所以判断照旧，
+// 只在断出一句后从自己留的录音里往回找真正的开头：至少多带 0.3 秒；再往前有明显声音、中间没静够 0.6 秒的也算这一句，最多 2 秒，不越过上一段
+const LEAD = 4800, LEAD_MAX = 32000, LEAD_GAP = 9600, KEEP = 48000, FRAME = 1600;
+const rms = (a, from) => { let s = 0; for (let i = from; i < from + FRAME; i++) s += a[i] * a[i]; return Math.sqrt(s / FRAME); };
+function leadFrom(v, start) {
+  const low = Math.max(v.histAt, v.lastEnd, start - LEAD_MAX);
+  let floor = Infinity; // 环境底噪：留着的录音里最轻的 0.1 秒
+  for (let p = v.histAt; p + FRAME <= start; p += FRAME) floor = Math.min(floor, rms(v.hist, p - v.histAt));
+  const loud = Math.max(0.012, floor * 3);
+  let first = start;
+  for (let p = start - FRAME; p >= low && first - p <= LEAD_GAP; p -= FRAME) if (rms(v.hist, p - v.histAt) >= loud) first = p;
+  return Math.max(low, Math.min(start - LEAD, first - FRAME));
+}
+function takeSegs(v, segs) {
+  while (!v.isEmpty()) {
+    const s = v.front(), body = Float32Array.from(s.samples), start = Number(s.start);
+    const from = leadFrom(v, start), pre = start > from ? v.hist.subarray(from - v.histAt, start - v.histAt) : [];
+    const out = new Float32Array(pre.length + body.length);
+    out.set(pre); out.set(body, pre.length);
+    segs.push(out);
+    if (Number.isFinite(start)) v.lastEnd = start + body.length;
+    v.pop();
+  }
+}
 const vads = new Map();
 function vadOf(sid, c) {
   let v = vads.get(sid);
   if (!v) {
     v = newVad(c, c.max || 30); // 高精度档时 max 降到 18 秒，一句话不超过它能识别的长度
     v.rest = new Float32Array(0);
+    v.openAt = -1; // 正在说的这一段从哪开始（没人说话是 -1），边说边出字用
+    v.hist = new Float32Array(0); v.histAt = 0; v.lastEnd = 0; // 留着的录音、它从第几个采样开始、上一段的结尾
     vads.set(sid, v);
   }
   return v;
 }
 
+// 识别放到插件自己的线程里做，断句和打断不用等它（8 秒录音默认识别约 0.3 秒，高精度要一两秒）；同一个识别器一次只做一段
+const lines = new WeakMap();
+function decode(rec, s) {
+  if (typeof rec.decodeAsync !== 'function') { rec.decode(s); return rec.getResult(s); }
+  const run = (lines.get(rec) || Promise.resolve()).catch(() => {}).then(() => rec.decodeAsync(s)).then(() => rec.getResult(s));
+  lines.set(rec, run);
+  return run;
+}
+
 const stops = new Set();
 const ops = {
   warm(m) { if (m.asr) asr(m.asr); if (m.punct) punct(m.punct); if (m.tts) tts(m.tts); return {}; },
-  asr(m) {
+  async asr(m) {
     const rec = asr(m.asr), texts = [];
+    let last = null;
     for (const samples of pieces(m.samples, m.split)) {
       const s = rec.createStream();
       s.acceptWaveform({ samples, sampleRate: 16000 });
-      rec.decode(s);
-      texts.push(rec.getResult(s).text || '');
+      last = await decode(rec, s);
+      texts.push(last.text || '');
     }
     let text = Q.joinTexts(texts);
-    if (text && m.punct) text = punct(m.punct).addPunct(text);
+    if (text && m.punct) {
+      text = punct(m.punct).addPunct(text);
+      if (texts.length === 1) text = pausePunct(text, last.tokens, last.timestamps); // 时间只在整段一次识别时对得上
+    }
     return { text, pieces: texts.length };
   },
   listen(m) {
@@ -79,14 +120,25 @@ const ops = {
     let buf = m.samples;
     if (v.rest.length) { const b = new Float32Array(v.rest.length + buf.length); b.set(v.rest); b.set(buf, v.rest.length); buf = b; }
     let i = 0;
-    const segs = [];
-    for (; i + 512 <= buf.length; i += 512) {
+    const segs = [], whole = buf.length - buf.length % 512;
+    const h = new Float32Array(v.hist.length + whole); h.set(v.hist); h.set(buf.subarray(0, whole), v.hist.length); v.hist = h;
+    for (; i < whole; i += 512) {
       v.acceptWaveform(buf.subarray(i, i + 512));
-      while (!v.isEmpty()) { segs.push(Float32Array.from(v.front().samples)); v.pop(); }
+      takeSegs(v, segs);
     }
     v.rest = buf.slice(i);
-    if (m.end) { v.flush(); while (!v.isEmpty()) { segs.push(Float32Array.from(v.front().samples)); v.pop(); } vads.delete(m.sid); }
+    if (m.end) { v.flush(); takeSegs(v, segs); vads.delete(m.sid); }
+    if (!v.isDetected()) v.openAt = -1;
+    else if (v.openAt < 0 || segs.length) v.openAt = leadFrom(v, Math.max(v.histAt, v.histAt + v.hist.length - LEAD));
+    if (!v.isDetected() && v.hist.length > KEEP) { v.histAt += v.hist.length - KEEP; v.hist = v.hist.slice(-KEEP); } // 没人说话时只留 3 秒
     return { speech: !m.end && v.isDetected(), segs };
+  },
+  // 正在说、还没断句的这一段（最多最近 max 秒）；没人在说回空。只读，不影响断句
+  peek(m) {
+    const v = vads.get(m.sid);
+    if (!v || v.openAt < 0) return { samples: null };
+    const from = Math.max(0, v.openAt - v.histAt, v.hist.length - m.max * 16000);
+    return { samples: v.hist.slice(from), cut: from > v.openAt - v.histAt };
   },
   'listen-end'(m) { vads.delete(m.sid); return {}; },
   async tts(m) {

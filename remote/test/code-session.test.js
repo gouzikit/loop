@@ -598,6 +598,7 @@ function phoneCode(t, options = {}) {
       if (msg.method === 'session/new') return send({ id: msg.id, result: { sessionId: 'agy1' } });
       if (msg.method === 'session/prompt') { cli.started = true; cli.prompt = msg.id; return; }
       if (msg.method === 'turn/start') cli.started = true;
+      if (msg.method === 'turn/steer') { (cli.steers ||= []).push(msg.params); if (cli.noSteer) return send({ id: msg.id, error: { code: -32601, message: 'method not found' } }); }
       send({ id: msg.id, result: { thread: { id: 'thread1' }, turn: { id: 'turn1' } } });
     });
     return child;
@@ -1865,6 +1866,63 @@ test('手机 Code 会话允许只认给出授权的配对，电脑能查看并�
   assert.ok(last);
   assert.equal((await post({ action: 'approve', id, aid: last.aid, decision: 'reject' }, 'console'))[0], 200);
   await finish(id);
+});
+
+test('补充一句：送进正在跑的这一轮，收到回执才从待发里拿掉；不支持、带命令或引用、普通排队都照旧等下一轮', async t => {
+  const { make, start, finish, post, get, children } = phoneCode(t);
+  const id = await make(), cli = await start(id);
+  const send = (text, extra = { into: true }) => post({ action: 'send', id, text, ...extra }, 'console');
+  const now = () => get(id, 'console');
+  assert.equal((await send('测试也要改'))[1].queued, true);
+  const d = await waitUntil(async () => { const x = await now(); return x.msgs.some(m => m.into) && x; }, 3000);
+  assert.deepEqual(cli.steers, [{ threadId: 'thread1', expectedTurnId: 'turn1', input: [{ type: 'text', text: '测试也要改' }] }]);
+  assert.equal(d.queue.length, 0); assert.equal(d.running, true);
+  const m = d.msgs.at(-1); assert.equal(m.role, 'sys'); assert.equal(m.text, '补充：测试也要改');
+  cli.noSteer = true;
+  await send('没送进去的'); await waitUntil(() => cli.steers.length === 2, 3000);
+  await send('/compact'); await send('看 @README.md'); await send('普通排队', {});
+  assert.equal(cli.steers.length, 2, '命令、引用、普通排队不送进去');
+  assert.deepEqual((await now()).queue.map(q => q.text), ['没送进去的', '/compact', '看 @README.md', '普通排队']);
+  cli.send({ method: 'turn/completed', params: { turn: { status: 'completed' } } });
+  await waitUntil(() => children.length === 2 && children[1].started, 5000); // 没送进去的那句照常开下一轮
+  assert.ok((await now()).msgs.some(x => x.role === 'user' && x.text === '没送进去的'));
+  await post({ action: 'stop', id }, 'console');
+});
+
+test('语音口头批准：只有白名单检查命令和工作文件夹里的普通文件行；高危、删除、后台、看不全的一律 403；提交时重新核对；不能口头「本会话都允许」', async t => {
+  const { make, start, post, get, cs, proj, fresh } = phoneCode(t);
+  const id = await make(), cli = await start(id);
+  let n = 0;
+  const request = async (params) => {
+    cli.send({ id: ++n, method: 'item/' + (params.command ? 'commandExecution' : 'fileChange') + '/requestApproval', params });
+    return waitUntil(async () => (await get(id, 'console')).pendingApproval, 2000);
+  };
+  const say = (aid, decision, extra = {}) => post({ action: 'approve', id, aid, decision, via: 'voice', ...extra }, 'console');
+  const settle = () => waitUntil(() => cli.replies.length === n, 3000);
+  for (const params of [{ command: 'rm -rf out' }, { command: 'git push' }, { command: 'sudo whoami' }, { command: 'find . -delete' }, { command: 'cat a.txt; node evil.js' }, { command: 'echo hi\nnode x.js' },
+    { command: 'git diff --output=src/a.js' }, { command: 'node deploy.js' }, { command: 'npm install left-pad' }, { command: 'npm test', run_in_background: true },
+    { changes: [{ path: '.env' }] }, { changes: [{ path: '../other.txt' }] }, { changes: [{ path: 'package.json' }] }, { changes: [{ path: 'run.cmd' }] }, { changes: [{ path: 'a.txt' }], grantRoot: '/' }]) {
+    const card = await request(params), what = JSON.stringify(params);
+    assert.equal(card.voiceOk, undefined, what);
+    assert.equal((await say(card.aid, 'allow', { voiceOk: true }))[0], 403, what);
+    assert.equal(cli.replies.length, n - 1, '没放行：' + what);
+    assert.equal((await say(card.aid, 'reject'))[0], 200, '拒绝随时可以：' + what); await settle();
+    assert.equal(cli.replies.at(-1).decision, 'decline');
+  }
+  for (const params of [{ command: 'npm test' }, { command: 'git status' }, { changes: [{ path: 'notes.txt' }] }]) {
+    const card = await request(params);
+    assert.equal(card.voiceOk, true, JSON.stringify(params));
+    assert.equal((await say(card.aid, 'allow_session'))[0], 400);
+    assert.equal((await say('ap-other', 'allow'))[0], 409, '不是这张卡');
+    assert.equal((await say(card.aid, 'allow'))[0], 200); await settle();
+    assert.equal(cli.replies.at(-1).decision, 'accept');
+  }
+  assert.deepEqual(cs._t.sessions.get(id).sessionAllows || [], [], '只批这一次');
+  // 念的时候没问题、批准前被换成链接：重新核对会拦住
+  const late = await request({ changes: [{ path: 'late.txt' }] }); assert.equal(late.voiceOk, true);
+  fs.symlinkSync(fresh, path.join(proj, 'late.txt'), 'junction');
+  assert.equal((await say(late.aid, 'allow'))[0], 403);
+  assert.equal((await say(late.aid, 'reject'))[0], 200); await settle();
 });
 
 test('手机 Code 批准使用电脑原卡，风险目录、链接和命令只能拒绝，普通会话允许不会跳过下次风险核对', async t => {

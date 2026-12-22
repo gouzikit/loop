@@ -777,8 +777,27 @@
       input: () => $id('cm-input'),
       hints: () => { const d = String(CM.dir || '').replace(/[\\/]+$/, ''); return d ? [d.split(/[\\/]/).pop()] : []; },
       bar: () => $id('cm-voice')?.closest('.lp-composer'),
-      mode: { send: voiceSend, sess: S0, active: onCode },
+      mode: { send: voiceSend, stop: voiceStop, add: voiceAdd, approve: voiceApprove, sess: S0, active: onCode },
     }) || null;
+  }
+  // 语音模式里「补充一句」：进待发，后端同时送进正在跑的这一轮（送得进的话）。不碰输入框里的草稿
+  async function voiceAdd(text) {
+    const s = S0();
+    if (!s?.running || !pCan('POST', '/flow/code/session', 'send')) return voiceSend(text);
+    const r = await act({ action: 'send', text, into: true });
+    return Boolean(r && r.id === s.id);
+  }
+  // 语音模式里口头批准 / 拒绝：批准只限后端标了 voiceOk 的卡，而且只批这一次；后端收到后还会再核对
+  async function voiceApprove(aid, decision) {
+    const s = S0(), a = s?.pendingApproval;
+    if (!a || a.aid !== aid || !['allow', 'reject'].includes(decision) || decision === 'allow' && a.voiceOk !== true) return false;
+    if (!pCan('POST', '/flow/code/session', 'approve')) return false;
+    return await decide({ dataset: { id: s.id, request: aid, version: String(CM.version) } }, 'approve', { decision, via: 'voice' }) === true;
+  }
+  // 语音模式里喊「停一下」：和点停止按钮一样。返回 false = 没停成
+  async function voiceStop() {
+    if (!deskStartup() && !S0()?.running || !pCan('POST', '/flow/code/session', 'stop')) return false;
+    return await stop() !== null;
   }
   // 语音模式说完一句：当一条消息发出去，输入框里原来的草稿留着
   async function voiceSend(text) {
@@ -1428,8 +1447,9 @@
     const current = which === 'approve' ? s?.pendingApproval?.aid : s?.pendingQuestion?.qid;
     return onCode() && !CM.err && s && id === s.id && request && request === current && Number(version) === CM.version;
   }
+  // 返回 true = 后端收下了
   async function decide(el, action, data) {
-    if (!currentCard(el, action)) return toast('这张卡片已过期，请刷新后核对。', 'warn');
+    if (!currentCard(el, action)) return void toast('这张卡片已过期，请刷新后核对。', 'warn');
     if (action === 'approve' && data?.decision !== 'reject' && inPhone()) {
       const pb = phoneBlockText(S0()?.pendingApproval);
       if (pb) return toast('到电脑上处理：' + pb, 'warn');
@@ -1449,6 +1469,7 @@
       if (decisions.size > 100) decisions.delete(decisions.values().next().value);
     }
     window.lpPhone?.syncDock?.();
+    return Boolean(r && r.id === id);
   }
   function decideApproval(id, aid, decision) {
     const s = S0();

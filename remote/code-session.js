@@ -1668,6 +1668,16 @@ module.exports = function codeSession({
     const once = !phoneBlock && (!canRemember(s, original) || original !== card && !canRemember(s, card));
     return { phoneBlock, ...(once && { phoneOnceOnly: true }) };
   }
+  // 语音模式能不能口头批准这张卡：和「手机上以后都放行」同一套核对，只有白名单里的检查命令、工作文件夹里的普通文件才行。
+  // 删除、后台运行、看不全的、要每次确认的都不行。拿不准就不行。
+  const voiceCard = (card) => Boolean(card) && !card.phoneBlock && !card.phoneOnceOnly && ['execute', 'read', 'edit'].includes(card.kind) && Boolean(card.options?.includes('allow'));
+  function voiceAllowed(s, card, recheck) {
+    if (!voiceCard(card)) return false;
+    try {
+      const risk = recheck ? recheck(card) : phoneApproval(s, card);
+      return !risk.phoneBlock && !risk.phoneOnceOnly;
+    } catch { return false; }
+  }
   function approvalView(card, phone, browser = false) {
     if (!card) return null;
     if (phone && browser) {
@@ -1677,6 +1687,7 @@ module.exports = function codeSession({
     if (phone) return card.phoneOnceOnly ? { ...card, options: card.options.filter(o => o !== 'allow_session') } : card;
     // 电脑卡仍按原来的长度和选项显示。
     const { phoneOnceOnly, ...view } = card;
+    if (voiceCard(card)) view.voiceOk = true; // 只管显示，提交时按 voiceAllowed 再核对一次
     if (view.command) view.command = view.command.slice(0, 500);
     return view;
   }
@@ -2421,6 +2432,20 @@ module.exports = function codeSession({
     s.upd = now();
     await saveSessionAsync(s, ['queue', 'queueHold', 'upd']).catch(() => { /* 保留内存中的草稿 */ });
     return { ...sessionBrief(s, phone), unsent: true };
+  }
+
+  // 补充一句：排进待发的同时，也送进正在跑的这一轮（执行者手上这一步做完就能看到，不用停下重来）。
+  // 收到执行者的回执才从待发里拿掉；没赶上、版本不支持、在执行机上跑的，就照常等下一轮，话不会丢
+  function offerInto(s, run, item) {
+    if (isNodeSession(s) || run?.stopped || typeof run?.addInput !== 'function') return;
+    if (item.images || item.attachments || item.model !== undefined || item.effort !== undefined || item.permMode !== undefined) return;
+    if (/^\s*\/|@/.test(item.text)) return; // 命令和引用要按发消息的路子处理
+    run.addInput(item.text, () => {
+      const i = s.queue?.indexOf(item) ?? -1;
+      if (i >= 0) { s.queue.splice(i, 1); s._queueDirty = true; }
+      pushMsg(s, 'sys', '补充：' + item.text, { into: true, ...(run.turn && { turnN: run.turn.n }) });
+      void saveSessionAsync(s, ['queue', 'msgs', 'n', 'upd']).catch(() => { /* 内存里已经是对的，下次保存会带上 */ });
+    });
   }
 
   async function dequeueNextMessage(s, run) {
@@ -4219,6 +4244,7 @@ module.exports = function codeSession({
         const stopping = activeRun?.stopped && !activeRun.forceDequeue;
         if (stopping) s.queueHold = s._queueHoldDirty = true;
         await saveSessionAsync(s, stopping ? ['queue', 'queueHold', 'upd'] : ['queue', 'upd']);
+        if (b.into && !stopping && !opts.phone) offerInto(s, activeRun, qItem);
       }
       return { ...sessionBrief(s, opts.phone), queued: true, qid: qItem.qid };
     }
@@ -7042,6 +7068,12 @@ module.exports = function codeSession({
           const reason = typeof b.reason === 'string' ? redact(b.reason).slice(0, 200) : '';
           const card = s.pendingApproval;
           const remember = phone && decision === 'allow_session';
+          // 口头批准：只批这一次，而且后端自己再核对一遍，不信页面说的
+          if (b.via === 'voice' && decision !== 'reject') {
+            if (decision !== 'allow') throw fault(400, '口头只能批准这一次');
+            if (!card || card.aid !== aid) throw fault(409, '没有待处理的批准请求');
+            if (!voiceAllowed(s, card, permWaiters.get(aid)?.recheck)) throw fault(403, '这一步不能口头批准，请在屏幕上确认');
+          }
           if (phone) {
             if (!card || card.aid !== aid) throw fault(409, '没有待处理的批准请求');
             // 浏览器配对的手机只能单次放行 test / build 这类检查命令（审计 C4-1），拒绝照常。

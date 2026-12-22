@@ -1612,9 +1612,12 @@ html[data-phone="1"] [data-agv="rules"] { display: none; }
 @keyframes lpv-say { from { transform: scaleY(.3); } to { transform: scaleY(1); } }
 .lpv-st { font-weight: 600; white-space: nowrap; }
 .lpv-note { flex: 1; min-width: 0; color: var(--muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-.lpv-end { font: inherit; font-size: 12.5px; color: var(--text); background: var(--panel2); border: 1px solid var(--line); border-radius: 8px; padding: 5px 10px; cursor: pointer; white-space: nowrap; }
-.lpv-end:hover { background: var(--hover); }
-.lpv-end:focus-visible { outline: 2px solid var(--focus); outline-offset: 1px; }
+/* 边说边出字：临时的字用斜体，和最后结果区分 */
+.lpv-bar.live .lpv-note { color: var(--text); font-style: italic; }
+.lpv-live { max-height: 3.2em; overflow: hidden; padding: 6px 12px; margin-bottom: 6px; border-radius: 10px; background: var(--panel); border: 1px solid var(--line-2); font-size: 13px; line-height: 1.55; font-style: italic; color: var(--muted); overflow-wrap: anywhere; }
+.lpv-end, .lpv-get, .lpv-undo { font: inherit; font-size: 12.5px; color: var(--text); background: var(--panel2); border: 1px solid var(--line); border-radius: 8px; padding: 5px 10px; cursor: pointer; white-space: nowrap; }
+.lpv-end:hover, .lpv-get:hover, .lpv-undo:hover { background: var(--hover); }
+.lpv-end:focus-visible, .lpv-get:focus-visible, .lpv-undo:focus-visible { outline: 2px solid var(--focus); outline-offset: 1px; }
 @media (prefers-reduced-motion: reduce) { .lpv-bar .lpv-lv i, .lpv-mic.busy svg { animation: none !important; } .lpv-mic.on { transition: none; } }
 
 .lpv-dlg { width: min(640px, calc(100vw - 32px)); max-height: calc(100vh - 48px); padding: 0; border: 1px solid var(--line-2); border-radius: 12px; background: var(--panel); color: var(--text); }

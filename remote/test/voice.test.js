@@ -69,6 +69,46 @@ test('听写后按词表纠正：常被听错的写法改回来，项目名只�
   assert.equal(text.fixHeard('mpmx 不动', rows), 'mpmx 不动');
 });
 
+test('听写后纠正：长一点的英文词只听错一个字母就按词表改；短词、词尾变化、文件名和路径不动', () => {
+  const rows = text.mergeRows([]);
+  assert.equal(text.fixHeard('把 typecript 的类型错误修掉', rows), '把 TypeScript 的类型错误修掉');
+  assert.equal(text.fixHeard('为什么drcker容器启动就退出', rows), '为什么 Docker 容器启动就退出');
+  assert.equal(text.fixHeard('打开 dahsboard', rows, ['dashboard']), '打开 dashboard');
+  for (const s of ['看 commits 列表', '用 gitlab 的', '改 dockar.js', '看 src/drcker', '把 cox 打开', '问 rocker 乐队']) assert.equal(text.fixHeard(s, rows), s);
+});
+
+test('听写后纠正：回环自己的词；cloud 看前后文，像在说 Claude 才改，说云端的不动', () => {
+  const rows = text.mergeRows([]), fix = (t, r = rows) => text.fixHeard(t, r);
+  assert.equal(fix('看一下cloud的账号配置'), '看一下 Claude 的账号配置');
+  assert.equal(fix('用 codecs 跑，别用cloud。'), '用 Codex 跑，别用 Claude。');
+  assert.equal(fix('打开cloud code'), '打开 Claude Code');
+  assert.equal(fix('打开回还，把 flow 停掉'), '打开回环，把 Flow 停掉');
+  assert.equal(fix('socks 五代理连不上，socket 五代理也不行'), 'SOCKS5 代理连不上，SOCKS5 代理也不行');
+  assert.equal(fix('在code页新建一个绘画'), '在 Code 页新建一个会话');
+  for (const t of ['把云端 cloud 目录检查一遍', '打开 cloud 目录', '打开 cloud/server.js', '使用 cloud server', '云端 cloud 账号页', '每个 socket 5 秒超时', '这张绘画不错', 'code review 一下', 'workflow 跑完了']) assert.equal(fix(t), t);
+  // 用户把 Claude 从词表删掉：前后文那条也不改
+  assert.equal(fix('别用 cloud', text.mergeRows([{ word: 'Claude', del: true }])), '别用 cloud');
+});
+
+test('按停顿校正标点：没停顿的逗号挪到附近的停顿处或去掉，停得久的补上；没停顿可参考、对不上字时原样', () => {
+  // 「|」表示这里停了 0.7 秒，其余字间隔 0.2 秒
+  const at = (s, long = 0.7) => { const tokens = [], times = []; let t = 0, first = true; for (const c of s) { if (c === '|') { t += long - 0.2; continue; } if (!first) t += 0.2; first = false; tokens.push(c); times.push(t); } return [tokens, times]; };
+  const p = (marked, s, long) => text.pausePunct(marked, ...at(s, long));
+  assert.equal(p('改完以后跑一遍，全量测试没问题就提交。', '改完以后跑一遍全量测试|没问题就提交'), '改完以后跑一遍全量测试，没问题就提交。');
+  assert.equal(p('有问题先告诉我是哪一条，没过，不要直接发布。', '有问题先告诉我|是哪一条没过|不要直接发布'), '有问题先告诉我，是哪一条没过，不要直接发布。');
+  assert.equal(p('先跑测试再提交', '先跑测试|再提交'), '先跑测试，再提交');
+  // 说得快、一路没停：听标点模型的
+  assert.equal(p('先跑测试，再提交，最后发布。', '先跑测试再提交最后发布'), '先跑测试，再提交，最后发布。');
+  // 一两个字的不单独断开；「的」前面不断
+  assert.equal(p('把它删掉。', '把|它删掉'), '把它删掉。');
+  assert.equal(p('这个项目里面的账号配置。', '这个项目里面|的账号配置'), '这个项目里面的账号配置。');
+  // 问号、已有的空格和英文里的点不动
+  const en = [['看', '一', '下', ' node', '.js', '还', '有', '没', '有', '问', '题'], [0, 0.2, 0.4, 0.6, 0.9, 1.8, 2, 2.2, 2.4, 2.6, 2.8]];
+  assert.equal(text.pausePunct('看一下 node.js还有没有问题？', ...en), '看一下 node.js还有没有问题？');
+  assert.equal(text.pausePunct('对不上，的字', ['别', '的'], [0, 1]), '对不上，的字');
+  assert.equal(text.pausePunct('没有时间，信息', undefined, undefined), '没有时间，信息');
+});
+
 test('词表：用户行盖过内置，删掉的内置词记成 del，整表保存只存差异', () => {
   const merged = text.mergeRows([{ word: 'npm', say: '恩皮爱姆', heard: [] }, { word: 'README', del: true }, { word: 'Foo', say: 'fu', heard: '福，富' }]);
   const npm = merged.find((r) => r.word === 'npm');
@@ -478,6 +518,12 @@ test('语音接口：没下载模型时提示下载；下载 / 删除 / 预热�
   await h.post('remove', { what: 'all' });
   assert.deepEqual(h.calls.removed, [['melo'], ['runtime', 'asr', 'vad', 'punct', 'melo']]);
   assert.equal(h.calls.stop, 2, '删之前先停掉识别进程（Windows 上 DLL 被占用删不掉）');
+});
+
+test('语音接口：报进展默认开，能关', async (t) => {
+  const h = harness(t), body = async (p, b) => (await h.post(p, b)).json();
+  assert.equal((await body('settings', {})).settings.progress, true);
+  assert.equal((await body('settings', { progress: false })).settings.progress, false);
 });
 
 test('语音接口：设置校验、整表保存词表只存差异', async (t) => {

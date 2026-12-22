@@ -90,9 +90,10 @@ test('高精度档下载包：大小和 sha256 写死、带国内镜像（钉在
 
 // ---------------------------------------------------------------- Qwen3-ASR：热词、切段、拼接（纯函数）
 test('热词：用户的词排前面，最多 24 条、合计 200 字；带逗号、单个字的跳过；词表 300 条也不超', () => {
-  const rows = text.mergeRows([{ word: 'Qwen3', say: '', heard: [] }, { word: '回环', say: '', heard: [] }, { word: 'a,b', say: '', heard: [] }, { word: 'X', say: '', heard: [] }]);
+  const rows = text.mergeRows([{ word: 'Qwen3', say: '', heard: [] }, { word: '小程序', say: '', heard: [] }, { word: 'a,b', say: '', heard: [] }, { word: 'X', say: '', heard: [] }]);
   const hw = Q.hotwords(rows).split(',');
-  assert.deepEqual(hw.slice(0, 2), ['Qwen3', '回环']);
+  assert.deepEqual(hw.slice(0, 2), ['Qwen3', '小程序']);
+  assert.ok(['Codex', 'Claude', '回环', 'SOCKS5'].every((w) => hw.includes(w)), '回环自己的词排在内置词最前，名额内一定有');
   assert.ok(!hw.includes('a') && !hw.includes('X'));
   assert.ok(hw.length <= Q.HOT_MAX);
   const many = text.mergeRows(Array.from({ length: 300 }, (_, i) => ({ word: 'projectword' + i, say: '', heard: [] })));
@@ -189,11 +190,62 @@ test('常驻进程：热词变了下次识别时才重建识别器（懒重建�
   assert.equal((await w.call('asr', { samples: long, asr: { model: 'm', tokens: 't' } })).text, 'S3b-1h400d', 'Fun-ASR-Nano 照旧整段识别');
 });
 
+test('常驻进程：语音模式每段往前多带 0.3 秒录音（断句器开口判得晚，会少句首的字）；不越过上一段，一直说被强切的两段不重叠', async (t) => {
+  const w = fakeRuntime(t), R = 16000;
+  // 0–3 秒安静；3–4 秒说话；停 0.4 秒；4.4–5 秒又说。0.05 是断句器没认出来的轻声开头
+  const f = new Float32Array(R * 6);
+  f.fill(0.05, R * 2.8, R * 3); f.fill(0.3, R * 3, R * 4); f.fill(0.05, R * 4.35, R * 4.4); f.fill(0.3, R * 4.4, R * 5);
+  const segs = [];
+  for (let i = 0; i < f.length; i += 1600) segs.push(...(await w.call('listen', { sid: 'lead', samples: f.slice(i, i + 1600), vad: { model: 'v', max: 30 } })).segs);
+  assert.equal(segs.length, 2);
+  assert.ok(Math.abs(segs[0].length - R * 1.3) < 600, String(segs[0].length));
+  assert.ok(Math.abs(segs[0][4000] - 0.05) < 0.001 && segs[0][500] === 0, '带上的是开口前真实的录音');
+  assert.ok(segs[1].length > R * 0.85 && segs[1].length < R * 0.95, String(segs[1].length));
+  // 开头说得轻、断句器没认出来：往回找到真正的开头；隔了 0.6 秒以上的响动、持续的底噪不算
+  const lead = async (sid, build) => { const g = new Float32Array(R * 6); build(g); return (await w.call('listen', { sid, samples: g, end: true, vad: { model: 'v', max: 30 } })).segs[0].length / R; };
+  const talk = (g) => g.fill(0.3, R * 4, R * 5);
+  assert.ok(Math.abs(await lead('soft', (g) => { g.fill(0.08, R * 2.7, R * 3.6); talk(g); }) - 2.4) < 0.2);
+  assert.ok(Math.abs(await lead('far', (g) => { g.fill(0.08, R * 2, R * 3.1); talk(g); }) - 1.3) < 0.1);
+  assert.ok(Math.abs(await lead('hum', (g) => { g.fill(0.08); talk(g); }) - 1.3) < 0.1);
+  const long = (await w.call('listen', { sid: 'cut', samples: new Float32Array(R * 5).fill(0.3), end: true, vad: { model: 'v', max: 2 } })).segs;
+  assert.equal(long.reduce((n, s) => n + s.length, 0), Math.floor(R * 5 / 512) * 512, '强切的几段首尾相接，不重复');
+});
+
+test('常驻进程：边说边出字取正在说的这一段（带开头、最多最近几秒），没人说话回空，不影响断句', async (t) => {
+  const w = fakeRuntime(t), R = 16000, vad = { model: 'v', max: 30 };
+  const feed = (n, v) => w.call('listen', { sid: 'pk', samples: new Float32Array(R * n).fill(v), vad });
+  assert.equal((await w.call('peek', { sid: 'none', max: 6 })).samples, null);
+  await feed(2, 0);
+  assert.equal((await w.call('peek', { sid: 'pk', max: 6 })).samples, null);
+  await feed(2, 0.3);
+  const a = await w.call('peek', { sid: 'pk', max: 6 });
+  assert.ok(a.samples.length > R * 1.9 && a.samples.length < R * 2.7, String(a.samples.length)); assert.equal(a.cut, false);
+  await feed(8, 0.3);
+  const b = await w.call('peek', { sid: 'pk', max: 6 });
+  assert.equal(b.samples.length, R * 6); assert.equal(b.cut, true);
+  const end = await feed(1, 0);
+  assert.equal(end.segs.length, 1); assert.ok(end.segs[0].length > R * 10, '偷看过以后整段还是完整的');
+  assert.equal((await w.call('peek', { sid: 'pk', max: 6 })).samples, null);
+});
+
+test('语音服务：边说边出字只用本机默认识别、不加标点；没下载就说明不可用；没这个会话回空', async (t) => {
+  const have = new Set(['runtime', 'asr', 'vad', 'punct', 'qwen3']), s = service(t, have);
+  s.say = '把 readmi 改一下';
+  assert.deepEqual(await s.post('peek', null, pcm(2)), { text: '把 README 改一下' });
+  let m = s.calls.at(-1)[1];
+  assert.equal(m.asr.qwen3, undefined); assert.ok(!m.punct); assert.equal(m.samples.length, 32000);
+  assert.deepEqual(await s.post('peek', null, pcm(7)), { text: '…把 README 改一下' });
+  assert.equal(s.calls.at(-1)[1].samples.length, 96000);
+  assert.deepEqual(await s.post('peek?sid=vmnobody1', null, pcm(0)), { text: '' });
+  have.delete('asr');
+  assert.deepEqual(await s.post('peek', null, pcm(2)), { text: '', off: true });
+});
+
 // ---------------------------------------------------------------- Qwen3-ASR：接到语音服务（假常驻进程）
 function service(t, have) {
-  const dir = tmp(t), calls = [], removed = [];
+  const dir = tmp(t), calls = [], removed = [], s = { dir, calls, removed, say: '把版本号改成一点二点二五' };
   const worker = {
-    async call(op, msg) { calls.push([op, msg]); return op === 'asr' ? { text: '把版本号改成一点二点二五' } : op === 'listen' ? { speech: false, segs: msg.end ? [new Float32Array(16000)] : [] } : {}; },
+    async call(op, msg) { calls.push([op, msg]); if (op === 'asr' && msg.asr.qwen3 && s.qwenFails) throw new Error('坏了'); return op === 'asr' ? { text: s.say } : op === 'listen' ? { speech: false, segs: msg.end ? [new Float32Array(16000)] : [] } : {}; },
     stream() { return { id: 1, done: Promise.resolve() }; }, stop() {}, running: () => false, hold() {}, release() {},
   };
   const P = { view: () => ({}), busy: () => false, sizeOf: () => 0, has: (id) => have.has(id), ready: (...ids) => ids.every((id) => have.has(id)), download() {}, cancel() {},
@@ -205,15 +257,56 @@ function service(t, have) {
   t.after(() => { voice.close(); srv.close(); });
   const base = new Promise((r) => srv.listen(0, '127.0.0.1', () => r(`http://127.0.0.1:${srv.address().port}/api/voice/`)));
   const post = async (p, body, raw) => (await fetch((await base) + p, { method: 'POST', headers: { 'x-voice': '1', ...(raw ? {} : { 'content-type': 'application/json' }) }, body: raw || JSON.stringify(body || {}) })).json();
-  return { dir, calls, removed, post };
+  return Object.assign(s, { post });
 }
 const pcm = (sec) => floatToPcm(new Float32Array(16000 * sec).fill(0.3));
+
+test('常驻进程：默认识别和高精度轮着用不重新加载；识别走插件的异步接口时不堵断句', async (t) => {
+  const w = fakeRuntime(t), f = new Float32Array(16000).fill(0.3), nano = { model: 'm', tokens: 't' }, split = { max: 20, vad: '' };
+  const say = async (asr) => (await w.call('asr', { samples: f, asr, split: asr.qwen3 ? split : undefined })).text;
+  assert.deepEqual([await say(nano), await say(qcfg('回环')), await say(nano), await say(qcfg('回环'))], ['S1b-1h10d', 'Q2b1h10d', 'S1b-1h10d', 'Q2b1h10d']);
+  const rt = tmp(t), dir = path.join(rt, 'node_modules', 'sherpa-onnx-node');
+  fs.mkdirSync(dir, { recursive: true });
+  fs.writeFileSync(path.join(dir, 'index.js'), FAKE_SHERPA + // 假的异步识别：等断句收到录音才算识别完（断句要是被识别堵住，这里就永远等不到）
+    `let busy = 0, heard; const gate = new Promise((r) => { heard = r; });
+    const feed = Vad.prototype.acceptWaveform; Vad.prototype.acceptWaveform = function (f) { heard(); return feed.call(this, f); };
+    OfflineRecognizer.prototype.decodeAsync = async function () { if (busy++) throw new Error('同一个识别器叠着用了'); await gate; busy--; };\n`);
+  const w2 = workerMgr({ rt: () => rt, idleMs: 60e3 });
+  t.after(() => w2.stop());
+  const order = [];
+  await Promise.all([
+    w2.call('asr', { samples: f, asr: nano }).then(() => order.push('识别一')), w2.call('asr', { samples: f, asr: nano }).then(() => order.push('识别二')),
+    w2.call('listen', { sid: 'x', samples: f, vad: { model: 'v', max: 30 } }).then(() => order.push('断句')),
+  ]);
+  assert.deepEqual(order, ['断句', '识别一', '识别二']);
+});
+
+test('语音服务：自动档——没下高精度就用默认识别；下了以后听写用高精度，语音模式先用默认、听到英文词才复核；高精度出错退回默认', async (t) => {
+  const have = new Set(['runtime', 'asr', 'vad']);
+  const s = service(t, have);
+  const used = () => s.calls.splice(0).filter(([op]) => op === 'asr').map(([, m]) => (m.asr.qwen3 ? '高精度' : '默认'));
+  assert.equal((await s.post('settings', {})).settings.asr, 'auto', '新装默认自动');
+  await s.post('recognize', null, pcm(2));
+  assert.deepEqual(used(), ['默认']);
+  have.add('qwen3');
+  await s.post('recognize', null, pcm(2));
+  assert.deepEqual(used(), ['高精度']);
+  await s.post('listen?sid=vmauto0001&end=1', null, pcm(1));
+  assert.deepEqual(used(), ['默认'], '没有英文词不复核，保持快');
+  s.say = '用 clock 看一下';
+  await s.post('listen?sid=vmauto0002&end=1', null, pcm(1));
+  assert.deepEqual(used(), ['默认', '高精度']);
+  s.qwenFails = true;
+  assert.equal((await s.post('recognize', null, pcm(2))).text, '用 clock 看一下');
+  assert.deepEqual(used(), ['高精度', '默认']);
+  assert.equal((await s.post('settings', { asr: 'local' })).settings.asr, 'local', '也能固定用默认识别');
+});
 
 test('语音服务：高精度档没下好不让选；选上后识别走 Qwen3（带热词、切段，不叠标点），结果照样过纠错和数字还原', async (t) => {
   const have = new Set(['runtime', 'asr', 'vad', 'punct']);
   const s = service(t, have);
   let st = await s.post('settings', { asr: 'qwen3' });
-  assert.equal(st.settings.asr, 'local', '没下载不让选');
+  assert.equal(st.settings.asr, 'auto', '没下载不让选');
   assert.ok(st.engines.asr.some((e) => e.id === 'qwen3' && !e.ready));
   have.add('qwen3');
   st = await s.post('settings', { asr: 'qwen3' });

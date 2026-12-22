@@ -417,3 +417,91 @@ test('L2-03a：probeClaudeCommands 启动参数包含 --strict-mcp-config 与 --
   const idx = calls[0].args.indexOf('--setting-sources');
   assert.ok(idx >= 0 && calls[0].args[idx + 1] === 'user', '应传 --setting-sources user');
 });
+
+test('Codex 断线会自己重连：说了还会重试就接着等，半句话不重复；不再重试才算失败', async (t) => {
+  const rig = async () => {
+    const x = { acts: [], texts: [], done: false }; let child;
+    const driver = createCodeDriver({ bins: { codex: process.execPath }, execFileSync: () => '1.0.0',
+      spawn() {
+        const reply = (id, result) => setImmediate(() => x.emit({ id, result }));
+        const stdin = Object.assign(new EventEmitter(), { end() {}, write(s) {
+          const m = JSON.parse(s); if (m.method === 'turn/start') x.started = true;
+          if (m.id !== undefined && m.method) reply(m.id, { thread: { id: 't1' }, turn: { id: 'u1' } });
+        } });
+        return (child = Object.assign(new EventEmitter(), { stdout: new EventEmitter(), stderr: new EventEmitter(), stdin, pid: 0, kill() {} }));
+      } });
+    t.after(() => driver.close());
+    x.emit = (o) => child.stdout.emit('data', JSON.stringify({ jsonrpc: '2.0', ...o }) + '\n');
+    x.note = (method, params) => x.emit({ method, params: { threadId: 't1', ...params } });
+    x.turn = driver.runCodexTurn({ sessionId: 's', turnN: 1, executor: 'codex', cwd: process.cwd(), run: {}, promptText: 'hi', permMode: 'plan', permCap: { native: 'untrusted', sandbox: 'read-only' },
+      onActivity: (state, label) => x.acts.push([state, label]), onText: (s) => x.texts.push(s), async requestApproval() { return { decision: 'reject' }; } }).then((r) => { x.done = true; return r; });
+    for (let i = 0; i < 400 && !x.started; i++) await new Promise((r) => setImmediate(r));
+    for (let i = 0; i < 5; i++) await new Promise((r) => setImmediate(r));
+    return x;
+  };
+  // 字段照本机 codex app-server 实录
+  const retry = (n) => ({ error: { message: `Reconnecting... ${n}/5`, codexErrorInfo: { responseStreamDisconnected: { httpStatusCode: null } } }, willRetry: true, turnId: 'u1' });
+  const keep = setInterval(() => {}, 60000); t.after(() => clearInterval(keep));
+  const a = await rig();
+  a.note('item/agentMessage/delta', { delta: '我先看' });
+  a.note('error', retry(1)); a.note('error', retry(2));
+  for (let i = 0; i < 5; i++) await new Promise((r) => setImmediate(r));
+  assert.equal(a.done, false, '还在重连，这一轮不能停');
+  assert.deepEqual(a.acts.at(-1), ['thinking', '连接断了，正在重连 2/5']);
+  a.note('item/started', { item: { type: 'commandExecution', id: 'c1', command: 'ls' } });
+  assert.deepEqual(a.texts, [], '断线前的半句话会重说，不留着');
+  a.note('item/completed', { item: { type: 'agentMessage', id: 'm1', text: '我先看看文件。' } });
+  a.note('turn/completed', { turn: { id: 'u1', status: 'completed' } });
+  assert.equal((await a.turn).ok, true); assert.deepEqual(a.texts, ['我先看看文件。']);
+  const b = await rig();
+  b.note('error', retry(5));
+  b.note('error', { error: { message: '连不上服务器' }, willRetry: false, turnId: 'u1' });
+  const r = await b.turn; assert.equal(r.failed, true); assert.match(r.errText, /连不上服务器/);
+});
+
+test('Claude 中途补充：输入一直开着，回放才算收到；出结果就关输入；收尾时才送到的等它再做一轮，花费不重复算；不支持的版本照旧', async (t) => {
+  t.mock.method(require('node:http'), 'createServer', () => Object.assign(new EventEmitter(), { address: () => ({ port: 3347 }), close() {}, unref() {}, listen(_p, _h, ready) { ready(); } }));
+  const rig = (supportsInto, promptText = '改一下', intoWaitMs) => {
+    const x = { writes: [], ended: 0, args: null, costs: [], texts: [], run: {} };
+    const driver = createCodeDriver({ bins: { claude: process.execPath }, cliCaps: { claude: { supportsInto } }, execFileSync: () => '1.0.0', ...(intoWaitMs && { intoWaitMs }),
+      spawn(_exe, args) {
+        x.args = args;
+        x.proc = Object.assign(new EventEmitter(), { stdout: new EventEmitter(), stderr: new EventEmitter(), kill() {},
+          stdin: Object.assign(new EventEmitter(), { write(s) { x.writes.push(s); }, end(s) { if (s) x.writes.push(s); x.ended++; } }) });
+        return x.proc;
+      } });
+    t.after(() => driver.close());
+    x.turn = driver.runClaudeTurn({ sessionId: 's', turnN: 1, executor: 'claude', cwd: process.cwd(), run: x.run, promptText, permMode: 'ask', permCap: { native: 'default' },
+      onCost: (c) => x.costs.push(c), onText: (s) => x.texts.push(s), async requestApproval() { return { decision: 'reject' }; } });
+    x.emit = (e) => x.proc.stdout.emit('data', JSON.stringify(e) + '\n');
+    x.replay = (text) => x.emit({ type: 'user', isReplay: true, message: { role: 'user', content: [{ type: 'text', text }] } });
+    x.ready = async () => { for (let i = 0; i < 200 && !x.writes.length; i++) await new Promise((r) => setImmediate(r)); };
+    return x;
+  };
+  const a = rig(true); await a.ready();
+  assert.ok(a.args.includes('--replay-user-messages') && a.args.includes('stream-json'));
+  assert.equal(a.ended, 0); assert.equal(JSON.parse(a.writes[0]).message.content[0].text, '改一下');
+  let acks = 0;
+  a.replay('改一下');
+  assert.equal(a.run.addInput('测试也要改', () => acks++), true); assert.equal(acks, 0);
+  assert.equal(JSON.parse(a.writes[1]).message.content[0].text, '测试也要改');
+  a.replay('测试也要改'); assert.equal(acks, 1);
+  a.run.addInput('最后一句', () => acks++);
+  a.emit({ type: 'result', total_cost_usd: 0.5, result: '好了' }); assert.equal(a.ended, 0, '还有一句没回执，先不关');
+  a.replay('最后一句'); assert.equal(acks, 2);
+  a.emit({ type: 'result', total_cost_usd: 0.7, result: '都好了' }); assert.equal(a.ended, 1);
+  assert.equal(a.run.addInput, null);
+  a.proc.emit('close', 0);
+  const r = await a.turn; assert.equal(r.ok, true); assert.ok(Math.abs(r.cost - 0.7) < 1e-9, String(r.cost));
+  // 出结果后等不到回执：到时间就关，不会一直挂着
+  const b = rig(true, '改一下', 5); await b.ready();
+  b.run.addInput('没人理', () => assert.fail('没回执不能算收到')); b.emit({ type: 'result', total_cost_usd: 0.1, result: 'x' });
+  await new Promise((r) => { const w = () => (b.ended ? r() : setImmediate(w)); w(); });
+  b.proc.emit('close', 0); await b.turn;
+  // 旧版本、命令、引用：和以前一样一次写完就关
+  for (const [cap, text] of [[false, '改一下'], [true, '/compact'], [true, '看 @a.js']]) {
+    const c = rig(cap, text); await c.ready();
+    assert.equal(c.ended, 1); assert.deepEqual(c.writes, [text]); assert.ok(!c.args.includes('--replay-user-messages')); assert.ok(!c.run.addInput);
+    c.emit({ type: 'result', total_cost_usd: 0.1, result: 'x' }); c.proc.emit('close', 0); await c.turn;
+  }
+});

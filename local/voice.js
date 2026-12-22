@@ -17,7 +17,11 @@ const PCM_MAX = 16000 * 2 * 120; // 一次听写最多 2 分钟
 const CHUNK_MAX = 16000 * 2 * 5;
 const SID_TTL = 60e3;
 const LANGS = ['auto', 'zh', 'en', 'yue', 'ja', 'ko'];
-const DEFAULTS = { lang: 'auto', punct: true, words: [], asr: 'local', tts: 'melo', speed: 1, autoListen: true, systemVoice: '' };
+// 语音模式停多久断出一段：先断出来识别，发不发由页面再看一小会儿（voice.js 的 HOLD），说着说着停一下不会被拆成两条
+const SILENCE = 0.55;
+// asr 的 auto：听写用高精度（没下载就用默认识别）；语音模式要快，先用默认识别，听到英文词才用高精度再听一遍（默认识别的错多半出在英文词上）
+const PEEK_SEC = 6; // 边说边出字：每次只重听最近这么久（默认识别约 0.2 秒），说得再长也不会越来越慢
+const DEFAULTS = { lang: 'auto', punct: true, words: [], asr: 'auto', tts: 'melo', speed: 1, autoListen: true, progress: true, systemVoice: '' };
 
 // ---------------------------------------------------------------- 常驻进程
 function workerMgr({ rt, idleMs = IDLE_MS, fork = require('child_process').fork, log = () => {} }) {
@@ -83,12 +87,24 @@ function localEngines({ P, worker, settings }) {
     ruleFsts: ['phone.fst', 'date.fst', 'number.fst'].map((f) => dir('melo', f)).join(',') });
   let lex = null;
   const notYet = (label) => ({ label, ready: () => false, cloud: true, async recognize() { throw new Error(label + '还没接入'); }, speak() { throw new Error(label + '还没接入'); } });
-  return {
+  const usesQwen = () => settings().asr === 'qwen3' || (settings().asr === 'auto' && P.ready(...NEEDS.qwen3));
+  const e = {
     asr: {
+      auto: {
+        label: '自动（听写用高精度，语音模式先求快）', ready: () => P.ready(...NEEDS.dictation),
+        warm: () => Promise.all([e.asr.local.warm(), usesQwen() ? e.asr.qwen3.warm() : null]),
+        async recognize(samples, { quick } = {}) {
+          if (!usesQwen()) return e.asr.local.recognize(samples);
+          if (!quick) return e.asr.qwen3.recognize(samples).catch(() => e.asr.local.recognize(samples));
+          const said = await e.asr.local.recognize(samples);
+          if (!/[A-Za-z]{2}/.test(said)) return said;
+          return e.asr.qwen3.recognize(samples).then((t) => t || said, () => said); // 复核没成功就用第一遍的
+        },
+      },
       local: {
         label: '本机识别（Fun-ASR-Nano）', ready: () => P.ready(...NEEDS.dictation),
         warm: () => worker.call('warm', { asr: asrCfg(), punct: punctCfg() }),
-        async recognize(samples) { return (await worker.call('asr', { samples, asr: asrCfg(), punct: punctCfg() })).text; },
+        async recognize(samples, { plain } = {}) { return (await worker.call('asr', { samples, asr: asrCfg(), punct: plain ? null : punctCfg() })).text; },
       },
       qwen3: {
         label: '本机高精度识别（Qwen3-ASR，准确优先）', ready: () => P.ready(...NEEDS.qwen3),
@@ -98,7 +114,8 @@ function localEngines({ P, worker, settings }) {
     },
     vad: {
       ready: () => P.ready(...NEEDS.listen),
-      listen: (sid, samples, end) => worker.call('listen', { sid, samples, end, vad: { model: dir('vad', 'silero_vad.onnx'), ...(settings().asr === 'qwen3' ? { max: Q.VAD_MAX_SEC } : {}) } }),
+      listen: (sid, samples, end) => worker.call('listen', { sid, samples, end, vad: { model: dir('vad', 'silero_vad.onnx'), silence: SILENCE, ...(usesQwen() ? { max: Q.VAD_MAX_SEC } : {}) } }),
+      peek: (sid) => worker.call('peek', { sid, max: PEEK_SEC }),
       drop: (sid) => worker.running() ? worker.call('listen-end', { sid }).catch(() => {}) : null,
     },
     tts: {
@@ -118,6 +135,7 @@ function localEngines({ P, worker, settings }) {
     },
     forget() { lex = null; },
   };
+  return e;
 }
 
 function pcmToFloat(buf) {
@@ -156,8 +174,9 @@ function createVoice({ dataDir, json, readBody, log: rawLog = () => {}, fetchImp
     if (LANGS.includes(b.lang)) next.lang = b.lang;
     if (typeof b.punct === 'boolean') next.punct = b.punct;
     if (typeof b.autoListen === 'boolean') next.autoListen = b.autoListen;
+    if (typeof b.progress === 'boolean') next.progress = b.progress; // 干活久了报进展
     if (['melo', 'system', 'qwen'].includes(b.tts)) next.tts = b.tts; // qwen = 云端通义千问，没填 Key 也可以先选，朗读时回落本机并提示
-    if (typeof b.asr === 'string' && Object.hasOwn(E.asr, b.asr) && (b.asr === 'local' || E.asr[b.asr].cloud || E.asr[b.asr].ready())) next.asr = b.asr; // 本机档没下载完不让选；云端没填 Key 可以先选，识别时会提示去填
+    if (typeof b.asr === 'string' && Object.hasOwn(E.asr, b.asr) && (b.asr === 'local' || b.asr === 'auto' || E.asr[b.asr].cloud || E.asr[b.asr].ready())) next.asr = b.asr; // 本机档没下载完不让选；云端没填 Key 可以先选，识别时会提示去填
     if (Number.isFinite(b.speed)) next.speed = Math.min(2, Math.max(0.5, Math.round(b.speed * 10) / 10));
     if (typeof b.systemVoice === 'string') next.systemVoice = b.systemVoice.slice(0, 120);
     if (Array.isArray(b.words)) next.words = text.normalizeRows(b.words);
@@ -187,7 +206,7 @@ function createVoice({ dataDir, json, readBody, log: rawLog = () => {}, fetchImp
     return {
       packs: P.view(), busy: P.busy(),
       need: Object.fromEntries(Object.entries(NEEDS).map(([k, ids]) => [k, P.sizeOf(ids)])),
-      ready: { dictation: E.asr.local.ready() || (asrEngine().cloud === true && Boolean(asrEngine().ready())), listen: E.vad.ready(), punct: P.has('punct'), melo: E.tts.melo.ready() },
+      ready: { dictation: E.asr.local.ready() || (asrEngine().cloud === true && Boolean(asrEngine().ready())), local: E.asr.local.ready(), listen: E.vad.ready(), punct: P.has('punct'), melo: E.tts.melo.ready() },
       settings: { ...s, words: undefined }, words: rows(), langs: LANGS,
       cloud: C.view(), // 只有地址、模型、有没有 Key 和尾号，没有 Key 原文
       engines: { asr: list(E.asr), tts: [...list(E.tts), { id: 'system', label: '系统声音（Windows 自带）', ready: true }] },
@@ -197,8 +216,10 @@ function createVoice({ dataDir, json, readBody, log: rawLog = () => {}, fetchImp
   const asrEngine = () => E.asr[settings().asr] || E.asr.local;
   const hintsOf = (u) => String(u.searchParams.get('hints') || '').split(',').map((h) => h.trim()).filter(Boolean).slice(0, 8);
   // 选了云端：先试云端，没填 Key 或失败就回落本机并经 onNote 提示（本机也没下载才报错）
-  async function recognize(samples, hints, onNote = () => {}) {
+  // quick：语音模式，要快。local：执行者干活时听到的声音（可能是旁边人在说话），选了云端也只在本机识别，不往外发
+  async function recognize(samples, hints, onNote = () => {}, { quick, local } = {}) {
     let eng = asrEngine();
+    if (local && eng.cloud) eng = E.asr.auto || E.asr.local;
     if (eng.cloud) {
       const local = E.asr.local;
       let why;
@@ -210,7 +231,7 @@ function createVoice({ dataDir, json, readBody, log: rawLog = () => {}, fetchImp
       eng = local;
     }
     if (!eng.ready()) throw Object.assign(new Error('还没下载语音识别'), { status: 409, code: 'need-download' });
-    const raw = await eng.recognize(samples);
+    const raw = await eng.recognize(samples, { quick });
     return text.fixHeard(raw, rows(), hints);
   }
 
@@ -321,7 +342,7 @@ function createVoice({ dataDir, json, readBody, log: rawLog = () => {}, fetchImp
         const sid = String(u.searchParams.get('sid') || '');
         if (!/^[\w-]{6,40}$/.test(sid)) return json(res, 400, { error: '会话号不对' });
         if (!E.vad.ready()) return json(res, 409, { error: '还没下载语音识别', code: 'need-download' });
-        const end = u.searchParams.get('end') === '1';
+        const end = u.searchParams.get('end') === '1', local = u.searchParams.get('local') === '1';
         if (!sids.has(sid) && !end) worker.hold?.();
         sids.set(sid, now());
         const pcm = await readRaw(req, CHUNK_MAX);
@@ -329,8 +350,20 @@ function createVoice({ dataDir, json, readBody, log: rawLog = () => {}, fetchImp
         if (end && sids.delete(sid)) worker.release?.();
         const texts = [];
         let note = '';
-        for (const seg of r.segs || []) { const t = await recognize(seg, hintsOf(u), (n) => { note = n; }); if (t.trim()) texts.push(t.trim()); }
+        for (const seg of r.segs || []) { const t = await recognize(seg, hintsOf(u), (n) => { note = n; }, { quick: true, local }); if (t.trim()) texts.push(t.trim()); }
         return json(res, 200, { speech: Boolean(r.speech), texts, ...(note ? { note } : {}) });
+      }
+      // 边说边出字：只在本机用默认识别重听最近几秒，给人看个大概；不加标点、不复核，最后以断句后的结果为准。
+      // 听写把最近的录音放在请求里；语音模式只给会话号，用断句那边留着的录音
+      if (p === 'peek') {
+        if (!E.asr.local.ready()) return json(res, 200, { text: '', off: true });
+        const sid = String(u.searchParams.get('sid') || ''), pcm = await readRaw(req, 16000 * 2 * (PEEK_SEC + 2));
+        let samples = null, cut = false;
+        if (pcm.length) { const f = pcmToFloat(pcm); cut = f.length > PEEK_SEC * 16000; samples = cut ? f.slice(-PEEK_SEC * 16000) : f; }
+        else if (sids.has(sid)) ({ samples, cut } = await E.vad.peek(sid));
+        if (!samples || samples.length < 4800) return json(res, 200, { text: '' });
+        const t = text.fixHeard(await E.asr.local.recognize(samples, { plain: true }), rows(), hintsOf(u)).trim();
+        return json(res, 200, { text: t && cut ? '…' + t : t });
       }
       if (p === 'speak') return await speak(req, res);
       return json(res, 404, { error: '没有这个功能' });

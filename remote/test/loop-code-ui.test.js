@@ -17,7 +17,7 @@ function code(handler, extra = {}, phone = false) {
   if (phone) h.ctx.document.documentElement.dataset.phone = '1';
   h.run('const FL = { nodes: [] }');
   h.store.set(h.ctx.LPUX.GUIDE_KEY, '1');
-  const p = h.load('code', 'CM, P, waitPicks, voiceSend, checkRevision, acctPicked, stop, narrowTopHtml, build, usePlayground, changeSession, refresh, loadSess, loadList, loadCaps, projects, envOf, fixDir, dirReady, sideHtml, obBar, paintPad, paintPicks, paintPanels, paintComposer, openMenu, renderMenu, sizeSide, pick, pickDir, streamHtml, guide, guideClose, send, syncDraft, dk, attachments, queueAct, attachFiles, paintImgs, addImg, decide, pendingHtml, sideTab, paintSide, loadView, changesTab, changesHtml, loadFiles, filesTab, readFile, rewind, editSave, rewindUndo, revertFile, revertTurn, viewKey, imgUrl, bigImg, loadModels, fitMenu, fillMenu, setSess, forkAt, bringBack, rowMenu, rowAct, sideAsk, copyContent, download, cmds, plusMenu, paintNarrowList, openFile, mountFile, cmPvHtml, renderSub, openFam, closeMenu, phoneDirEntries, phoneDirBlock, rowMenuTitle, loadSrc, stepBody, loadTools, pluginHtml, plugToggle, cmdList, actHtml, ctxMenu, paintCtxU, paintQuota, paintQBar, qbarRefresh, act, editDrafts, askDrafts');
+  const p = h.load('code', 'CM, P, waitPicks, voiceSend, voiceStop, voiceAdd, voiceApprove, checkRevision, acctPicked, stop, narrowTopHtml, build, usePlayground, changeSession, refresh, loadSess, loadList, loadCaps, projects, envOf, fixDir, dirReady, sideHtml, obBar, paintPad, paintPicks, paintPanels, paintComposer, openMenu, renderMenu, sizeSide, pick, pickDir, streamHtml, guide, guideClose, send, syncDraft, dk, attachments, queueAct, attachFiles, paintImgs, addImg, decide, pendingHtml, sideTab, paintSide, loadView, changesTab, changesHtml, loadFiles, filesTab, readFile, rewind, editSave, rewindUndo, revertFile, revertTurn, viewKey, imgUrl, bigImg, loadModels, fitMenu, fillMenu, setSess, forkAt, bringBack, rowMenu, rowAct, sideAsk, copyContent, download, cmds, plusMenu, paintNarrowList, openFile, mountFile, cmPvHtml, renderSub, openFam, closeMenu, phoneDirEntries, phoneDirBlock, rowMenuTitle, loadSrc, stepBody, loadTools, pluginHtml, plugToggle, cmdList, actHtml, ctxMenu, paintCtxU, paintQuota, paintQBar, qbarRefresh, act, editDrafts, askDrafts');
   return { ...h, ...p, ux: h.ctx.LPUX };
 }
 
@@ -5318,6 +5318,36 @@ test('语音说一句时切走了：旧草稿写回原会话，不盖掉现在�
     assert.equal(t.value, move ? '新打的字' : '写了一半\n新打的字');
     assert.equal(h.ux.draftGet('code:' + s1), move ? '写了一半' : '写了一半\n新打的字');
   }
+});
+
+test('语音模式喊「停一下」：在跑才停，走和停止按钮一样的接口；没在跑、没停成都返回 false', async () => {
+  const sent = []; let fail = false;
+  const h = code((k, b) => { if (b?.action === 'stop') { sent.push(b); if (fail) throw Error('断了'); return { id: s1 }; } return k.startsWith('session?') ? detail(s1, { running: true }) : undefined; });
+  editor(h, s1);
+  h.CM.sess = detail(s1); assert.equal(await h.voiceStop(), false); assert.equal(sent.length, 0);
+  h.CM.sess = detail(s1, { running: true }); assert.equal(await h.voiceStop(), true); assert.equal(sent[0].id, s1);
+  fail = true; h.CM.sess = detail(s1, { running: true }); assert.equal(await h.voiceStop(), false);
+});
+
+test('语音模式「补充一句」：带 into 直接发，输入框里的草稿不动；没成返回 false', async () => {
+  const sent = []; let fail = false;
+  const h = code((k, b) => { if (b?.action === 'send') { sent.push(b); if (fail) throw Error('断了'); return { id: s1, queued: true }; } return k.startsWith('session?') ? detail(s1, { running: true }) : undefined; });
+  const t = editor(h, s1, '写了一半'); h.CM.sess = detail(s1, { running: true });
+  assert.equal(await h.voiceAdd('测试也要改'), true);
+  assert.equal(sent[0].into, true); assert.equal(sent[0].text, '测试也要改'); assert.equal(t.value, '写了一半');
+  fail = true; h.CM.sess = detail(s1, { running: true }); assert.equal(await h.voiceAdd('再来一句'), false);
+});
+
+test('语音模式口头批准：后端没标 voiceOk 的卡不提交；带上 via，只批这一次；卡片换了不提交', async () => {
+  const sent = [], h = code((k, b) => { if (b?.action === 'approve') { sent.push(b); return { id: s1 }; } return k.startsWith('session?') ? detail(s1, { running: true }) : undefined; });
+  editor(h, s1);
+  const card = (o) => { h.CM.sess = detail(s1, { running: true, pendingApproval: { aid: 'a1', kind: 'execute', command: 'npm test', options: ['allow'], ...o } }); };
+  card({}); assert.equal(await h.voiceApprove('a1', 'allow'), false, '旧版后端没有这个标记');
+  card({ voiceOk: true }); assert.equal(await h.voiceApprove('a0', 'allow'), false); assert.equal(await h.voiceApprove('a1', 'allow_session'), false);
+  assert.equal(sent.length, 0);
+  assert.equal(await h.voiceApprove('a1', 'allow'), true);
+  assert.equal(sent.length, 1); assert.equal(sent[0].via, 'voice'); assert.equal(sent[0].decision, 'allow'); assert.equal(sent[0].aid, 'a1');
+  card({ aid: 'a2' }); assert.equal(await h.voiceApprove('a2', 'reject'), true); assert.equal(sent[1].decision, 'reject');
 });
 
 test('执行机的模型清单按那台机器取，不拿本机的顶', async () => {
