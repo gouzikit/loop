@@ -197,7 +197,7 @@ function claude(t, { broken = false, tamper = false } = {}) {
     return broken && bin === exe && v !== '2.1.334' ? reply(1) : reply(0, v + ' (Claude Code)');
   };
   return { root, exe, calls, now: () => [fs.readFileSync(exe, 'utf8'), JSON.parse(fs.readFileSync(path.join(root, 'package.json'), 'utf8')).version],
-    update: () => updateClaude(exe, {}, run, { arch: 'x64', home: path.join(top, 'home') }) };
+    update: plan => updateClaude(exe, {}, run, { arch: 'x64', home: path.join(top, 'home'), ...plan }) };
 }
 test('npm 装的 Claude：原位换新，旧程序改名留到下次清，从不调用 claude update', async t => {
   const c = claude(t);
@@ -209,6 +209,36 @@ test('npm 装的 Claude：原位换新，旧程序改名留到下次清，从不
   assert.deepEqual(fs.readdirSync(bin), ['claude.exe']);
   assert.deepEqual(fs.readdirSync(c.root).sort(), ['bin', 'package.json']);
   assert.ok(!c.calls.some(a => a[1] === 'update'));
+});
+
+// 关回环会直接结束节点，更新可能断在两次改名之间
+const aged = (root, days) => { const d = fs.mkdtempSync(path.join(root, '.vpsc-update-')), at = new Date(Date.now() - days * 864e5); fs.writeFileSync(path.join(d, 'x'), ''); fs.utimesSync(d, at, at); return d; };
+test('Codex 上次断在半路：先把唯一的旧版搬回来再更新，这次又失败也不丢；清一天前留下的下载目录', async t => {
+  for (const tamper of [true, false]) {
+    const c = codex(t, { tamper }), old = aged(c.root, 2), fresh = aged(c.root, 0);
+    fs.mkdirSync(path.join(c.root, '_previous'));
+    fs.copyFileSync(path.join(c.root, 'package.json'), path.join(c.root, '_previous', 'package.json'));
+    fs.renameSync(path.join(c.root, 'vendor'), path.join(c.root, '_previous', 'vendor'));
+    if (tamper) await assert.rejects(c.update({ settle: 1 }), /校验不符/); else await c.update({ settle: 1 });
+    assert.equal(c.now(), tamper ? '0.179.0' : '0.180.0');
+    assert.deepEqual([fs.existsSync(old), fs.existsSync(fresh)], [false, true]);
+  }
+});
+test('Claude 上次断在半路：最近换下来的改回原名再更新，这次又失败也不丢；新程序跑不起来时不清旧程序', async t => {
+  for (const tamper of [true, false]) {
+    const c = claude(t, { tamper }), old = aged(c.root, 2);
+    fs.renameSync(c.exe, c.exe + '.vpsc-old-2000000000000');
+    fs.writeFileSync(c.exe + '.vpsc-old-1000000000000', '2.1.300');
+    if (tamper) await assert.rejects(c.update({ settle: 1 }), /校验不符/); else await c.update({ settle: 1 });
+    assert.equal(c.now()[0], tamper ? '2.1.334' : '2.1.354');
+    assert.ok(!fs.existsSync(c.exe + '.vpsc-old-1000000000000'));
+    assert.ok(!fs.existsSync(old));
+  }
+  const c = claude(t, { tamper: true, broken: true });
+  fs.renameSync(c.exe, c.exe + '.vpsc-old-1000000000000');
+  fs.writeFileSync(c.exe, 'half');
+  await assert.rejects(c.update({ settle: 1 }));
+  assert.ok(fs.existsSync(c.exe + '.vpsc-old-1000000000000'));
 });
 
 test('npm 装的 Claude 换不成时原程序还在、还能跑', async t => {

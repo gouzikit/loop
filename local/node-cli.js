@@ -5,6 +5,7 @@
 //   node local/node-cli.js executor <id> <绝对路径>   设执行者程序（codex / claude / agy / opencode；空串表示不用）
 //   node local/node-cli.js project add <编号> <仓库顶层目录> [--label 名称] [--verify 命令]... [--executors codex,claude] [--ignored 模式]... [--untracked|--no-untracked] [--deps|--no-deps]（依赖目录默认用得上才带，--deps 有就带，--no-deps 不带）
 //   node local/node-cli.js project rm <编号>
+//   node local/node-cli.js login <id> [账号槽位]       在这台上登录官方账号，走这个号自己的专属出口；槽位默认 default
 //   node local/node-cli.js enable | disable | show | check
 // 状态目录默认 ~/.vpsc-node，可用 --dir 或 VPSC_NODE_DIR 改。改完节点程序自己会读到新配置。
 const fs = require('fs');
@@ -49,14 +50,44 @@ async function officialLogin(dir, id, launch = terminalLogin) {
   try {
     const confirmed = readJson(claimed, {});
     if (confirmed.id !== id || !settings.ids.includes(confirmed.executor)) throw Error('登录请求已变化');
-    const { executor, slot } = confirmed, cfg = settings.read(dir), bin = cfg.executors[executor].bin;
-    if (!cfg.enabled || !bin) throw Error('节点或执行者未启用');
-    const env = require('./node-executor.js').executorEnv(executor, dir, slot === 'default' ? undefined : slot);
-    Object.assign(env, { DISPLAY: '', WAYLAND_DISPLAY: '', BROWSER: 'true' });
-    const args = { claude: ['auth','login'], opencode: ['auth','login'], agy: [], codex: ['login'] }[executor];
-    await launch(bin, args, { cwd: os.homedir(), env });
-    require('../remote/jsonfile.js').writeJson(path.join(dir, 'node-check'), Date.now());
+    const { executor, slot } = confirmed, cfg = settings.read(dir);
+    if (!cfg.enabled || !cfg.executors[executor].bin) throw Error('节点或执行者未启用');
+    await login(dir, cfg, executor, slot, slot === 'default' ? undefined : slot, LOGIN[executor], launch);
   } finally { fs.unlinkSync(claimed); }
+}
+const LOGIN = { claude: ['auth','login'], opencode: ['auth','login'], agy: [], codex: ['login'] };
+// home：登录写进哪个账号目录；不给就是节点自己的默认目录
+async function login(dir, cfg, executor, slot, home, args, launch, ready = () => {}) {
+  const exit = await require('./exit-bridge.js').openExit(cfg, executor, slot);
+  try {
+    await ready(exit);
+    const env = exit.env(require('./node-executor.js').executorEnv(executor, dir, home));
+    Object.assign(env, { DISPLAY: '', WAYLAND_DISPLAY: '', BROWSER: 'true' });
+    // 从 SSH 直接跑时 PATH 里没有 Node（服务里才配了），npm 装的 Codex 要靠它启动
+    const PATH = Object.keys(env).find(k => /^path$/i.test(k)) || 'PATH';
+    env[PATH] = [path.dirname(process.execPath), env[PATH]].filter(Boolean).join(path.delimiter);
+    await launch(cfg.executors[executor].bin, args, { cwd: os.homedir(), env });
+    require('../remote/jsonfile.js').writeJson(path.join(dir, 'node-check'), Date.now());
+  } finally { await exit.close(); }
+}
+// 人在执行机终端里直接登录：写进 Code 会话和派单读的那个账号目录；先报出口 IP，出口不通就不开始
+async function slotLogin(dir, cfg, executor, slot, out, { launch = terminalLogin, probeExit = require('./slot-proxy.js').probeExitIp } = {}) {
+  const { capsOf } = require('../remote/executor-caps.js'), caps = settings.ids.includes(executor) && capsOf(executor);
+  if (!caps) throw Error('执行者只能是 ' + settings.ids.join(' / '));
+  if (!cfg.executors[executor].bin) throw Error('这台没装 ' + executor);
+  const { accountHome, safeSlot } = require('../remote/node-proto.js'), multi = caps.accounts.multiSlot;
+  if (!safeSlot(slot) || !multi && slot !== 'default') throw Error('账号槽位无效');
+  if (multi) fs.mkdirSync(accountHome(os.homedir(), executor, slot), { recursive: true, mode: 0o700 });
+  // 执行机上没有浏览器：Codex 用设备码，不用回本机端口的那种
+  const args = caps.deviceLogin ? ['login', '--device-auth'] : LOGIN[executor];
+  await login(dir, cfg, executor, slot, multi ? slot : undefined, args, launch, async exit => {
+    if (!exit.url) return;
+    const r = await probeExit(exit.url, { timeoutMs: 15000 });
+    if (!r.ok) throw Error('专属出口不通，没有开始登录：' + r.error);
+    if (r.isIPv6) throw Error('专属出口是 IPv6，没有开始登录；账号要固定在一个 IPv4 住宅出口上');
+    out('这个号的出口：' + [r.ip, r.city, r.country, r.org].filter(Boolean).join(' · '));
+  });
+  out('已登录 ' + executor + ' / ' + slot);
 }
 async function main(argv, out = s => process.stdout.write(s + '\n')) {
   const { pos, opt } = parse(argv);
@@ -69,6 +100,8 @@ async function main(argv, out = s => process.stdout.write(s + '\n')) {
   switch (cmd) {
     case 'browser-login':
       return officialLogin(dir, rest[0]);
+    case 'login':
+      return slotLogin(dir, cfg(), rest[0], rest[1] || 'default', out);
     case 'join': {
       if (!rest[0]) throw Error('用法：join <登记文件 | - 读标准输入>');
       if (fs.existsSync(tokenFile)) throw Error('这台已经登记过；要换名先在窗口工作流页移除旧节点，再删 ' + tokenFile);
@@ -133,14 +166,14 @@ async function main(argv, out = s => process.stdout.write(s + '\n')) {
     case 'check': {
       const { probe } = require('./node-executor.js');
       const c = cfg(), report = { sandbox: await require('./linux-box.js').probe() };
-      for (const id of settings.ids) report[id] = c.executors[id].bin ? await probe(id, c.executors[id].bin, dir) : '（不用）';
+      for (const id of settings.ids) report[id] = c.executors[id].bin ? await probe(id, c.executors[id].bin, dir, undefined, undefined, undefined, undefined, undefined, c) : '（不用）';
       out(JSON.stringify(report, null, 2));
       return;
     }
     default:
-      throw Error('用法见文件开头：join / executor / project / enable / disable / show / check');
+      throw Error('用法见文件开头：join / login / executor / project / enable / disable / show / check');
   }
 }
 
 if (require.main === module) main(process.argv.slice(2)).catch(e => { process.stderr.write(e.message + '\n'); process.exitCode = 1; });
-module.exports = { officialLogin, main, parse };
+module.exports = { officialLogin, slotLogin, main, parse };

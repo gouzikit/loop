@@ -79,7 +79,7 @@ module.exports.parseAgyUsage = parseAgyUsage;
 module.exports.claudeCost = claudeCost; // 成本月账也按这张价目估
 
 function ai({ HOME, CONF_DIR, NAME_RE, listSlotNames, slotPaths, flow, busyChat, clearClaudeQuota, balanceRequest,
-  loop = false, agyUsageCmd = null, spawn: spawnFn = spawn, platform = hostPlatform, features = require('./features.js').enabled(loop ? 'loop' : undefined), loginConsole = platform.loginConsole, accountProfileIssue = platform.accountProfileIssue, log = console.log, beat = () => {} }) {
+  loop = false, quotaEnv = env => env, agyUsageCmd = null, spawn: spawnFn = spawn, platform = hostPlatform, features = require('./features.js').enabled(loop ? 'loop' : undefined), loginConsole = platform.loginConsole, accountProfileIssue = platform.accountProfileIssue, log = console.log, beat = () => {} }) {
   const { presets, readKey, storeDir } = require('./opencode-auth.js');
   const authStore = storeDir(HOME, loop && process.env.XDG_DATA_HOME);
   const providerKey = provider => readKey(authStore, provider);
@@ -211,7 +211,7 @@ function ai({ HOME, CONF_DIR, NAME_RE, listSlotNames, slotPaths, flow, busyChat,
       const bin = loop ? cli('codex') : CODEX;
       if (!bin) return resolve({ error: '本机找不到 Codex，请在节点设置中选择程序' });
       const [exe, args] = platform.accountCommand(bin, ['app-server']);
-      const env = dropGatewayEnv({ ...process.env }, true);
+      const env = quotaEnv(dropGatewayEnv({ ...process.env }, true));
       env.CODEX_HOME = home;
       const p = spawnFn(exe, args, { stdio: ['pipe', 'pipe', 'ignore'], env, windowsHide: true }); // 回环在 Windows 上查额度时不弹控制台窗口
       const got = {}; let buf = '';
@@ -246,7 +246,7 @@ function ai({ HOME, CONF_DIR, NAME_RE, listSlotNames, slotPaths, flow, busyChat,
       const bin = loop ? cli('agy') : AGY;
       if (!bin) return resolve({ error: '本机找不到反重力，请在节点设置中选择程序' });
       const [exe, args] = platform.accountCommand(bin, ['usage', '--json']);
-      const env = agyEnv({ ...process.env }, homeOf('agy', slot), { windows: !!platform.windows });
+      const env = quotaEnv(agyEnv({ ...process.env }, homeOf('agy', slot), { windows: !!platform.windows }));
       let p, out = '', over = false;
       const done = (error) => {
         if (over) return; over = true; clearTimeout(timer);

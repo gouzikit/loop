@@ -3,7 +3,7 @@
 // - 账密不经页面：从本机 Clash Script.js 导入时，页面只拿到 协议://主机:端口 和建议的分配；真账密每次在本进程里重读。
 //   手填的代理地址是人自己输进来的，照收。
 // - 跳过本机白名单专线：本地端口 7904 和 claude 槽位 3 不导出（Max 主力号走本机双跳专线，留在本机独占）。
-// - 先探后存：同一套分配在执行机上逐条探出口 IP，全部通、出口互不相同，10 分钟内才许保存；默认 requireSlotProxy，
+// - 先探后存：本次改动和没动的老槽位合在一起，在执行机上逐条探出口 IP，全部通、上游和出口都互不相同，10 分钟内才许保存；默认 requireSlotProxy，
 //   没配的号直接拦截启动。确实要用机房直连得显式勾选并确认。
 // - 探测和写入都在执行机上以 worker 身份跑（remote/platform/vps-remote.js），账密只走 SSH 标准输入。
 const fs = require('fs');
@@ -68,7 +68,7 @@ function why(r) {
 const upstreamKey = (url) => { try { const u = new URL(url); return `${u.hostname}:${u.port}:${decodeURIComponent(u.username)}`; } catch { return url; } };
 
 function exits({ runOn, localConfig = () => ({}), clashFile = defaultClashFile(), now = Date.now } = {}) {
-  const verified = new Map(); // 名字 → { hash, at }
+  const verified = new Map(); // 名字 → { hash, stamp, at }
 
   async function get(name) {
     const r = await runOn(name, EXITS_READ, { timeout: 30000 });
@@ -109,7 +109,7 @@ function exits({ runOn, localConfig = () => ({}), clashFile = defaultClashFile()
         (out[id] ||= {})[slot] = url;
       }
     }
-    // 一号一住宅 IP：同一条上游不许给两个号
+    // 一号一住宅 IP：同一条上游不许给两个号。这里只看得到本次改动；和没动的老槽位比在执行机上做（EXITS_PROBE / EXITS_SAVE）
     const seen = new Map();
     for (const [id, slots] of Object.entries(out)) for (const [slot, url] of Object.entries(slots)) {
       if (!url) continue;
@@ -125,31 +125,30 @@ function exits({ runOn, localConfig = () => ({}), clashFile = defaultClashFile()
   // 在执行机上逐条探出口；页面拿到的是 IP / 地区 / 运营商，没有账密
   async function test(name, assign) {
     const resolved = resolve(assign);
-    const list = [];
-    for (const [id, slots] of Object.entries(resolved)) for (const [slot, url] of Object.entries(slots)) if (url) list.push({ key: id + '/' + slot, url });
-    if (!list.length) throw Error('没有要探的出口');
-    const r = await runOn(name, EXITS_PROBE, { input: JSON.stringify(list), timeout: 120000 });
-    const m = /VPSC_PROBE(\[.*\])/.exec(r.out);
+    verified.delete(name);
+    if (!Object.values(resolved).some((s) => Object.values(s).some(Boolean))) throw Error('没有要探的出口');
+    const r = await runOn(name, EXITS_PROBE, { input: JSON.stringify(resolved), timeout: 120000 });
+    const m = /VPSC_PROBE(\{.*\})/.exec(r.out);
     if (!m) throw Error('执行机上探测没跑起来：' + why(r));
-    const results = JSON.parse(m[1]).map((x) => ({ ...x, label: nodeConfig.proxySummary(list.find((l) => l.key === x.key)?.url || '') }));
+    const { stamp, results } = JSON.parse(m[1]);
+    for (const x of results) if (!x.ok && x.kept) x.error = '已有的出口探不通，没法确认和别的号不撞；请换掉或删掉它再测（' + x.error + '）';
     const byIp = new Map();
     for (const x of results) if (x.ok) byIp.set(x.ip, [...(byIp.get(x.ip) || []), x.key]);
     for (const x of results) if (x.ok && byIp.get(x.ip).length > 1) { x.ok = false; x.error = '出口 IP 和 ' + byIp.get(x.ip).filter((k) => k !== x.key).join('、') + ' 相同'; }
     for (const x of results) if (x.ok && x.isIPv6) { x.ok = false; x.error = '出口是 IPv6，账号要固定在一个 IPv4 住宅出口上'; }
     const passed = results.every((x) => x.ok);
-    if (passed) verified.set(name, { hash: hashOf(name, resolved), at: now() });
-    else verified.delete(name);
+    if (passed) verified.set(name, { hash: hashOf(name, resolved), stamp, at: now() });
     return { passed, results };
   }
   async function save(name, assign, { allowDirect = false, ack = '' } = {}) {
     if (allowDirect && ack !== DIRECT_ACK) throw Error('要用机房直连，请先勾选并确认风险');
     const resolved = resolve(assign);
     const hasAny = Object.values(resolved).some((s) => Object.values(s).some(Boolean));
+    const v = hasAny && verified.get(name);
     if (hasAny) {
-      const v = verified.get(name);
       if (!v || v.hash !== hashOf(name, resolved) || now() - v.at > VERIFIED_MS) throw Error('这套出口还没在执行机上测通（或测过后改了 / 超过 10 分钟），请先点「测试出口」');
     }
-    const r = await runOn(name, EXITS_SAVE, { input: JSON.stringify({ executors: resolved, requireSlotProxy: !allowDirect }), timeout: 60000 });
+    const r = await runOn(name, EXITS_SAVE, { input: JSON.stringify({ executors: resolved, requireSlotProxy: !allowDirect, ...(v && { expect: v.stamp }) }), timeout: 60000 });
     if (!/VPSC_SAVE_OK/.test(r.out)) throw Error('写入执行机失败：' + why(r));
     verified.delete(name);
     return get(name);

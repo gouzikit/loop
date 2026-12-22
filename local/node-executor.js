@@ -11,6 +11,7 @@ const { parseLine, answer } = require('../remote/node-output.js');
 const actMod = require('../remote/exec-act.js');
 const { claudeSettings } = require('./node-claude-permission.js');
 const { cleanEnv, hasSlotProxy, executorProxy, boxUpstream, proxyEnv, proxyName } = require('./node-config.js');
+const { openExit, openOrBlock } = require('./exit-bridge.js');
 const { assertProxyReady } = require('./slot-proxy.js');
 
 async function run(bin, args, opts = {}, { boxCommand, limits = platform, launch = spawnRun } = {}) {
@@ -177,9 +178,10 @@ function sealDeviceCode(loginPublic, code) {
   const key = require('../remote/node-proto.js').devicePublic(loginPublic);
   return require('crypto').publicEncrypt({ key, oaepHash: 'sha256' }, Buffer.from(code)).toString('base64');
 }
-async function deviceLogin(bin, dir, signal, show, launch = run) {
+async function deviceLogin(bin, dir, signal, show, launch = run, config) {
   let text = '', shown = false;
-  const result = await launch(bin, ['login', '--device-auth'], { cwd: dir, env: executorEnv('codex', dir), signal,
+  const exit = await openExit(config, 'codex', 'default');
+  const result = await launch(bin, ['login', '--device-auth'], { cwd: dir, env: exit.env(executorEnv('codex', dir)), signal,
     timeout: 10 * 60000, limit: 65536, onText(chunk) {
       if (shown) return;
       text = (text + chunk).slice(-4096);
@@ -187,10 +189,11 @@ async function deviceLogin(bin, dir, signal, show, launch = run) {
       if (!/https:\/\/auth\.openai\.com\/codex\/device(?:\s|$)/.test(clean)) return;
       const m = /^\s*([A-Z0-9]{4}-[A-Z0-9]{4,5})\s*$/m.exec(clean);
       if (m && /[\r\n]/.test(clean.slice(m.index + m[0].trimEnd().length))) { shown = true; text = ''; show(m[1]); }
-    } });
+    } }).finally(exit.close);
   return result.code === 0;
 }
-async function probe(id, bin, dir, home = os.homedir(), profiles = process.env.VPSC_EDITION === 'loop', host = platform, launch = run, slot) {
+// config 给了就按这个号的专属出口联网；节点要求专属代理而这个号没配时，要联网的命令都不跑
+async function probe(id, bin, dir, home = os.homedir(), profiles = process.env.VPSC_EDITION === 'loop', host = platform, launch = run, slot, config) {
   const result = { installed: false, loggedIn: false };
   if (!bin) return result;
   // agy 冷启动 --version 实测要 18 秒（11-30），models 29 秒（12-01 重启后），30 秒会被误判没登录，又不会自动重测
@@ -198,7 +201,9 @@ async function probe(id, bin, dir, home = os.homedir(), profiles = process.env.V
   const profile = profiles && caps.accounts.multiSlot && homeEnv !== 'profile-dir';
   const fileProfile = profiles && homeEnv === 'profile-dir' && slotsOn(id, host.windows ? 'win32' : 'linux');
   if (fileProfile) host.importAgyDefault(home, dir);
-  const opts = { env: executorEnv(id, dir, profile || fileProfile ? slot || 'default' : undefined, home, host), timeout: id === 'agy' ? 90000 : 30000, cwd: dir, limit: 1 << 20 };
+  const exit = await openOrBlock(config, id, slot || 'default');
+  const opts = { env: exit.env(executorEnv(id, dir, profile || fileProfile ? slot || 'default' : undefined, home, host)), timeout: id === 'agy' ? 90000 : 30000, cwd: dir, limit: 1 << 20 };
+  const ask = args => exit.blocked ? { code: 1, stdout: Buffer.alloc(0) } : launch(bin, args, opts);
   try {
     const ver = await launch(bin, ['--version'], opts);
     if (ver.code || !ver.stdout.toString().trim()) return result;
@@ -206,10 +211,10 @@ async function probe(id, bin, dir, home = os.homedir(), profiles = process.env.V
     const version = require('../remote/node-proto.js').cliVersion(ver.stdout);
     if (version) result.version = version;
     if (homeEnv === 'CLAUDE_CONFIG_DIR') {
-      const auth = await launch(bin, ['auth', 'status'], opts);
+      const auth = await ask(['auth', 'status']);
       result.loggedIn = auth.code === 0 && JSON.parse(auth.stdout).loggedIn === true;
     } else if (homeEnv === 'CODEX_HOME') {
-      result.loggedIn = (await launch(bin, ['login', 'status'], opts)).code === 0;
+      result.loggedIn = (await ask(['login', 'status'])).code === 0;
     } else if (fileProfile) {
       result.loggedIn = host.agyLoggedIn(home, slot || 'default');
       if (!slot && !result.loggedIn) {
@@ -223,7 +228,7 @@ async function probe(id, bin, dir, home = os.homedir(), profiles = process.env.V
         result.loggedIn = Boolean(auth?.token?.access_token || auth?.token?.refresh_token);
       } catch {
         // Windows 版不写这个令牌文件（11-30 实测已登录也没有）：问它能用哪些模型，列得出来就算登录了，不耗额度
-        const r = await launch(bin, ['models'], opts);
+        const r = await ask(['models']);
         result.loggedIn = r.code === 0 && /^\S+\t\S/m.test(r.stdout.toString());
       }
     } else {
@@ -236,7 +241,7 @@ async function probe(id, bin, dir, home = os.homedir(), profiles = process.env.V
           entry?.type === 'api' && Boolean(entry.key) || entry?.type === 'oauth' && Boolean(entry.access || entry.refresh));
       } catch {
         // 桌面版 OpenCode 把 key 存在自己的库里、没有 auth.json（11-30 实测）：看 auth list 有没有已存的凭据
-        const r = await launch(bin, ['auth', 'list'], opts);
+        const r = await ask(['auth', 'list']);
         result.loggedIn = r.code === 0 && /\b(?:stored|oauth|api)\s*$/im.test(r.stdout.toString());
       }
     }
@@ -251,9 +256,10 @@ async function probe(id, bin, dir, home = os.homedir(), profiles = process.env.V
       });
     }
   } catch { /* 没有安装或尚未登录，不能接单。 */ }
+  finally { await exit.close(); }
   return result;
 }
-async function probeModels(id, bin, dir, home = os.homedir(), profiles = process.env.VPSC_EDITION === 'loop', host = platform, launch = run, slot) {
+async function probeModels(id, bin, dir, home = os.homedir(), profiles = process.env.VPSC_EDITION === 'loop', host = platform, launch = run, slot, config) {
   const { parseModels, summarizeModels } = require('../remote/flow-model.js');
   const proto = require('../remote/node-proto.js');
   const empty = { models: [], modelCaps: {} };
@@ -278,8 +284,9 @@ async function probeModels(id, bin, dir, home = os.homedir(), profiles = process
     }
     if (!bin || (id !== 'opencode' && id !== 'agy')) return empty;
     const profile = profiles && host.windows && id === 'agy';
-    const opts = { env: executorEnv(id, dir, profile ? slot || 'default' : undefined, home, host), timeout: id === 'agy' ? 90000 : 30000, cwd: dir, limit: 1 << 20 };
-    const r = await launch(bin, ['models'], opts);
+    const exit = await openExit(config, id, slot || 'default');
+    const opts = { env: exit.env(executorEnv(id, dir, profile ? slot || 'default' : undefined, home, host)), timeout: id === 'agy' ? 90000 : 30000, cwd: dir, limit: 1 << 20 };
+    const r = await launch(bin, ['models'], opts).finally(exit.close);
     if (r.code) return empty;
     return summarizeModels(id, parseModels(id, r.stdout.toString()));
   } catch { return empty; }

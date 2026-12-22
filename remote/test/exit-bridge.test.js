@@ -1,0 +1,171 @@
+'use strict';
+// 登录、状态检查、查额度走账号专属出口（local/exit-bridge.js）：CLI 只拿到本机临时代理，账密不进环境变量；
+// 上游断了不回落直连，要求专属代理而没配的号不联网。
+const test = require('node:test');
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const net = require('node:net');
+const os = require('node:os');
+const path = require('node:path');
+const { openExit, openOrBlock } = require('../../local/exit-bridge.js');
+const { deviceLogin, probe, probeModels } = require('../../local/node-executor.js');
+const { slotLogin } = require('../../local/node-cli.js');
+const { inventory } = require('../../local/node-accounts.js');
+
+const PASS = ['pw', 'fixture'].join('-');
+// 假 socks5 上游：核对账密，记下要连的域名，接通后把目标名回给对方
+async function upstream(t) {
+  const seen = [], socks = new Set();
+  const server = net.createServer(s => {
+    socks.add(s); s.on('error', () => {});
+    let step = 0;
+    s.on('data', d => {
+      if (step === 0) { step = 1; s.write(Buffer.from([5, 2])); }
+      else if (step === 1) { step = 2; s.write(Buffer.from([1, d.includes(PASS) ? 0 : 1])); }
+      else if (step === 2) {
+        step = 3;
+        assert.equal(d[3], 3, '域名交给上游解析');
+        seen.push(d.subarray(5, 5 + d[4]).toString());
+        s.write(Buffer.from([5, 0, 0, 1, 0, 0, 0, 0, 0, 0]));
+      } else s.end('via ' + seen.at(-1));
+    });
+  });
+  await new Promise(r => server.listen(0, '127.0.0.1', r));
+  const stop = () => { for (const s of socks) s.destroy(); return new Promise(r => server.close(r)); };
+  t.after(stop);
+  return { seen, stop, url: `socks5h://user:${PASS}@127.0.0.1:${server.address().port}` };
+}
+// 像 CLI 那样照环境变量找代理去连一个域名，返回对方回的全部内容
+const connect = (proxy, target) => new Promise((resolve, reject) => {
+  const u = new URL(proxy), s = net.connect(Number(u.port), u.hostname);
+  let text = '';
+  const done = () => { s.destroy(); resolve(text); };
+  s.on('connect', () => s.write(`CONNECT ${target} HTTP/1.1\r\nHost: x\r\n\r\n`));
+  s.on('data', d => { if (!text) s.write('hello'); text += d; if (/ (?:403|502) |via /.test(text)) done(); });
+  s.on('close', done); s.on('error', reject);
+});
+const config = (id, slots, requireSlotProxy = true) => ({ requireSlotProxy, isolation: 'bwrap', executors: { [id]: { bin: 'cli', slotProxies: slots } } });
+const ok = (text = '') => ({ code: 0, stdout: Buffer.from(text), stderr: Buffer.alloc(0) });
+function setEnv(t, vars) {
+  for (const [k, v] of Object.entries(vars)) {
+    const old = process.env[k];
+    if (v === undefined) delete process.env[k]; else process.env[k] = v;
+    t.after(() => { if (old === undefined) delete process.env[k]; else process.env[k] = old; });
+  }
+}
+function temp(t) {
+  const dir = fs.mkdtempSync(path.join(process.env.VPSC_TEST_TMP || os.tmpdir(), 'exit-bridge-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  return dir;
+}
+
+test('socks5h 账密上游变成本机 HTTP 代理：环境里没有账密，继承的代理和例外名单都换掉，Claude 带隐私变量', async t => {
+  const up = await upstream(t);
+  const exit = await openExit(config('claude', { 2: up.url }), 'claude', '2');
+  t.after(exit.close);
+  const env = exit.env({ PATH: 'p', https_proxy: 'http://old', NO_PROXY: 'api.anthropic.com', DISABLE_TELEMETRY: '0' });
+  assert.match(exit.url, /^http:\/\/127\.0\.0\.1:\d+$/);
+  for (const k of ['HTTP_PROXY', 'HTTPS_PROXY', 'ALL_PROXY', 'http_proxy', 'https_proxy', 'all_proxy']) assert.equal(env[k], exit.url);
+  assert.equal(env.NO_PROXY, 'localhost,127.0.0.1,::1');
+  assert.deepEqual([env.PATH, env.DISABLE_TELEMETRY, env.DISABLE_ERROR_REPORTING, env.DISABLE_BUG_COMMAND], ['p', '1', '1', '1']);
+  assert.doesNotMatch(JSON.stringify(env), new RegExp(PASS + '|socks5|user:'));
+  assert.match(await connect(env.HTTPS_PROXY, 'api.anthropic.com:443'), /200 [\s\S]*via api\.anthropic\.com/);
+  assert.deepEqual(up.seen, ['api.anthropic.com']);
+  assert.match(await connect(exit.url, '[2606:4700::1111]:443'), / 403 /);
+  assert.match(await connect(exit.url, '10.0.0.1:443'), / 403 /);
+  await up.stop();
+  assert.match(await connect(exit.url, 'api.anthropic.com:443'), / 502 /, '上游断了只报错，不改走直连');
+  assert.equal(up.seen.length, 1);
+  await exit.close();
+  await assert.rejects(connect(exit.url, 'api.anthropic.com:443'), '用完就关');
+});
+
+test('没配专属出口：要求专属代理的节点拦下，不回落公共代理；没要求的照旧，只补隐私变量', async () => {
+  const cfg = config('claude', { 2: 'http://a:b@192.0.2.1:1' });
+  cfg.executors.claude.proxy = 'http://public.example:1';
+  await assert.rejects(openExit(cfg, 'claude', '4'), /没配专属代理/);
+  const blocked = await openOrBlock(cfg, 'claude', '4');
+  assert.equal(blocked.blocked, true);
+  assert.equal(blocked.env({ HTTPS_PROXY: 'http://old' }).HTTPS_PROXY, 'http://127.0.0.1:9');
+  const free = await openExit(config('codex', {}, false), 'codex', 'default');
+  assert.equal(free.url, '');
+  assert.deepEqual(free.env({ HTTPS_PROXY: 'http://old' }), { HTTPS_PROXY: 'http://old' });
+});
+
+test('Codex 设备码登录和状态检查从该号出口出去；没配的号只查版本，联网命令一条不跑', async t => {
+  const up = await upstream(t), dir = temp(t), cfg = config('codex', { default: up.url });
+  const ran = [];
+  const launch = async (bin, args, opts) => {
+    ran.push(args.join(' '));
+    assert.doesNotMatch(JSON.stringify(opts.env), new RegExp(PASS));
+    if (args[0] === '--version') return ok('codex-cli 0.179.0');
+    assert.match(await connect(opts.env.HTTPS_PROXY, 'auth.openai.com:443'), /via auth\.openai\.com/);
+    return ok();
+  };
+  assert.equal(await deviceLogin('cli', dir, undefined, () => {}, launch, cfg), true);
+  const r = await probe('codex', 'cli', dir, dir, false, undefined, launch, undefined, cfg);
+  assert.deepEqual([r.installed, r.loggedIn, r.version], [true, true, '0.179.0']);
+  assert.deepEqual(up.seen, ['auth.openai.com', 'auth.openai.com']);
+  assert.deepEqual(ran, ['login --device-auth', '--version', 'login status']);
+
+  ran.length = 0;
+  const none = config('codex', {});
+  await assert.rejects(deviceLogin('cli', dir, undefined, () => {}, launch, none), /没配专属代理/);
+  const b = await probe('codex', 'cli', dir, dir, false, undefined, launch, undefined, none);
+  assert.deepEqual([b.installed, b.loggedIn], [true, false]);
+  assert.deepEqual(await probeModels('opencode', 'cli', dir, dir, false, undefined, launch, undefined, config('opencode', {})), { models: [], modelCaps: {} });
+  assert.deepEqual(ran, ['--version']);
+});
+
+test('Claude 额度从该号出口查；没配出口的号照样列出，但不联网', async t => {
+  setEnv(t, { ANTHROPIC_BASE_URL: undefined });
+  const up = await upstream(t), home = temp(t), dir = temp(t);
+  for (const slot of ['2', '4']) {
+    fs.mkdirSync(path.join(home, '.claude-' + slot));
+    fs.writeFileSync(path.join(home, '.claude-' + slot, '.credentials.json'), JSON.stringify({ claudeAiOauth: { accessToken: ['fixture', slot].join('-') } }));
+  }
+  t.mock.method(global, 'fetch', async () => { throw Error('不许直连'); });
+  const cfg = config('claude', { 2: up.url });
+  const rows = await inventory('claude', dir, false, home, { exitFor: slot => openOrBlock(cfg, 'claude', slot) });
+  assert.deepEqual(rows.map(r => r.slot), ['2', '4']);
+  assert.deepEqual(up.seen, ['api.anthropic.com']);
+  assert.equal(global.fetch.mock.callCount(), 0);
+});
+
+test('Codex 额度：app-server 拿到的是本机临时代理；没配出口就不启动', async t => {
+  const home = temp(t), dir = temp(t), up = await upstream(t);
+  setEnv(t, { PATH: home + path.delimiter + process.env.PATH, CODEX_HOME: undefined });
+  fs.mkdirSync(path.join(home, '.codex'));
+  fs.writeFileSync(path.join(home, '.codex', 'auth.json'), JSON.stringify({ tokens: { access_token: ['fixture', 'x'].join('-') } }));
+  require('../platform/index.js').privateWrite(path.join(dir, 'node.json'), JSON.stringify({ executors: { codex: { bin: process.execPath } } }));
+  const envs = [];
+  const spawn = (_exe, _args, opts) => { envs.push(opts.env); throw Error('测试不真起'); };
+  const query = cfg => inventory('codex', dir, false, home, { spawn, exitFor: slot => openOrBlock(cfg, 'codex', slot) });
+  await query(config('codex', {}));
+  assert.equal(envs.length, 0);
+  const rows = await query(config('codex', { default: up.url }));
+  assert.deepEqual(rows.map(r => r.slot), ['default']);
+  assert.equal(envs.length, 1);
+  assert.match(envs[0].HTTPS_PROXY, /^http:\/\/127\.0\.0\.1:\d+$/);
+  assert.equal(envs[0].CODEX_HOME, path.join(home, '.codex'));
+  assert.doesNotMatch(JSON.stringify(envs[0]), new RegExp(PASS));
+});
+
+test('执行机终端登录：写进会话读的账号目录，先报出口 IP；出口不通、是 IPv6 或没配都不启动登录', async t => {
+  const up = await upstream(t), home = temp(t), dir = temp(t);
+  t.mock.method(os, 'homedir', () => home);
+  const cfg = config('claude', { 2: up.url }), out = [], runs = [];
+  const launch = async (bin, args, opts) => { runs.push({ args, env: opts.env }); };
+  const go = (slot, r, c = cfg) => slotLogin(dir, c, 'claude', slot, s => out.push(s), { launch, probeExit: async url => { assert.match(url, /^http:\/\/127\.0\.0\.1:/); return r; } });
+  await go('2', { ok: true, ip: '203.0.113.9', city: 'X', country: 'US', org: 'ISP' });
+  assert.deepEqual(runs[0].args, ['auth', 'login']);
+  assert.equal(runs[0].env.CLAUDE_CONFIG_DIR, path.join(home, '.claude-2'));
+  assert.equal(Object.entries(runs[0].env).find(([k]) => /^path$/i.test(k))[1].split(path.delimiter)[0], path.dirname(process.execPath), 'npm 装的 Codex 要找得到 Node');
+  assert.match(out[0], /203\.0\.113\.9 · X · US · ISP/);
+  assert.doesNotMatch(out.join('\n') + JSON.stringify(runs), new RegExp(PASS));
+  await assert.rejects(go('2', { ok: false, error: '超时' }), /没有开始登录/);
+  await assert.rejects(go('2', { ok: true, ip: '2001:db8::1', isIPv6: true }), /IPv6/);
+  await assert.rejects(go('4', { ok: true, ip: '203.0.113.9' }), /没配专属代理/);
+  await assert.rejects(go('../x', { ok: true }), /账号槽位无效/);
+  assert.equal(runs.length, 1);
+});

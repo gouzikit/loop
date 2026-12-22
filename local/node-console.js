@@ -299,7 +299,7 @@ function controller(dir, getPort, signedPost, direct, { schedule = platform.wind
       if (!installer) throw Error('只有 Claude 能一键安装');
       const r = await installer({ proxy: cfg.executors?.[b.executor]?.proxy || '' });
       if (!r.ok) return { ...r, installed: false };
-      const result = await probe(b.executor, undefined, dir, undefined, direct?.loop);
+      const result = await probe(b.executor, undefined, dir, undefined, direct?.loop, undefined, undefined, undefined, cfg);
       return result.installed ? { ok: true, installed: true } : { ok: false, installed: false, error: '安装程序跑完了，但还没检测到 Claude。关掉回环重开一次再点「重新检测」', hint: 'npm' };
     }
     if (b.action === 'check' || b.action === 'login') {
@@ -307,7 +307,7 @@ function controller(dir, getPort, signedPost, direct, { schedule = platform.wind
       const bin = b.bin || cfg.executors[b.executor].bin;
       if (bin && !path.isAbsolute(bin)) throw Error('请输入本机绝对路径');
       if (b.action === 'check') {
-        const result = await probe(b.executor, bin, dir, undefined, direct?.loop);
+        const result = await probe(b.executor, bin, dir, undefined, direct?.loop, undefined, undefined, undefined, cfg);
         if (cfg.enabled && bin === cfg.executors[b.executor].bin && !writeJson(path.join(dir, 'node-check'), Date.now())) throw Error('检测状态保存失败');
         return result;
       }

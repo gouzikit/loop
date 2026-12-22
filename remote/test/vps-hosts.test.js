@@ -45,7 +45,8 @@ function fakeSsh(script = {}) {
       if (/flow-fw-undo/.test(command)) return finish('ok\n');
       if (/VPSC_CODE_OK|node -e/.test(command) && !/node-cli/.test(command)) return finish('VPSC_CODE_OK\n');
       if (/node-cli.js join/.test(command)) return script.join ? script.join(call, finish) : finish('VPSC_JOIN_OK\n');
-      if (/VPSC_RM_OK/.test(command)) return finish('VPSC_RM_OK\n');
+      if (/VPSC_DOOR/.test(command)) return script.door === undefined ? finish('VPSC_DOOR keys\n') : script.door ? finish('VPSC_DOOR ' + script.door + '\n') : finish('', 255, 'timed out');
+      if (/VPSC_RM_OK/.test(command)) return script.door === '' ? finish('', 255, 'timed out') : finish('VPSC_RM_OK\n');
       finish('', 1, 'unexpected: ' + command);
     });
     return p;
@@ -174,6 +175,32 @@ test('开关断隧道；移除撤登记、清执行机（可连账号数据）�
   assert.deepEqual(h.view(), []);
   assert.ok(!fs.readdirSync(path.join(dir, 'vps')).some((f) => /exec-a\./.test(f)));
   assert.doesNotMatch(fs.readFileSync(h.sshConfig(), 'utf8'), /exec-a/);
+  assert.doesNotMatch(script, /sshd/, '有自己的钥匙时不动密码登录');
+});
+
+test('移除不把人锁在外面：只能靠密码就先恢复密码登录；两样都没有就不移除；连不上时管理钥匙留在本机', async (t) => {
+  const a = setup(t, { door: 'password' });
+  await a.h.add({ ...base }, () => {});
+  assert.match((await a.h.remove('exec-a')).note, /密码登录已恢复/);
+  const script = a.ssh.calls.at(-1).args.at(-1);
+  assert.ok(script.indexOf('PasswordAuthentication no') > 0 && script.indexOf('PasswordAuthentication no') < script.indexOf('grep -vF'), '先恢复密码登录再撤钥匙');
+  assert.match(script, /\|\| exit 4/);
+
+  const b = setup(t, { door: 'none' });
+  await b.h.add({ ...base }, () => {});
+  await assert.rejects(b.h.remove('exec-a', { wipe: true }), /先在服务器上加一把你自己的 SSH 钥匙/);
+  assert.equal(b.h.view().length, 1);
+  assert.deepEqual(b.posts.map((p) => p.action), ['add'], '登记没撤');
+  assert.match(b.ssh.calls.at(-1).args.at(-1), /VPSC_DOOR/, '执行机上什么都没改');
+
+  const c = setup(t, { door: '' });
+  await c.h.add({ ...base }, () => {});
+  const r = await c.h.remove('exec-a');
+  assert.equal(r.remoteCleaned, false);
+  const kept = /管理钥匙留在 (.+\.left)，/.exec(r.warning)[1];
+  assert.equal(fs.readFileSync(kept, 'utf8'), 'PRIVATE');
+  assert.doesNotMatch(c.ssh.calls.at(-1).args.at(-1), /grep -vF/, '没问出来就不撤钥匙');
+  assert.deepEqual(c.h.view(), []);
 });
 
 test('回环更新后执行机代码落后：空闲时经自管 ssh_config 送新代码；忙就一分钟后再看；传送没开始就失败要放回预留', async (t) => {

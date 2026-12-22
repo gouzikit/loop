@@ -249,11 +249,18 @@ function hosts(dir, { getPort, signedPost, nodeInfo = () => null, spawn = requir
     try { return await provision(name, step); }
     catch (e) { const x = load().find((y) => y.name === name); if (x) { x.error = e.message; save(); } throw e; }
   }
-  function forget(name) {
+  // keepAdmin：执行机上的管理钥匙没撤掉时，本机这把也留着（可能是人登上去的唯一办法），返回它的位置
+  function forget(name, keepAdmin) {
     stopTunnel(name);
     list = load().filter((h) => h.name !== name);
     save();
+    let kept = '';
+    if (keepAdmin && fs.existsSync(key(name, 'admin'))) {
+      kept = path.join(root, name + '-' + now() + '.left');
+      fs.renameSync(key(name, 'admin'), kept);
+    }
     for (const kind of ['admin', 'tunnel']) for (const x of [key(name, kind), key(name, kind) + '.pub']) fs.rmSync(x, { force: true });
+    return kept;
   }
   // 页面发起后立刻返回编号，进度靠轮询；同一时间只接一台
   function startAdd(input) {
@@ -367,17 +374,23 @@ function hosts(dir, { getPort, signedPost, nodeInfo = () => null, spawn = requir
     h.enabled = Boolean(on); save(); sync();
     return view();
   }
-  // 移除：控制面撤登记 → 断隧道 → 执行机上停节点、撤隧道授权（wipe 时连账号登录数据一起删）→ 最后撤掉自己的管理钥匙 → 删本机钥匙和记录
+  // 移除：先确认撤掉管理钥匙后人还登得上去（登不上就不移除）→ 控制面撤登记 → 断隧道 → 执行机上停节点、撤隧道授权（wipe 时连账号登录数据一起删）→ 最后撤掉自己的管理钥匙 → 删本机钥匙和记录
   async function remove(name, { wipe = false } = {}) {
     const h = load().find((x) => x.name === name);
     if (!h) throw Error('没有这台执行机');
+    const pub = fs.existsSync(key(name, 'admin') + '.pub') ? fs.readFileSync(key(name, 'admin') + '.pub', 'utf8').trim().split(/\s+/)[1] : '';
+    const door = pub && /VPSC_DOOR (\w+)/.exec((await ssh(name, remote.doorScript(pub), { timeout: 30000 })).out)?.[1];
+    if (door === 'none') throw Error('没有移除：服务器只剩回环这把管理钥匙能登，撤掉你就进不去了。请先在服务器上加一把你自己的 SSH 钥匙，再来移除');
     try { await signedPost('/flow/nodes', { action: 'remove', id: name, name }); } catch (e) { if (!/未登记|无效/.test(e.message)) throw e; }
     stopTunnel(name);
-    const pub = fs.existsSync(key(name, 'admin') + '.pub') ? fs.readFileSync(key(name, 'admin') + '.pub', 'utf8').trim().split(/\s+/)[1] : '';
-    const script = remote.removeScript(pub, wipe);
-    const r = await ssh(name, script, { timeout: 60000 });
-    forget(name);
-    return { ok: true, remoteCleaned: /VPSC_RM_OK/.test(r.out), ...(!/VPSC_RM_OK/.test(r.out) && { warning: '连不上执行机，没能在上面停节点和撤授权：' + lastLine(r) }) };
+    // 没问出来（多半是连不上）就不去撤钥匙
+    const r = await ssh(name, remote.removeScript(door ? pub : '', wipe, door === 'password'), { timeout: 60000 });
+    const cleaned = /VPSC_RM_OK/.test(r.out), kept = forget(name, !cleaned || !door);
+    return { ok: true, remoteCleaned: cleaned,
+      ...(cleaned && door === 'password' && { note: '服务器的密码登录已恢复，用原来的密码登' }),
+      ...(cleaned && door === 'keys' && { note: '以后用你自己的 SSH 钥匙登服务器' }),
+      ...(!cleaned ? { warning: '没能在执行机上停节点和撤授权：' + lastLine(r) + (kept ? '。管理钥匙留在 ' + kept + '，还能用它以 root 登上去' : '') }
+        : kept && { warning: '没确认你还有别的登录办法，执行机上的管理钥匙没撤，本机这把留在 ' + kept }) };
   }
 
   // 账号出口（local/vps-exits.js）借用这条 root 钥匙连接；没装完的不给

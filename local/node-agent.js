@@ -112,25 +112,25 @@ async function capabilities(cfg, dir, profile) {
   const builtin = async (id, r) => { if (capsOf(id).builtinModels && r.installed) r.builtin = await claudeModels(cfg.executors[id].bin); };
   if (profile) {
     const { id, slot, explicit } = profile;
-    const r = await probe(id, cfg.executors[id].bin, dir, undefined, explicit, undefined, undefined, explicit ? slot : undefined);
+    const r = await probe(id, cfg.executors[id].bin, dir, undefined, explicit, undefined, undefined, explicit ? slot : undefined, cfg);
     await builtin(id, r);
     if (r.installed && r.loggedIn) {
-      const m = await probeModels(id, cfg.executors[id].bin, dir, undefined, explicit, undefined, undefined, explicit ? slot : undefined);
+      const m = await probeModels(id, cfg.executors[id].bin, dir, undefined, explicit, undefined, undefined, explicit ? slot : undefined, cfg);
       if (m.models.length) Object.assign(r, m);
     }
     return { [id]: r };
   }
   const checks = await Promise.all(configFile.ids.map(async id => {
-    const r = await probe(id, cfg.executors[id].bin, dir);
+    const r = await probe(id, cfg.executors[id].bin, dir, undefined, undefined, undefined, undefined, undefined, cfg);
     await builtin(id, r);
     if (r.installed && slotsOn(id, process.platform) && process.env.VPSC_EDITION !== 'loop') {
       r.accounts = await require('./node-accounts.js').inventory(id, dir, r.loggedIn, undefined, {
-        proxyForSlot: slot => configFile.executorProxy(cfg, id, slot),
+        exitFor: slot => require('./exit-bridge.js').openOrBlock(cfg, id, slot),
       });
       if (r.accounts.length) r.loggedIn = true;
     }
     if (r.installed && (r.loggedIn || !capsOf(id).loginRequired)) {
-      const m = await probeModels(id, cfg.executors[id].bin, dir);
+      const m = await probeModels(id, cfg.executors[id].bin, dir, undefined, undefined, undefined, undefined, undefined, cfg);
       if (m.models.length) Object.assign(r, m);
     }
     if (r.installed) r.caps = { resume: { supported: capsOf(id).resume.supported } };
@@ -1020,7 +1020,7 @@ function agent({ dir, token, publicKey, post = transport(token), inspect = capab
         const ok = await loginDevice(cfg.executors.codex.bin, dir, abort.signal, code => {
           const sealed = require('./node-executor.js').sealDeviceCode(reply.loginPublic, code);
           delivery = report({ sealed }).catch(() => {});
-        }).catch(() => false);
+        }, undefined, cfg).catch(() => { log('Codex 登录没有完成，请核对这台的账号出口'); return false; });
         await delivery;
         if (ok) { checked = null; hello = false; }
         await report({ status: ok ? 'done' : 'failed' });

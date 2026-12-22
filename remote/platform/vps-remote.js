@@ -39,10 +39,28 @@ const ROPE = 'systemctl stop flow-fw-undo.timer 2>/dev/null; echo ok';
 const JOIN = 'rm -f /home/worker/.vpsc-node/node.token; runuser -u worker -- /opt/node22/bin/node /opt/vps-console/local/node-cli.js join - && systemctl enable --now flow-node && echo VPSC_JOIN_OK';
 const WIPE = ['.vpsc-node', '.codex', '.codex-*', '.claude', '.claude-*', '.claude.json', '.gemini', '.config/opencode', '.local/share/opencode']
   .map((p) => '/home/worker/' + p).join(' ');
-// 移除：停节点、撤隧道授权（wipe 时连账号登录数据一起删）、最后撤掉回环自己的管理钥匙
-function removeScript(adminPub, wipe) {
+// 移除前先看撤掉管理钥匙后人还能不能登上去（只读，不改任何东西）。装机时可能关了密码登录，直接撤会把人锁在外面。
+// 回答 keys：root 或 sudo 用户有别的钥匙；password：去掉装机写的那三行后密码能登；none：都不行。
+// 带 command= 的钥匙不算（云厂商给 root 放的那种只会提示换用户）。
+const LOCKED = '/^(PasswordAuthentication no|KbdInteractiveAuthentication no|PermitRootLogin prohibit-password)$/d';
+const doorScript = (adminPub) => 'K=' + q(adminPub) + `
+A="root $(getent group sudo | cut -d: -f4 | tr , ' ')"
+for u in $A; do h=$(getent passwd "$u" | cut -d: -f6)
+grep -vE '^[[:space:]]*(#|$)' "$h/.ssh/authorized_keys" 2>/dev/null | grep -v 'command=' | grep -qvF "$K" && { echo VPSC_DOOR keys; exit 0; }; done
+t=$(mktemp -d); trap 'rm -rf "$t"' EXIT; cp -r /etc/ssh/sshd_config.d "$t/d"
+[ ! -f "$t/d/00-flow.conf" ] || sed -i -E '${LOCKED}' "$t/d/00-flow.conf"
+sed "s#/etc/ssh/sshd_config.d/#$t/d/#" /etc/ssh/sshd_config > "$t/c"
+c=$(/usr/sbin/sshd -T -C user=root,host=x,addr=203.0.113.1 -f "$t/c") || c=
+if echo "$c" | grep -qx 'passwordauthentication yes'; then for u in $A; do
+[ "$u" != root ] || echo "$c" | grep -qx 'permitrootlogin yes' || continue
+[ "$(passwd -S "$u" 2>/dev/null | cut -d' ' -f2)" != P ] || { echo VPSC_DOOR password; exit 0; }; done; fi
+echo VPSC_DOOR none`;
+// 移除：停节点、撤隧道授权（wipe 时连账号登录数据一起删）、最后撤掉回环自己的管理钥匙。
+// reopen：人只能靠密码登，先把装机时关掉的密码登录恢复，配置有误就停在这里、不撤钥匙
+function removeScript(adminPub, wipe, reopen) {
   return ['systemctl disable --now flow-node 2>/dev/null || true', 'rm -f /home/flowtunnel/.ssh/authorized_keys /home/worker/.vpsc-node/node.token',
     ...(wipe ? ['rm -rf ' + WIPE] : []),
+    ...(reopen ? ["sed -i -E '" + LOCKED + "' /etc/ssh/sshd_config.d/00-flow.conf && /usr/sbin/sshd -t && { systemctl reload ssh 2>/dev/null || systemctl restart ssh; } || exit 4"] : []),
     ...(adminPub ? ['f=/root/.ssh/authorized_keys; grep -vF ' + q(adminPub) + ' "$f" > "$f.new" || true; chmod 600 "$f.new"; mv "$f.new" "$f"'] : []), 'echo VPSC_RM_OK'].join('; ');
 }
 
@@ -53,15 +71,28 @@ const EXITS_READ = asWorker(`const c=require('/opt/vps-console/local/node-config
 const out={requireSlotProxy:cfg.requireSlotProxy===true,isolation:cfg.isolation||'off',executors:{}};
 for(const [id,ex] of Object.entries(cfg.executors||{})){const s=(ex&&ex.slotProxies)||{};out.executors[id]=Object.fromEntries(Object.entries(s).map(([k,v])=>[k,c.proxySummary(v)]));}
 process.stdout.write('VPSC_EXITS'+JSON.stringify(out)+'\\n');`);
-const EXITS_PROBE = asWorker(`const b=[];process.stdin.on('data',d=>b.push(d)).on('end',async()=>{const list=JSON.parse(Buffer.concat(b));
+// 一号一住宅 IP 要按「合并后的全部槽位」算：页面只提交改动的号，没动的老槽位账密只在执行机上，所以合并和查重都在那边做。
+// merged：现有槽位叠上本次改动（null 是删掉）；unique：同一条上游（主机 + 端口 + 用户名）不许给两个号；stamp：这套合并结果的指纹。
+const EXITS_MERGE = `const c=require('/opt/vps-console/local/node-config.js');
+const merged=(cur,next)=>{const out=[];for(const id of new Set([...Object.keys(cur||{}),...Object.keys(next)])){const s={...((cur||{})[id]||{}).slotProxies};
+for(const [k,v] of Object.entries(next[id]||{})){if(v)s[k]=v;else delete s[k];}for(const [k,url] of Object.entries(s))out.push({key:id+'/'+k,url});}
+return out.sort((a,b)=>a.key<b.key?-1:1);};
+const upstream=url=>{const u=new URL(url);return [u.hostname.toLowerCase(),u.port||({'http:':80,'https:':443})[u.protocol]||1080,decodeURIComponent(u.username)].join(':');};
+const unique=list=>{const seen=new Map();for(const {key,url} of list){const k=upstream(url);
+if(seen.has(k))throw Error(seen.get(k)+' 和 '+key+' 用了同一条上游，一个号要独占一个住宅 IP');seen.set(k,key);}return list;};
+const stamp=list=>require('crypto').createHash('sha256').update(JSON.stringify(list)).digest('hex');
+`;
+const EXITS_PROBE = asWorker(EXITS_MERGE + `const b=[];process.stdin.on('data',d=>b.push(d)).on('end',async()=>{const next=JSON.parse(Buffer.concat(b));
+const list=unique(merged(c.read('/home/worker/.vpsc-node').executors,next));
 const {probeExitIp}=require('/opt/vps-console/local/slot-proxy.js');
 const out=await Promise.all(list.map(async({key,url})=>{const r=await probeExitIp(url,{timeoutMs:15000});
-return {key,ok:!!r.ok,ip:r.ip||'',country:r.country||'',region:r.region||'',city:r.city||'',org:r.org||'',latencyMs:r.latencyMs||0,error:r.ok?'':String(r.error||'').slice(0,200),isIPv6:!!r.isIPv6};}));
-process.stdout.write('VPSC_PROBE'+JSON.stringify(out)+'\\n');});`);
-const EXITS_SAVE = asWorker(`const b=[];process.stdin.on('data',d=>b.push(d)).on('end',async()=>{const p=JSON.parse(Buffer.concat(b));
-const c=require('/opt/vps-console/local/node-config.js');
+return {key,label:c.proxySummary(url),kept:!(next[key.split('/')[0]]||{})[key.split('/')[1]],ok:!!r.ok,ip:r.ip||'',country:r.country||'',region:r.region||'',city:r.city||'',org:r.org||'',latencyMs:r.latencyMs||0,error:r.ok?'':String(r.error||'').slice(0,200),isIPv6:!!r.isIPv6};}));
+process.stdout.write('VPSC_PROBE'+JSON.stringify({stamp:stamp(list),results:out})+'\\n');});`);
+// expect：测通的那套合并结果的指纹。锁里重新合并一遍，对不上就不写（测试之后有人改过执行机上的出口）
+const EXITS_SAVE = asWorker(EXITS_MERGE + `const b=[];process.stdin.on('data',d=>b.push(d)).on('end',async()=>{const p=JSON.parse(Buffer.concat(b));
 await c.update('/home/worker/.vpsc-node',cur=>{
 if(p.requireSlotProxy===true&&cur.isolation!=='bwrap')throw Error('这台没开 bwrap 沙箱，锁不了专属代理（会静默放开），不写');
+if(p.expect&&stamp(unique(merged(cur.executors,p.executors)))!==p.expect)throw Error('执行机上的账号出口在测试之后变过，没有写入，请重新点「测试出口」');
 const executors={...(cur.executors||{})};
 for(const [id,slots] of Object.entries(p.executors)){const ex={bin:'',...(executors[id]||{})};const s={...(ex.slotProxies||{})};
 for(const [k,v] of Object.entries(slots)){if(v)s[k]=v;else delete s[k];}
@@ -69,4 +100,4 @@ if(Object.keys(s).length)ex.slotProxies=s;else delete ex.slotProxies;executors[i
 return {executors,requireSlotProxy:p.requireSlotProxy===true};});
 process.stdout.write('VPSC_SAVE_OK\\n');});`);
 
-module.exports = { sshBin, BOOT, UNPACK, ROPE, JOIN, WIPE, removeScript, q, EXITS_READ, EXITS_PROBE, EXITS_SAVE };
+module.exports = { sshBin, BOOT, UNPACK, ROPE, JOIN, WIPE, doorScript, removeScript, q, EXITS_READ, EXITS_PROBE, EXITS_SAVE };

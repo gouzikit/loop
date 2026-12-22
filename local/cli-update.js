@@ -30,6 +30,25 @@ async function tryVersion(exe, opts, run) {
     return r.code === 0 ? versionOf(r.stdout) : '';
   } catch (e) { if (opts.signal?.aborted) throw e; return ''; }
 }
+// 更新到一半节点可能被直接结束（关回环就是整树结束）：先写到旁边再改名，不留半个文件
+async function copyOver(from, to) {
+  await fsp.copyFile(from, to + '.vpsc-new');
+  await fsp.rename(to + '.vpsc-new', to);
+}
+// 程序不在原位：等一会儿再看，另一个回环可能正好换到一半；还不在才算上次断在了半路
+async function gone(file, settle = 5000) {
+  if (fs.existsSync(file)) return false;
+  await new Promise(r => setTimeout(r, settle));
+  return !fs.existsSync(file);
+}
+// 上次断在半路留下的下载目录，一天以上的清掉（新的可能是另一个回环正在用）
+async function sweep(home) {
+  for (const f of await fsp.readdir(home)) {
+    if (!/^\.vpsc-update-\w{6}$/.test(f)) continue;
+    const dir = path.join(home, f), stat = await fsp.stat(dir).catch(() => null);
+    if (stat && Date.now() - stat.mtimeMs > 864e5) await fsp.rm(dir, { recursive: true, force: true }).catch(() => {});
+  }
+}
 const result = text => ({ code: 0, stdout: Buffer.from(text), stderr: Buffer.alloc(0) });
 
 // 系统自带的 curl 认代理环境变量，和执行者走同一个出口
@@ -94,7 +113,7 @@ function codexRoot(exe, arch = process.arch) {
   const root = path.resolve(exe, '..', '..', '..', '..');
   return same(path.join(root, 'vendor', TRIPLE[arch] || '?', 'bin', 'codex.exe'), exe) && packageName(root) === '@openai/codex' ? root : null;
 }
-async function updateCodex(exe, opts, run, { arch = process.arch, ...plan } = {}) {
+async function updateCodex(exe, opts, run, { arch = process.arch, settle, ...plan } = {}) {
   const root = codexRoot(exe, arch);
   if (!root) return { unknown: true };
   const previous = path.join(root, '_previous'), vendor = path.join(root, 'vendor'), meta = path.join(root, 'package.json');
@@ -102,8 +121,11 @@ async function updateCodex(exe, opts, run, { arch = process.arch, ...plan } = {}
   const undo = async () => {
     await fsp.rm(vendor, { recursive: true, force: true });
     await fsp.rename(path.join(previous, 'vendor'), vendor);
-    await fsp.copyFile(path.join(previous, 'package.json'), meta);
+    await copyOver(path.join(previous, 'package.json'), meta);
   };
+  // 上次断在两次改名之间：_previous 里是唯一能用的一份，先搬回来，不然下面会把它当旧备份删掉
+  if (fs.existsSync(path.join(previous, 'vendor')) && await gone(vendor, settle)) await undo();
+  await sweep(root);
   return replace('codex', exe, '@openai/codex', root, opts, run, plan, {
     async fetch(version, stage) {
       fresh = await fetchPackage('@openai/codex', `${version}-win32-${arch}`, stage, 'codex', opts, run);
@@ -117,7 +139,7 @@ async function updateCodex(exe, opts, run, { arch = process.arch, ...plan } = {}
       await fsp.rename(vendor, path.join(previous, 'vendor'));
       try {
         await fsp.rename(path.join(fresh, 'vendor'), vendor);
-        await fsp.copyFile(path.join(fresh, 'package.json'), meta);
+        await copyOver(path.join(fresh, 'package.json'), meta);
       } catch (e) { await undo(); throw e; }
       return undo;
     },
@@ -131,14 +153,18 @@ function claudeRoot(exe) {
     packageName(root) === '@anthropic-ai/claude-code' ? root : null;
 }
 const OLD = /^claude\.exe\.vpsc-old-\d+$/;
-async function updateClaude(exe, opts, run, { arch = process.arch, home = os.homedir(), ...plan } = {}) {
+async function updateClaude(exe, opts, run, { arch = process.arch, home = os.homedir(), settle, ...plan } = {}) {
   const name = '@anthropic-ai/claude-code';
   if (same(exe, path.join(home, '.local', 'bin', 'claude.exe'))) return selfUpdate('claude', REGISTRY + name + '/latest', exe, opts, run, plan);
   const root = claudeRoot(exe);
   if (!root) return { unknown: true };
   const bin = path.dirname(exe);
-  // 上次换下来的旧程序当时可能还在跑，删不掉就下次再删
-  for (const f of await fsp.readdir(bin)) if (OLD.test(f)) await fsp.rm(path.join(bin, f), { force: true }).catch(() => {});
+  const olds = (await fsp.readdir(bin)).filter(f => OLD.test(f)).sort((a, b) => a.length - b.length || (a < b ? -1 : 1));
+  // 上次断在两次改名之间：最近换下来的就是唯一能用的一份，改回原名
+  if (olds.length && await gone(exe, settle)) await fsp.rename(path.join(bin, olds.pop()), exe);
+  // 现在这份能跑才清以前换下来的；旧程序当时可能还在跑，删不掉就下次再删
+  if (olds.length && await tryVersion(exe, opts, run)) for (const f of olds) await fsp.rm(path.join(bin, f), { force: true }).catch(() => {});
+  await sweep(root);
   let wrapper, native;
   return replace('claude', exe, name, root, opts, run, plan, {
     async fetch(version, stage) {
@@ -154,11 +180,11 @@ async function updateClaude(exe, opts, run, { arch = process.arch, home = os.hom
       const undo = async () => {
         await fsp.rm(exe, { force: true });
         await fsp.rename(old, exe);
-        await fsp.copyFile(keep, meta);
+        await copyOver(keep, meta);
       };
       try {
         await fsp.rename(native, exe);
-        await fsp.copyFile(path.join(wrapper, 'package.json'), meta);
+        await copyOver(path.join(wrapper, 'package.json'), meta);
       } catch (e) { await undo(); throw e; }
       return undo;
     },

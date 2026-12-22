@@ -6,8 +6,9 @@ const proto = require('../remote/node-proto.js');
 const { quotaWindows, windowOf } = require('../remote/flow-acct-cost.js');
 const platform = require('../remote/platform/index.js');
 
-async function inventory(tool, dir, defaultLogin, owner = os.homedir(), { proxyForSlot } = {}) {
-  const ai = require('../remote/ai.js')({ HOME: owner, CONF_DIR: dir, NAME_RE: /^[\w-]{1,40}$/, loop: true });
+async function inventory(tool, dir, defaultLogin, owner = os.homedir(), { exitFor = async () => ({ url: '', env: source => source, async close() {} }), spawn } = {}) {
+  let exit; // 正在查的这个号的专属出口（exit-bridge.js）；号是一个一个查的
+  const ai = require('../remote/ai.js')({ HOME: owner, CONF_DIR: dir, NAME_RE: /^[\w-]{1,40}$/, loop: true, quotaEnv: source => exit.env(source), ...(spawn && { spawn }) });
   let slots, current = 'default', ambientCodex = false;
   if (tool === 'agy') {
     platform.importAgyDefault(owner, dir);
@@ -35,18 +36,21 @@ async function inventory(tool, dir, defaultLogin, owner = os.homedir(), { proxyF
   for (const slot of [...new Set(slots.filter(proto.safeSlot))].slice(0, 64)) {
     const implicit = tool === 'claude' && slot === 'default' && defaultLogin;
     let q;
+    exit = await exitFor(slot);
     try {
-      if (tool !== 'claude') q = await ai.quota(tool, slot);
+      // 订阅名称这里用不上，而且是节点自己直连去查的，不查
+      if (tool !== 'claude') q = exit.blocked ? undefined : await ai.quota(tool, slot, false, true, { includePlan: false });
       else {
         const profile = implicit ? path.join(dir, 'claude-node') : proto.accountHome(owner, tool, slot);
         const fd = platform.openNoFollow(path.join(profile, '.credentials.json'), fs.constants.O_RDONLY);
         let login;
         try { login = JSON.parse(fs.readFileSync(fd)).claudeAiOauth; } finally { fs.closeSync(fd); }
-        const slotProxy = typeof proxyForSlot === 'function' ? proxyForSlot(slot) : '';
-        if (login?.accessToken) q = await require('../remote/claude-quota.js')(login.accessToken, Date.now(), { configDir: profile, ...(slotProxy && { proxy: slotProxy }) }); // guard:ok 本机节点查本机自己登录的号
-        else if (!implicit) continue;
+        if (login?.accessToken) {
+          if (!exit.blocked) q = await require('../remote/claude-quota.js')(login.accessToken, Date.now(), { configDir: profile, ...(exit.url && { proxy: exit.url }) }); // guard:ok 本机节点查本机自己登录的号
+        } else if (!implicit) continue;
       }
     } catch { if (!implicit && tool === 'claude') continue; }
+    finally { await exit.close(); }
     const { five, week } = quotaWindows(q?.data);
     const groups = tool === 'agy' && Array.isArray(q?.data?.groups) && Object.fromEntries(q.data.groups
       .filter(g => typeof g.name === 'string' && ai.groupForModel(g.name) === g.name)

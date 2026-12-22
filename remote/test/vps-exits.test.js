@@ -6,6 +6,7 @@ const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
 const { exits, DIRECT_ACK } = require('../../local/vps-exits.js');
+const nodeConfig = require('../../local/node-config.js');
 
 const SCRIPT = `// Clash Verge 扩展脚本（测试用假数据）
 const ISP_POOL = [
@@ -19,7 +20,8 @@ function main(config) { throw Error('不该被执行'); }
 const SECRETS = /pw-one|pw@two|pw%40two|pw-three|pw-white|user[1-4]:/;
 const local = { executors: { claude: { slotProxies: { default: 'socks5://127.0.0.1:7898', 2: 'http://127.0.0.1:7901', 3: 'http://127.0.0.1:7904' } }, codex: { slotProxies: {} } } };
 
-function setup(t, probe = {}) {
+// have：执行机上已有的槽位（key → 出口 IP），页面不提交、探测时一起回来
+function setup(t, probe = {}, have = {}) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'vps-exits-'));
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
   const clashFile = path.join(dir, 'Script.js');
@@ -29,8 +31,8 @@ function setup(t, probe = {}) {
   const exec = async (name, command, opts = {}) => {
     calls.push({ name, command, input: opts.input || '' });
     if (/probeExitIp/.test(command)) {
-      const list = JSON.parse(opts.input);
-      return { code: 0, err: '', out: 'VPSC_PROBE' + JSON.stringify(list.map(({ key, url }) => ({ key, ok: true, ip: probe[key] || '203.0.113.' + (calls.length * 10 + list.findIndex((x) => x.key === key)), country: 'US', isIPv6: /:/.test(probe[key] || '') }))) + '\n' };
+      const list = Object.entries(JSON.parse(opts.input)).flatMap(([id, s]) => Object.entries(s).filter(([, url]) => url).map(([k, url]) => ({ key: id + '/' + k, url })));
+      return { code: 0, err: '', out: 'VPSC_PROBE' + JSON.stringify({ stamp: 'stamp-1', results: [...Object.entries(have).map(([key, r]) => ({ key, kept: true, ...r })), ...list.map(({ key, url }) => ({ key, label: nodeConfig.proxySummary(url), kept: false, ok: true, ip: probe[key] || '203.0.113.' + (calls.length * 10 + list.findIndex((x) => x.key === key)), country: 'US', isIPv6: /:/.test(probe[key] || '') }))] }) + '\n' };
     }
     if (/VPSC_SAVE_OK/.test(command)) { saved = JSON.parse(opts.input); return { code: 0, err: '', out: 'VPSC_SAVE_OK\n' }; }
     if (/VPSC_EXITS/.test(command)) return { code: 0, err: '', out: 'VPSC_EXITS' + JSON.stringify({ requireSlotProxy: saved ? saved.requireSlotProxy : true, executors: {} }) + '\n' };
@@ -95,17 +97,67 @@ test('手填地址要合法；机房直连必须带确认语；只删出口不�
   assert.deepEqual(saved(), { executors: { claude: { 2: null } }, requireSlotProxy: false });
 });
 
-test('执行机上真跑：预先放好只有出口的 node.json，join 补齐字段不丢代理；写入合并、读回不带账密', (t) => {
+test('出口 IP 和没动的老槽位相同、或老槽位探不通：都算没测通，不许存', async (t) => {
+  const assign = { codex: { default: { pool: 7902 } } };
+  for (const [old, why] of [[{ ok: true, ip: '198.51.100.7' }, /和 claude\/2 相同/], [{ ok: false, error: '超时' }, /./]]) {
+    const { ex } = setup(t, { 'codex/default': '198.51.100.7' }, { 'claude/2': old });
+    const r = await ex.test('exec-a', assign);
+    assert.equal(r.passed, false);
+    if (old.ok) assert.match(r.results.find((x) => x.key === 'codex/default').error, why);
+    else assert.match(r.results.find((x) => x.key === 'claude/2').error, /已有的出口探不通.*超时/);
+    await assert.rejects(ex.save('exec-a', assign), /还没在执行机上测通/);
+  }
+  const { ex, saved } = setup(t, {}, { 'claude/2': { ok: true, ip: '198.51.100.7' } });
+  assert.equal((await ex.test('exec-a', assign)).passed, true);
+  await ex.save('exec-a', assign);
+  assert.equal(saved().expect, 'stamp-1', '把测通的那套指纹交给执行机核对');
+});
+
+// 把发到执行机的命令变成能在本机跑的 node 脚本：经 bash 解一次引号，再换成本地路径
+function runner(nodeDir) {
   const cp = require('node:child_process');
   const repo = path.join(__dirname, '..', '..').split(path.sep).join('/');
+  const js = (cmd) => cp.execFileSync('bash', ['-c', 'printf %s ' + cmd.replace('runuser -u worker -- /opt/node22/bin/node -e ', '')], { encoding: 'utf8', windowsHide: true })
+    .split('/opt/vps-console/').join(repo + '/').split('/home/worker/.vpsc-node').join(nodeDir.split(path.sep).join('/'));
+  return (cmd, input = '') => cp.execFileSync(process.execPath, ['-e', js(cmd)], { input, encoding: 'utf8', stdio: 'pipe', windowsHide: true });
+}
+
+test('执行机上真跑：合并没动的老槽位再查重；探测连老槽位一起探；测试后有变动就不写', (t) => {
+  const remote = require('../platform/vps-remote.js');
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'vps-exits-merge-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const run = runner(dir), file = path.join(dir, 'node.json');
+  // 上游都是本机没人听的端口：探测马上失败，不出网
+  const put = (slots) => require('../platform/index.js').privateWrite(file, JSON.stringify({ name: 'exec-a', enabled: true, isolation: 'off', concurrency: 0, projects: [], executors: { ...Object.fromEntries(nodeConfig.ids.map((id) => [id, { bin: '' }])), claude: { bin: '', slotProxies: slots } } }));
+  const have = { 2: 'http://ua:p1@127.0.0.1:1', 4: 'socks5h://ub:p2@127.0.0.1:2' };
+  put(have);
+  const probe = (next) => run(remote.EXITS_PROBE, JSON.stringify(next));
+  const save = (executors, expect) => run(remote.EXITS_SAVE, JSON.stringify({ executors, requireSlotProxy: false, ...(expect && { expect }) }));
+  // 换了协议和密码，还是同一条上游
+  const dup = { codex: { default: 'socks5h://ua:other@127.0.0.1:1' } };
+  assert.throws(() => probe(dup), /claude\/2 和 codex\/default 用了同一条上游/);
+  assert.throws(() => save(dup, 'x'), /用了同一条上游/);
+  // 老槽位这次换掉或删掉了，就不算撞
+  const swap = { codex: { default: have[2] }, claude: { 2: null } };
+  const out = probe(swap);
+  assert.doesNotMatch(out, /ua:|p1|ub:|p2/);
+  const { stamp, results } = JSON.parse(/VPSC_PROBE(\{.*\})/.exec(out)[1]);
+  assert.deepEqual(results.map((x) => [x.key, x.kept, x.ok, x.label]), [['claude/4', true, false, 'socks5://127.0.0.1:2'], ['codex/default', false, false, '127.0.0.1:1']]);
+  put({ ...have, 5: 'http://uc:p3@127.0.0.1:3' });
+  assert.throws(() => save(swap, stamp), /测试之后变过/);
+  assert.equal(nodeConfig.read(dir).executors.codex?.slotProxies, undefined, '拒写时不动原文件');
+  put(have);
+  assert.match(save(swap, stamp), /VPSC_SAVE_OK/);
+  assert.deepEqual(nodeConfig.read(dir).executors.claude.slotProxies, { 4: have[4] });
+  assert.equal(nodeConfig.read(dir).executors.codex.slotProxies.default, have[2]);
+});
+
+test('执行机上真跑：预先放好只有出口的 node.json，join 补齐字段不丢代理；写入合并、读回不带账密', (t) => {
+  const cp = require('node:child_process');
   const remote = require('../platform/vps-remote.js');
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'vps-exits-node-'));
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
-  const nodeDir = dir.split(path.sep).join('/');
-  // 发到执行机的命令：经 bash 解一次引号拿到 node 脚本，换成本地路径
-  const js = (cmd) => cp.execFileSync('bash', ['-c', 'printf %s ' + cmd.replace('runuser -u worker -- /opt/node22/bin/node -e ', '')], { encoding: 'utf8', windowsHide: true })
-    .split('/opt/vps-console/').join(repo + '/').split('/home/worker/.vpsc-node').join(nodeDir);
-  const run = (cmd, input = '') => cp.execFileSync(process.execPath, ['-e', js(cmd)], { input, encoding: 'utf8', windowsHide: true });
+  const run = runner(dir);
   require('../platform/index.js').privateWrite(path.join(dir, 'node.json'), JSON.stringify({ isolation: 'off', requireSlotProxy: true,
     executors: { claude: { slotProxies: { default: 'socks5h://u:p@192.0.2.1:1000', 9: 'http://u:p@192.0.2.9:9' } }, codex: { slotProxies: { default: 'http://x:y@192.0.2.7:7' } } } }));
   // 和执行机上一样：令牌走标准输入（join -），不落文件
@@ -119,7 +171,7 @@ test('执行机上真跑：预先放好只有出口的 node.json，join 补齐�
   // 锁专属代理只在 bwrap 节点上算数（node-config 会静默去掉），没开 bwrap 的要拒写而不是悄悄放开
   if (cfg.isolation === 'bwrap') assert.match(run(remote.EXITS_SAVE, JSON.stringify(payload)), /VPSC_SAVE_OK/);
   else {
-    assert.throws(() => cp.execFileSync(process.execPath, ['-e', js(remote.EXITS_SAVE)], { input: JSON.stringify(payload), encoding: 'utf8', stdio: 'pipe', windowsHide: true }), /没开 bwrap/);
+    assert.throws(() => run(remote.EXITS_SAVE, JSON.stringify(payload)), /没开 bwrap/);
     assert.deepEqual(Object.keys(require('../../local/node-config.js').read(dir).executors.claude.slotProxies).sort(), ['9', 'default'], '拒写时不动原文件');
     assert.match(run(remote.EXITS_SAVE, JSON.stringify({ ...payload, requireSlotProxy: false })), /VPSC_SAVE_OK/);
   }

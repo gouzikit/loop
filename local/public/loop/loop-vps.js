@@ -93,7 +93,7 @@
     }
     if (k === 'remove') {
       const v = await ask(`移除执行机 ${name}？`, {
-        text: '回环会撤掉这台的登记，在上面停掉节点、撤掉隧道授权和回环的管理钥匙，再删掉本机存的钥匙。服务器本身不动。',
+        text: '回环会撤掉这台的登记，在上面停掉节点、撤掉隧道授权和回环的管理钥匙，再删掉本机存的钥匙。服务器上没有你自己的 SSH 钥匙时，会把装机时关掉的密码登录恢复，免得你登不上去；两样都没有就不移除。',
         fields: [{ name: 'wipe', type: 'checkbox', label: '同时删掉执行机上的账号登录数据（Claude / Codex 等）', value: false }],
         ok: '移除',
       });
@@ -101,7 +101,8 @@
       V.busy = name; paint();
       const r = await call({ action: 'remove', name, wipe: v.wipe === true });
       V.busy = '';
-      toast(r.warning ? `已移除 ${name}；${r.warning}` : `已移除 ${name}`, r.warning ? 'warn' : 'ok');
+      const more = r.warning || r.note;
+      toast(more ? `已移除 ${name}；${more}` : `已移除 ${name}`, r.warning ? 'warn' : 'ok');
       return load();
     }
   }
