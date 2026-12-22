@@ -79,7 +79,7 @@ curl() { :; }
 sha256sum() { cat >/dev/null; }
 grep() { echo ok; }
 chown() { echo "chown $*"; }
-tar() { echo "tar $*"; mkdir -p "$NODE_ROOT/bin"; printf '#!/bin/sh\\necho v22.0.0\\n' > "$NODE_ROOT/bin/node"; chmod +x "$NODE_ROOT/bin/node"; }
+tar() { echo "tar $*"; mkdir -p "$4/bin"; printf '#!/bin/sh\\necho v22.0.0\\n' > "$4/bin/node"; chmod +x "$4/bin/node"; }
 `;
     const script = path.join(dir, 'node-step.sh');
     fs.writeFileSync(script, stubs + block);
@@ -94,6 +94,47 @@ tar() { echo "tar $*"; mkdir -p "$NODE_ROOT/bin"; printf '#!/bin/sh\\necho v22.0
     const again = run();
     assert.ok(!again.some(l => l.startsWith('tar ')), '版本一致时不重装');
     assert.match(again[0], /^chown -hR root:root .*node22$/);
+  } finally { fs.rmSync(dir, { recursive: true, force: true }); }
+});
+
+// 真跑装机脚本里换 Node 那一节：目录换成临时的，下载换成现做的包
+test('装机脚本换 Node 版本：已装的 Codex、Claude 跟着搬过去，自带的 npm 用新的；断在半路重跑也不丢', () => {
+  const sh = fs.readFileSync(path.join(ROOT, 'tools', 'worker', 'install.sh'), 'utf8').replace(/\r\n/g, '\n');
+  const part = sh.split("log '2/9 ")[1].split("log '3/9 ")[0];
+  assert.doesNotMatch(part, /rm -rf \/opt\/node22(?:\s|$)/m, '不许先删再装');
+  if (process.platform !== 'linux') return;
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'vpsc-node-swap-'));
+  try {
+    const put = (p, body, mode = 0o755) => { fs.mkdirSync(path.dirname(p), { recursive: true }); fs.writeFileSync(p, body, { mode }); };
+    const node = v => `#!/bin/bash\necho ${v}\n`, live = path.join(dir, 'opt', 'node22'), stub = path.join(dir, 'stub');
+    const name = 'node-v22.9.0-linux-x64', pkg = path.join(dir, name);
+    put(path.join(pkg, 'bin', 'node'), node('v22.9.0'));
+    put(path.join(pkg, 'lib', 'node_modules', 'npm', 'v'), 'new');
+    fs.symlinkSync('../lib/node_modules/npm/v', path.join(pkg, 'bin', 'npm'));
+    spawnSync('tar', ['-cJf', path.join(dir, name + '.tar.xz'), '-C', dir, name]);
+    put(path.join(dir, 'SHASUMS256.txt'), spawnSync('sha256sum', [name + '.tar.xz'], { cwd: dir, encoding: 'utf8' }).stdout);
+    put(path.join(stub, 'curl'), `#!/bin/bash\ncp "${dir}/$(basename "$3")" "$2"\n`);
+    put(path.join(stub, 'chown'), '#!/bin/bash\n');
+    const old = () => {
+      fs.rmSync(live, { recursive: true, force: true });
+      put(path.join(live, 'bin', 'node'), node('v22.8.0'));
+      put(path.join(live, 'lib', 'node_modules', 'npm', 'v'), 'old');
+      put(path.join(live, 'lib', 'node_modules', '@openai', 'codex', 'codex.js'), 'codex');
+      put(path.join(live, 'cli', 'claude-2.1.0', 'claude'), 'claude');
+      fs.symlinkSync('../lib/node_modules/@openai/codex/codex.js', path.join(live, 'bin', 'codex'));
+      fs.symlinkSync(path.join(live, 'cli', 'claude-2.1.0', 'claude'), path.join(live, 'bin', 'claude'));
+    };
+    const script = 'set -euo pipefail\nNODE_VERSION=v22.9.0\nlog() { :; }\nlog \'' + part.split('/opt/node22').join(live).split('/run/flow-cli-update.lock').join(path.join(dir, 'lock'));
+    const run = () => {
+      const r = spawnSync('bash', ['-c', script], { encoding: 'utf8', env: { ...process.env, PATH: stub + ':' + process.env.PATH } });
+      assert.equal(r.status, 0, r.stderr);
+      const read = p => fs.readFileSync(path.join(live, p), 'utf8');
+      assert.match(read('bin/node'), /v22\.9\.0/);
+      assert.deepEqual([read('bin/codex'), read('bin/claude'), read('bin/npm')], ['codex', 'claude', 'new']);
+      assert.deepEqual(fs.readdirSync(path.join(dir, 'opt')), ['node22']);
+    };
+    old(); run(); run();
+    old(); fs.renameSync(live, live + '.old'); fs.mkdirSync(live + '.new'); run();
   } finally { fs.rmSync(dir, { recursive: true, force: true }); }
 });
 
@@ -119,7 +160,8 @@ test('执行机自动更新执行者：试跑通过才换链接，坏版本继�
     exe(path.join(bin, 'npm'), `echo "$*" >> ${dir}/npm.log
 if [ "$1" = view ]; then cat ${dir}/latest; exit; fi
 mkdir -p "$3/node_modules/.bin"; printf '#!/bin/bash\\necho codex-cli %s\\n' "$(cat ${dir}/packed)" > "$3/node_modules/.bin/codex"; chmod +x "$3/node_modules/.bin/codex"`);
-    exe(path.join(bin, 'runuser'), 'shift 3; exec "$@"');
+    exe(path.join(bin, 'runuser'), `echo "$2 $*" >> ${dir}/runuser.log; shift 3; exec "$@"`);
+    for (const n of ['useradd', 'chown', 'pkill']) exe(path.join(bin, n), 'exit 0');
     fs.symlinkSync(process.execPath, path.join(bin, 'node'));
     const stub = path.join(dir, 'stub.js');
     fs.writeFileSync(stub, 'process.exit(3)');
@@ -139,6 +181,11 @@ mkdir -p "$3/node_modules/.bin"; printf '#!/bin/bash\\necho codex-cli %s\\n' "$(
     assert.equal(run('1.11.0').now, 'codex-cli 1.11.0');
     assert.deepEqual(fs.readdirSync(path.join(dir, 'cli')).filter(n => n !== '.codex-wait').sort(), ['codex-1.10.0', 'codex-1.11.0']);
     assert.equal(run('坏的').code, 1);
+    // npm 包带安装脚本：只许用专门的账户跑，不用 root 和 worker；留下的主目录清掉
+    const installs = fs.readFileSync(path.join(dir, 'runuser.log'), 'utf8').split('\n').filter(l => / npm install /.test(l));
+    assert.ok(installs.length > 0 && installs.every(l => l.startsWith('flow-install ')));
+    assert.equal(fs.readFileSync(path.join(dir, 'npm.log'), 'utf8').split('\n').filter(l => l.startsWith('install ')).length, installs.length);
+    assert.deepEqual(fs.readdirSync(path.join(dir, 'cli', 'codex-1.11.0')), ['node_modules']);
     assert.doesNotMatch(fs.readFileSync(path.join(dir, 'npm.log'), 'utf8'), /claude/);
   } finally { fs.rmSync(dir, { recursive: true, force: true }); }
 });

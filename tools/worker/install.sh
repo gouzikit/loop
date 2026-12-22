@@ -30,14 +30,30 @@ apt update -q
 apt install -yq bubblewrap git nftables curl ca-certificates xz-utils
 
 log '2/9 Node（官方包，核对 SHA256）'
+# 上次断在换目录的两步之间：先把原来的放回去
+[ -d /opt/node22 ] || [ ! -d /opt/node22.old ] || mv /opt/node22.old /opt/node22
 if [ "$(/opt/node22/bin/node -v 2>/dev/null || true)" != "$NODE_VERSION" ]; then
   tmp=$(mktemp -d); file="node-$NODE_VERSION-linux-x64.tar.xz"
   curl -fsSLo "$tmp/$file" "https://nodejs.org/dist/$NODE_VERSION/$file"
   curl -fsSLo "$tmp/SHASUMS256.txt" "https://nodejs.org/dist/$NODE_VERSION/SHASUMS256.txt"
   (cd "$tmp" && grep " $file\$" SHASUMS256.txt | sha256sum -c -)
-  rm -rf /opt/node22 && mkdir -p /opt/node22
-  tar -xJf "$tmp/$file" -C /opt/node22 --strip-components=1 --no-same-owner
+  next=/opt/node22.new; rm -rf "$next" /opt/node22.old && mkdir -p "$next"
+  tar -xJf "$tmp/$file" -C "$next" --strip-components=1 --no-same-owner
   rm -rf "$tmp"
+  [ "$("$next/bin/node" -v)" = "$NODE_VERSION" ] || { echo '新的 Node 跑不起来，没有换'; exit 1; }
+  if [ -d /opt/node22 ]; then
+    # Claude、Codex 装在同一个目录里，跟着搬过去；自动更新正在换它们的话等它换完
+    exec 8>/run/flow-cli-update.lock; flock -w 1800 8
+    for from in /opt/node22/cli /opt/node22/lib/node_modules/* /opt/node22/bin/*; do
+      to=$next${from#/opt/node22}
+      # 新 Node 自带的（npm 等）用新的；链接按链接搬
+      if [ -e "$from" ] || [ -L "$from" ]; then [ -e "$to" ] || [ -L "$to" ] || cp -a "$from" "$to"; fi
+    done
+    mv /opt/node22 /opt/node22.old
+  fi
+  mv "$next" /opt/node22
+  rm -rf /opt/node22.old
+  exec 8>&-
 fi
 # 官方包里的文件属主是 1000 号，正好是 worker；早先装过的机器重跑时也在这里改回 root
 chown -hR root:root /opt/node22
@@ -305,6 +321,8 @@ set -uo pipefail
 umask 022
 ROOT=${FLOW_CLI_ROOT:-/opt/node22}
 WORTH=${FLOW_CLI_WORTH:-/usr/local/lib/flow-cli-worth.js}
+# npm 包自带安装脚本，不能用 root 跑，也不用 worker（它的主目录里有账号登录）：专门一个没有主目录、不能登录的账户
+INSTALLER=flow-install
 MODE=${1:-} # 传 now：有新版就换，不攒
 export PATH=$ROOT/bin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
 number() { grep -oE '[0-9]+\.[0-9]+\.[0-9]+' | head -n 1; }
@@ -320,10 +338,13 @@ update() { # 包名 命令名
   # 退出码 3 是先攒着；判断脚本自己出错时照旧更新
   if [ "$MODE" != now ]; then node "$WORTH" "$bin" "$cur" "$new" "$ROOT/cli/.$bin-wait"; [ $? -ne 3 ] || return 0; fi
   dir=$ROOT/cli/$bin-$new
-  rm -rf "$dir" && mkdir -p "$dir" || return 1
-  if ! timeout 600 npm install --prefix "$dir" --no-fund --no-audit --no-update-notifier "$pkg@$new" >/dev/null 2>&1 ||
+  id "$INSTALLER" >/dev/null 2>&1 || useradd -r -M -d /nonexistent -s /usr/sbin/nologin "$INSTALLER" || return 1
+  rm -rf "$dir" && mkdir -p "$dir/.home" && chown -R "$INSTALLER:" "$dir" || return 1
+  # 装完先结束它留下的进程，再把文件收归 root、去掉 setuid，之后谁都改不了
+  if ! (cd / && timeout 600 runuser -u "$INSTALLER" -- env -i HOME="$dir/.home" PATH="$PATH" npm install --prefix "$dir" --no-fund --no-audit --no-update-notifier "$pkg@$new") >/dev/null 2>&1 ||
+     { pkill -KILL -u "$INSTALLER"; rm -rf "$dir/.home"; ! chown -hR root:root "$dir"; } || ! chmod -R u-s,g-s,go-w "$dir" ||
      [ "$(try "$dir/node_modules/.bin/$bin")" != "$new" ]; then
-    rm -rf "$dir"; echo "$bin：$new 没装好或跑不起来，继续用 $cur"; return 1
+    pkill -KILL -u "$INSTALLER"; rm -rf "$dir"; echo "$bin：$new 没装好或跑不起来，继续用 $cur"; return 1
   fi
   old=$(readlink -f "$link")
   ln -sfn "$dir/node_modules/.bin/$bin" "$link.new" && mv -Tf "$link.new" "$link" || return 1

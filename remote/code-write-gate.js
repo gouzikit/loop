@@ -29,24 +29,30 @@ const READ_GIT = new Set(['status', 'log', 'diff', 'show']);
 const DENY_REASON = '回环在存底，暂时不能改文件，请稍后重试这一步';
 const HOOK_TIMEOUT_S = 3600;
 
-// 只认最简单的一段命令：不许重定向、命令替换、串命令；管道两边都得是只读命令
+// 只认最简单的一段命令：不许重定向、命令替换、串命令；管道两边都得是只读命令。
+// 括号和花括号一律不算：PowerShell 里 gc (rm a)、cat {rm a}、ls @(ni x) 会先跑里面的命令。
+// 正则里带括号的搜索也会跟着等存底，只是慢一点，不会漏。
 function isReadOnlyCommand(cmd) {
   const s = String(cmd || '').trim();
   if (!s || s.length > 2000) return false;
-  if (/[;&<>`\n\r]|\$\(|\|\|/.test(s)) return false;
+  if (/[;&<>`\n\r(){}]|\|\|/.test(s)) return false;
   return s.split('|').every((part) => {
     const words = part.trim().split(/\s+/).filter(Boolean);
     if (!words.length) return false;
-    const head = words[0].replace(/^.*[\\/]/, '').replace(/\.exe$/i, '').toLowerCase();
-    const rest = words.slice(1).map((w) => w.toLowerCase());
+    // 带路径的不认：./ls 可能是项目里自己的脚本
+    const head = words[0].replace(/\.exe$/i, '').toLowerCase();
+    // 参数按去掉引号和转义后的样子看：find . "-delete" 和 -del\ete 都是 -delete
+    const rest = words.slice(1).map((w) => w.replace(/["'\\]/g, '').toLowerCase());
+    // 这三个有会写盘、会跑程序的参数，带变量就看不出最后是什么
+    if (['git', 'find', 'rg'].includes(head) && part.includes('$')) return false;
     if (head === 'git') {
       const sub = rest.find((w) => !w.startsWith('-'));
-      if (!READ_GIT.has(sub) || rest.some((w) => w.startsWith('--output') || w === '-c' || w.startsWith('--exec'))) return false;
+      if (!READ_GIT.has(sub) || rest.some((w) => /^--(ou|exec|config-env)/.test(w) || w === '-c')) return false;
       return true;
     }
     if (!READ_CMDS.has(head)) return false;
     if (head === 'find' && rest.some((w) => /^-(delete|exec|execdir|ok|okdir|fprint|fprint0|fprintf|fls)$/.test(w))) return false;
-    if (head === 'rg' && rest.some((w) => w.startsWith('--pre'))) return false;
+    if (head === 'rg' && rest.some((w) => /^--(pre|hostname-bin)/.test(w))) return false;
     return true;
   });
 }

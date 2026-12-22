@@ -21,6 +21,83 @@ function code(handler, extra = {}, phone = false) {
   return { ...h, ...p, ux: h.ctx.LPUX };
 }
 
+test('执行机新会话能选账号：列那台机器上报的号和额度，发送带上选的号；开了以后只显示不能换', async () => {
+  const sent = [], ready = { executors: [{ id: 'claude', available: true }, { id: 'codex', available: true }] };
+  const list = [{ id: 'local', supported: true, online: true }, { id: 'node:exec-la', supported: true, online: true }];
+  const h = code((k, body) => {
+    if (k === 'envs') return { list };
+    if (k.startsWith('caps')) return ready;
+    if (k === 'session' && body) { sent.push(body); return { id: s1 }; }
+  });
+  const soon = Date.now() + 36e5;
+  h.run(`FL.nodes = [{ name: "exec-la", platform: "linux", online: true, projects: [{ id: "demo", label: "验收", path: "/srv/demo" }], executors: [
+    { id: "claude", accounts: [{ slot: "default", current: true, at: ${Date.now()}, five: { left: 69, reset: ${soon} }, week: { left: 93, reset: ${soon} } }, { slot: "2", at: ${Date.now()}, five: { left: 100, reset: 0 }, week: { left: 58, reset: ${soon} } }] },
+    { id: "codex", accounts: [{ slot: "default", current: true }] }] }]`);
+  Object.assign(h.CM, { envs: { list }, caps: ready, capsEnv: 'node:exec-la', env: 'node:exec-la', dir: '/srv/demo', exec: 'claude', id: '', sess: null });
+  h.ctx.S.features.quotaProbe = true; h.ctx.lpQuotaWins = () => { throw Error('执行机的额度不该在本机查'); };
+  for (const id of ['cm-pk-env', 'cm-pk-model', 'cm-pk-perm']) h.add(id);
+  const btn = h.add('cm-pk-acct'), pkm = h.add('cm-pkm', { offsetWidth: 260, offsetHeight: 160, scrollHeight: 160 });
+  const ring = h.add('cm-quota', { querySelector: () => ({ setAttribute() {} }) });
+  btn.dataset.v = 'acct'; btn.getBoundingClientRect = () => ({ left: 10, top: 10, bottom: 20, width: 120 });
+
+  h.paintPicks();
+  assert.equal(btn.hidden, false);
+  assert.match(btn.innerHTML, /默认号/);
+  assert.match(ring.title, /default 的 5 小时 已用 31%/);
+  await h.openMenu(btn);
+  assert.match(pkm.innerHTML, /默认号<small>5 小时剩 69% · 本周剩 93%/);
+  assert.match(pkm.innerHTML, /账号 2<small>5 小时剩 100% · 本周剩 58%/);
+  h.pick('acct', '2');
+  assert.match(btn.innerHTML, /账号 2/);
+  assert.match(ring.title, /2 的 本周 已用 42%/);
+
+  const input = h.add('cm-input', { dispatchEvent() {} });
+  for (const id of ['cm-send', 'cm-stop', 'cm-queue', 'cm-hint', 'cm-imgs']) h.add(id);
+  h.syncDraft(); input.value = '看一下出口';
+  await h.send(); await pause();
+  const first = sent.find((b) => b.action === 'send');
+  assert.equal(first?.slot, '2', JSON.stringify(sent) + (h.elements.get('cm-hint')?.textContent || ''));
+  assert.equal(first.env, 'node:exec-la');
+
+  // 只有一个号的执行者、本机：没得选，不占地方
+  Object.assign(h.CM, { id: '', sess: null, env: 'node:exec-la', exec: 'codex' }); h.paintPicks();
+  assert.equal(btn.hidden, true);
+  h.ctx.S.features.quotaProbe = false; // 本机的额度另有测试
+  Object.assign(h.CM, { env: 'local', exec: 'claude' }); h.paintPicks();
+  assert.equal(btn.hidden, true);
+
+  // 会话开着：显示它用的号，点了只提示
+  h.CM.id = s1; h.CM.sess = detail(s1, { env: 'node:exec-la', executor: 'claude', slot: '2' }); h.paintPicks();
+  assert.equal(btn.hidden, false);
+  assert.match(btn.innerHTML, /账号 2/);
+  await h.openMenu(btn);
+  assert.notEqual(h.CM.menu, 'acct');
+  assert.match(h.elements.get('cm-hint').textContent, /不能换账号/);
+});
+
+test('执行机晚一点才连上：停在新会话页会自己变成在线，打开电脑菜单也会马上重读；都在线后不再多读', async () => {
+  const intervals = [], calls = [];
+  let online = false;
+  const list = () => [{ id: 'local', supported: true, online: true }, { id: 'node:exec-la', supported: true, online }];
+  const h = code(k => { calls.push(k); if (k === 'envs') return { list: list() }; }, { setInterval(fn, ms) { intervals.push({ fn, ms }); } });
+  h.run('let flowReads = 0; function loadFlow() { flowReads++; FL.nodes = [{ name: "exec-la", platform: "linux", online: globalThis.up === true, projects: [] }]; return Promise.resolve(); }');
+  h.run('FL.nodes = [{ name: "exec-la", platform: "linux", online: false, projects: [] }]');
+  h.CM.capsEnv = 'local'; h.CM.caps = caps; h.CM.envs = { list: list() };
+  const tick = intervals.find(t => t.ms === 3000).fn, reads = () => calls.filter(k => k === 'envs').length;
+  const pass = async n => { for (let i = 0; i < n; i++) { tick(); await pause(); } };
+  assert.equal(h.envOf('node:exec-la').on, false);
+  await pass(5);
+  assert.equal(reads(), 1);
+  assert.match(h.envOf('node:exec-la').why, /已离线/);
+  online = true; h.run('globalThis.up = true');
+  await h.openMenu({ dataset: { v: 'env' }, title: '', setAttribute() {}, getBoundingClientRect: () => ({ left: 10, top: 10, bottom: 20, width: 120 }) });
+  await pause();
+  assert.equal(reads(), 2, '打开菜单就重读');
+  assert.equal(h.envOf('node:exec-la').on, true);
+  await pass(10);
+  assert.equal(reads(), 2);
+});
+
 test('手机只轮询可见的列表或当前会话，切屏、隐藏和迟到的回包都不串会话，电脑保持原节奏', async () => {
   for (const phone of [true, false]) {
     let time = 0, slow;

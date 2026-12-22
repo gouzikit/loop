@@ -1694,3 +1694,28 @@ test('存底不卡对话 I：节点端轮前快照挂在写闸门后面，执行
   const { codeTurns: [s3] } = await h.nodePost(node, 'poll', { running: [] });
   assert.equal(s3.snap.gate, undefined, '之后的轮退回先拍快照再跑');
 });
+
+test('执行机会话点名哪个号就用哪个：下发、续聊都是它；那台机器上没有的号当场说清楚，不拿本机的账号去预热', async t => {
+  const warmed = [];
+  const h = setupControlPlane(t, { accounts: { warm: j => warmed.push(j), select: async () => { throw Error('执行机会话不在本机挑号'); }, finish: async () => {} } });
+  t.after(() => h.cleanup());
+  await h.registerNode('worker', { executors: [{ id: 'claude', accounts: [{ slot: 'default', current: true }, { slot: '2' }] }] });
+  const p = '/flow/code/session', open = { env: 'node:worker', project: 'demo', executor: 'claude' };
+  const slotOf = async () => (await h.nodePost('worker', 'poll', { running: [] })).codeTurns[0].slot;
+
+  const [code, made] = await h.post(p, { ...open, action: 'send', text: '看一看', slot: '2' });
+  assert.equal(code, 200, made.error);
+  assert.equal(await slotOf(), '2');
+  assert.equal((await h.get(p, { id: made.id }))[1].slot, '2');
+
+  await h.post(p, { ...open, action: 'send', text: '没点名' });
+  const turns = (await h.nodePost('worker', 'poll', { running: [], codeRunning: [{ sessionId: made.id, turnN: 1, seq: 1 }] })).codeTurns;
+  assert.deepEqual(turns.map(x => x.slot), ['default']);
+
+  const [bad, why] = await h.post(p, { ...open, action: 'send', text: '看一看', slot: '3' });
+  assert.equal(bad, 400);
+  assert.match(why.error, /worker 上没有「3」这个账号/);
+
+  assert.equal((await h.post(p, { ...open, action: 'create', slot: '2' }))[0], 200);
+  assert.deepEqual(warmed, []);
+});

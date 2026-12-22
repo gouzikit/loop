@@ -3671,6 +3671,9 @@ module.exports = function codeSession({
       requireGrant(nodeInfo, internal?.grant);
       const resolved = resolveNodeProject(nodeInfo, b);
       const { mode: permMode } = validateNodePermMode(nodeInfo, executor, b.permMode || 'ask');
+      // 节点会话不挑号，点名哪个就用哪个；名单以那台机器上报的为准（本机同名的号是另一份登录）
+      const rows = slot !== 'default' && nodeInfo.executors?.find((e) => e.id === executor)?.accounts;
+      if (rows && !rows.some((a) => a.slot === slot)) throw fault(400, `${parsedEnv.node} 上没有「${slot}」这个账号，请重新选`);
       s = {
         id,
         title: redact(String(b.title || '新会话').trim()).slice(0, 80) || '新会话',
@@ -6529,7 +6532,7 @@ module.exports = function codeSession({
         if (b.action === 'create') {
           const s = await createSession(b, phone, { grant });
           // 新建会话时就把额度读进缓存，发第一条时挑号不用当场等查询（不等结果）
-          accounts?.warm?.({ id: s.id, executor: s.executor, account: s.slot && s.slot !== 'default' ? s.slot : '', model: s.pick || '' });
+          if (!isNodeSession(s)) accounts?.warm?.({ id: s.id, executor: s.executor, account: s.slot && s.slot !== 'default' ? s.slot : '', model: s.pick || '' });
           return [200, sessionDetail(s)];
         }
         if (b.action === 'send') {

@@ -94,8 +94,9 @@
     id: get('lp.codeSess', ''), sess: null, list: null, phoneDirs: null, caps: null, envs: null, menu: null, models: {}, html: {}, err: '',
     tabs: [], tab: '', view: newView(), files: newFiles(), version: 0, modelChosen: Boolean(mdl.exec),
     side: {}, sideMsgN: 0, editN: 0, imgs: new Map(), speaking: 0, narrowView: '', narrowAct: false, narrowSide: false,
-    rejectWhyAid: '', rejectWhyText: '',
+    rejectWhyAid: '', rejectWhyText: '', acct: {},
   };
+  try { const a = JSON.parse(get('lp.codeAcct', '{}')); if (a && typeof a === 'object' && !Array.isArray(a)) CM.acct = a; } catch { /* 坏了就当没选过 */ }
   try { const t = JSON.parse(get('lp.codeTabs', '[]')); if (Array.isArray(t)) CM.tabs = t.filter((x) => UX.CODE_PANEL.some((p) => p.id === x)); } catch { /* 坏了就空着 */ }
   CM.tab = CM.tabs.includes(get('lp.codeTab', '')) ? get('lp.codeTab', '') : CM.tabs[0] || '';
   const ready = () => Boolean(typeof S === 'object' && S.features && S.features.codeMode); // 后端 CM-A：回环本机才有
@@ -135,6 +136,11 @@
   }
   const S0 = () => CM.sess; // 当前打开的会话（SessionDetail）
   const curEnv = () => (S0() ? S0().env || 'local' : CM.env);
+  // 执行机上有哪些号、各剩多少额度，以那台机器上报的为准：本机同名的号是另一份登录
+  const acctRows = (env, tool) => (/^node:(?!local-pc$)/.test(env || '') && nodes().find((x) => x.name === env.slice(5))?.executors?.find((e) => e.id === tool)?.accounts) || [];
+  const acctName = (slot) => (slot === 'default' ? '默认号' : '账号 ' + slot);
+  // 新会话用哪个号（按机器 + 执行者各记一个）；没选过、或那台机器上已经没有这个号，就是默认号（默认号没登录就取第一个）
+  const acctPicked = (env, tool) => { const L = acctRows(env, tool).map((a) => a.slot); return [CM.acct[env + '|' + tool], 'default'].find((v) => L.includes(v)) || L[0] || 'default'; };
   const envText = () => { const s = S0(), e = envOf(curEnv()), d = s ? base(s.cwd) : dirName(CM.env, CM.dir); return e.name + (d ? ' · ' + d : ''); };
   const time = (t) => (typeof fcTime === 'function' ? fcTime(t) : '');
   const ago = (t) => (t && typeof flAgo === 'function' ? flAgo(t) : '');
@@ -406,6 +412,20 @@
     });
     return P.loading;
   }
+  // 重读哪些电脑在线。回环一重启执行机要晚一分钟左右才连上，只在打开页面时读一次就会一直显示离线
+  async function refreshEnvs() {
+    if (P.envBusy || !ready()) return;
+    P.envBusy = true;
+    const was = envOf(CM.env).on;
+    try {
+      const [env] = await Promise.all([api('envs'), typeof loadFlow === 'function' && loadFlow(true)]);
+      if (Array.isArray(env?.list)) CM.envs = env;
+    } catch { /* 下次再读 */ } finally { P.envBusy = false; }
+    if (!onCode()) return;
+    if (!was && !CM.id && envOf(CM.env).on) loadCaps(true); // 选着的那台刚连上：它的模型和能力也要重读
+    paintPicks();
+    if (CM.menu === 'env' || CM.menu === 'acct') renderMenu();
+  }
   // 手机只轮询可见页。电脑有会话在跑或上次读失败时每 3 秒更新列表，空闲时每 9 秒一次。
   let tickN = 0;
   setInterval(() => {
@@ -419,6 +439,7 @@
     } else {
       tickN++;
       if (CM.listErr || (CM.list || []).some((b) => b.running) || tickN % 3 === 0) loadList();
+      if (onCode() && !CM.id && tickN % 5 === 0 && envs().some((r) => !r.on && !r.hint)) refreshEnvs();
     }
     if (onCode() && CM.capsEnv !== curEnv()) loadCaps();
   }, phoneMode() ? PHONE_LIST_MS : 3000);
@@ -720,6 +741,7 @@
         <div class="lp-under">
           <button type="button" class="lp-pick" data-cm="menu" data-v="env" id="cm-pk-env" aria-haspopup="menu" aria-expanded="false" title="在哪台机器、哪个文件夹里跑"></button>
           <span class="lp-grow"></span>
+          <button type="button" class="lp-pick cm-pk-plain" data-cm="menu" data-v="acct" id="cm-pk-acct" aria-haspopup="menu" aria-expanded="false" title="用这台机器上的哪个账号" hidden></button>
           <button type="button" class="lp-pick cm-pk-plain" data-cm="menu" data-v="model" id="cm-pk-model" aria-haspopup="menu" aria-expanded="false" title="交给哪家、用哪个模型、思考强度多高"></button>
           <button type="button" class="lp-pick cm-pk-plain" data-cm="menu" data-v="perm" id="cm-pk-perm" aria-haspopup="menu" aria-expanded="false" title="它能不能自己改文件、跑命令"></button>
           <button type="button" class="lp-pick cm-pk-plain cm-ctxu" data-cm="menu" data-v="ctx" id="cm-ctxu" aria-haspopup="menu" aria-expanded="false" title="上下文用量" hidden><svg viewBox="0 0 20 20" aria-hidden="true"><circle class="bg" cx="10" cy="10" r="7"/><circle class="fg" cx="10" cy="10" r="7" pathLength="100" stroke-dasharray="0 100"/></svg><span class="lp-pk-t"></span></button>
@@ -1475,6 +1497,15 @@
     setH(envB, `${envIc(e.id)}<span class="lp-pk-t">${esc(envText())}</span>${s ? '' : I.chev}`);
     envB.title = s ? `运行位置：${e.name}，目录 ${s.cwd}\n会话开了以后不能换运行位置，换就新开会话` : '在哪台机器、哪个文件夹里跑';
     envB.classList.toggle('cm-locked', Boolean(s));
+    const aBtn = $id('cm-pk-acct');
+    if (aBtn) {
+      const rows = acctRows(curEnv(), CM.exec), slot = s ? s.slot || 'default' : acctPicked(CM.env, CM.exec);
+      aBtn.hidden = inPhone() || !CM.id && rows.length < 2 || !rows.length;
+      setH(aBtn, `<span class="lp-pk-t">${esc(acctName(slot))}</span>`);
+      aBtn.classList.toggle('cm-locked', Boolean(s));
+      aBtn.title = s ? '这个会话用的账号。会话开了以后不能换，换就新开会话' : `用 ${e.name} 上的哪个账号`;
+      if (aBtn.hidden && CM.menu === 'acct') closeMenu();
+    }
     const mBtn = $id('cm-pk-model'), pBtn = $id('cm-pk-perm');
     const canSet = !s || pCan('POST', '/flow/code/session', 'set');
     if (mBtn) mBtn.hidden = !canSet;
@@ -1514,17 +1545,27 @@
   // Code 会话一轮结束：这一轮用掉了额度，共享缓存里这家这个号刷新一次（不等 15 分钟节流；窗口不在前台就等回来再查）
   function quotaTurnEnd(s) {
     const want = s && quotaWantFor(s.executor);
-    if (want) QS.stale(want.tool, want.slot);
+    if (want?.node) { if (typeof loadFlow === 'function') loadFlow(true).then(paintQBar, () => { /* 下次再读 */ }); } else if (want) QS.stale(want.tool, want.slot);
   }
   // rankTtl：输入框下的圈 15 秒重问一次这次会用哪个号；状态栏里别的家 15 分钟问一次（账号页切号会发 lp:acct 清掉）
   function quotaWantFor(tool, rankTtl = 15e3) {
     if (!QTOOLS.includes(tool) || !ready() || !S.features.quotaProbe || !window.lpQuotaWins) return null;
     const s = S0();
-    if (s && s.executor === tool) return { tool, slot: s.slot || 'default', sess: true };
+    const env = curEnv(), node = /^node:(?!local-pc$)/.test(env) ? env.slice(5) : '';
+    if (s && s.executor === tool) return { tool, slot: s.slot || 'default', sess: true, ...(node && { node }) };
+    if (node) return acctRows(env, tool).length ? { tool, slot: acctPicked(env, tool), node } : null;
     const r = QR[tool];
     if (!r || (!r.loading && Date.now() - r.at > rankTtl)) loadRank(tool);
     return r && r.slot ? { tool, slot: r.slot, auto: r.on } : null;
   }
+  // 执行机的额度跟着它的定时上报来，不在本机查；换成和 QS 一样的形状
+  function nodeQuota({ node, tool, slot }) {
+    const row = acctRows('node:' + node, tool).find((a) => a.slot === slot);
+    const L = row?.groups ? Object.entries(row.groups) : [['5 小时', row?.five], ['本周', row?.week]];
+    const w = L.filter(([, x]) => Number.isFinite(x?.left)).map(([name, x]) => ({ name, left: Math.round(x.left), reset: x.reset }));
+    return { w, at: row?.at || 1, okAt: row?.at, plan: '', ...(!w.length && { err: node + ' 还没报来这个号的额度', calm: true }) };
+  }
+  const quotaRead = (want) => (!want ? null : want.node ? nodeQuota(want) : QS.want(want.tool, want.slot));
   async function loadRank(tool) {
     const r = QR[tool] = { ...(QR[tool] || {}), loading: true, at: Date.now() };
     let x = {}; try { x = await vps('/flow/account-rank?executor=' + tool); } catch { /* 不挑号的版本：看默认号 */ }
@@ -1540,7 +1581,7 @@
     return two.length ? two : L;
   }
   function quotaNow(tool = CM.exec, all = false) {
-    const want = quotaWantFor(tool), c = want ? QS.want(want.tool, want.slot) : null;
+    const want = quotaWantFor(tool), c = quotaRead(want);
     return { want, c, ws: want && c && c.w ? quotaWins(want.tool, c.w, all) : [] };
   }
   function paintQuota() {
@@ -1560,10 +1601,11 @@
   // 额度详情：输入框下的圈点开看当前选的家；状态栏点某一格看那一家的全部窗口。条按已用 80% / 90% 两档上色（底栏常驻的条不上色）
   function quotaMenu() {
     const tool = CM.qTool || CM.exec, { want, c, ws } = quotaNow(tool, Boolean(CM.qTool));
-    const canAcct = pCan('POST', '/ai/accounts');
+    const canAcct = pCan('POST', '/ai/accounts') && !want?.node; // 账号页列的是本机的号
     let h = `<div class="lp-mh lp-qh"><span>额度 · ${esc(exName(tool))} · ${esc(want ? want.slot : '')}${c && c.plan ? ' · ' + esc(c.plan) : ''}</span>${canAcct ? `<button type="button" class="lp-qall" data-cm="q-all" title="在账号页看全部号、切换当前号">查看全部 ${I.right}</button>` : ''}</div>`;
     if (!want || !c || (c.loading && !c.at)) return h + '<p class="lp-mempty">读取中…</p>';
-    h += `<p class="lp-qnote">${want.sess ? '这个会话用的号' : want.auto ? '按额度自动挑号：下个会话会用这个号' : '当前号：在账号页「设为当前」切换'}</p>`;
+    h += `<p class="lp-qnote">${want.sess ? '这个会话用的号' : want.node ? '新会话会用这个号' : want.auto ? '按额度自动挑号：下个会话会用这个号' : '当前号：在账号页「设为当前」切换'}</p>`;
+    if (want.node && c.okAt) h += `<p class="lp-qnote">${esc(want.node)} ${esc(ago(c.okAt) || '之前')}报来的数</p>`;
     if (c.err && !c.w.length) return h + `<p class="lp-mempty">${esc(c.err)}</p>`;
     if (c.err) h += `<p class="lp-qnote bad">刚才没查到：${esc(c.err)}。下面是${c.okAt ? ' ' + esc(ago(c.okAt) || '之前') + ' ' : '之前'}查到的数</p>`;
     h += ws.map((x) => {
@@ -1586,7 +1628,7 @@
   }
   function qbarCells() {
     return qbarTools().map((tool) => {
-      const want = quotaWantFor(tool, QB_RANK_TTL), c = want ? QS.want(want.tool, want.slot) : null;
+      const want = quotaWantFor(tool, QB_RANK_TTL), c = quotaRead(want);
       const P = c && c.w && c.w.length ? UX.quotaPair(c.w) : { five: null, week: null };
       const ws = [P.five, P.week].filter(Boolean);
       return { tool, want, c, P, ws, worst: ws.reduce((a, x) => (!a || x.left < a.left ? x : a), null) };
@@ -1652,7 +1694,9 @@
   }
   function qbarRefresh() {
     for (const r of Object.values(QR)) r.at = 0; // 这次会用哪个号也重问（先按手上的号强制重查）
-    for (const x of qbarCells()) if (x.want) QS.want(x.want.tool, x.want.slot, true);
+    const cells = qbarCells();
+    for (const x of cells) if (x.want && !x.want.node) QS.want(x.want.tool, x.want.slot, true);
+    if (cells.some((x) => x.want?.node) && typeof loadFlow === 'function') loadFlow(true).then(paintQBar, () => { /* 下次再读 */ });
     paintQBar();
   }
   // 账号页切了当前号 / 挑号开关：下次画圈重新问
@@ -2500,10 +2544,12 @@
     const m = $id('cm-pkm'), v = b.dataset.v, qTool = v === 'quota' ? b.dataset.tool || '' : ''; // qTool：状态栏点的是哪一家
     if (CM.menu === v && !m.hidden && (v !== 'quota' || CM.qTool === qTool)) return closeMenu();
     if (v === 'env' && CM.id) return hint('会话开了以后不能换运行位置：要换就新开一个会话（Ctrl+N）');
+    if (v === 'acct' && CM.id) return hint('会话开了以后不能换账号：要换就新开一个会话（Ctrl+N）');
     if (v === 'perm' && inPhone() && S0()?.running) return hint('这一轮结束再换');
     closeMenu(); CM.menu = v; CM.qTool = qTool; CM.anchor = b; b.setAttribute('aria-expanded', 'true');
     if (!CM.caps && ready()) loadCaps();
     renderMenu(true);
+    if ((v === 'env' || v === 'acct') && !inPhone()) refreshEnvs();
     // Claude 的 CLI 不报模型清单（/flow/models 给空）：用和主控对话同一份 FC_MODELS，强度按 claude --effort 支持的几档
     if (v === 'model') CM.models.claude = UX.claudeModels(typeof FC_MODELS === 'object' ? FC_MODELS : []);
     if (v === 'model') for (const x of EXECS) if (!CM.models[x.id] || CM.models[x.id] === 'failed') loadModels(x.id);
@@ -2572,6 +2618,10 @@
         const why = lock ? '会话开了以后不能换家，换就新开会话' : off ? cap?.unavailableReason || '没装或用不了' : CM.exec === x.id ? UX.codeModelLabel(x.name, CM.model, CM.effort) : '';
         return `<button type="button" class="lp-mi cm-fam" role="menuitem" data-cm="fam" data-v="${x.id}" aria-haspopup="menu" aria-expanded="${!isNarrow() && CM.fam === x.id}"${lock || off ? ' aria-disabled="true"' : ''}><span class="lp-mi-t">${esc(x.name)}<small>${esc(why)}</small></span>${CM.exec === x.id ? I.check : ''}<span class="cm-more" aria-hidden="true">›</span></button>`;
       }).join('') + '<p class="cm-none">按量 API 请在「AI 账号」连接 OpenCode，再到 Flow 派单。</p>';
+    } else if (v === 'acct') {
+      const cur = acctPicked(CM.env, CM.exec), left = (n, x) => (Number.isFinite(x?.left) ? `${n}剩 ${Math.round(x.left)}%` : '');
+      h = `<div class="cm-mh">${esc(exName(CM.exec))} 账号 · ${esc(envOf(CM.env).name)}</div>`
+        + acctRows(CM.env, CM.exec).map((a) => item('acct', a.slot, acctName(a.slot), [left('5 小时', a.five), left('本周', a.week)].filter(Boolean).join(' · ') || '还没查到额度', a.slot === cur)).join('');
     } else if (v === 'quota') {
       h = quotaMenu();
     } else if (v === 'ctx') {
@@ -2733,6 +2783,7 @@
       if (isNarrow()) { closeMenu(); CM.anchor?.focus?.(); return; }
       renderMenu(); return renderSub();
     }
+    if (kind === 'acct') { CM.acct = { ...CM.acct, [CM.env + '|' + CM.exec]: v }; put('lp.codeAcct', JSON.stringify(CM.acct)); }
     if (kind === 'perm') {
       if (inPhone() && S0()?.running) { closeMenu(); return hint('这一轮结束再换'); }
       CM.perm = v; if (!S0()) put('lp.codePerm', v); setSess({ permMode: v });
@@ -2841,13 +2892,13 @@
     const text = vnSent.length ? vnText(vnSent) + (said ? '\n\n' + said : '') : said;
     if (text.length > CODE_MAX) return hint('这条消息超过 40000 字符，请分几次发。');
     const opts = { model: CM.model, effort: CM.effort, permMode: CM.perm };
-    const dir = CM.dir, env = curEnv();
+    const dir = CM.dir, env = curEnv(), acct = s ? '' : acctPicked(env, ex);
     const here = () => onCode() && version === CM.version && t === $id('cm-input') && key === dk();
     const unchanged = () => {
       const cur = activePend(key);
       // 点发送时输入框已清空（手机、电脑都一样），之后再写的是下一句，不算改了这一句
       return here() && sent.length === cur.length && sent.every((x, i) => x === cur[i])
-        && CM.dir === dir && env === curEnv() && ex === CM.exec && CM.model === opts.model && CM.effort === opts.effort && CM.perm === opts.permMode;
+        && CM.dir === dir && env === curEnv() && ex === CM.exec && CM.model === opts.model && CM.effort === opts.effort && CM.perm === opts.permMode && (s || acctPicked(env, ex) === acct);
     };
     // 草稿编号可以沿用，桌面每次启动另给一个新编号，迟到的停止请求不能碰到重发的新轮。
     const mKey = phoneMessageKeyFor(key, text);
@@ -3020,7 +3071,7 @@
           r = await api('session', { action: 'send', id: created.id, text, model: opts.model, effort: opts.effort, messageKey: mKey });
         } catch (se) { adopt(se, opts.permMode || createdPerm); return; }
       } else {
-        let body = { action: 'send', text: images.length ? wireText(text, sent) : text, ...(s ? { id: s.id } : { executor: ex, env, cwd: dir }), ...sendOpts, ...(phone ? { messageKey: mKey } : {}), ...(images.length && { images }) };
+        let body = { action: 'send', text: images.length ? wireText(text, sent) : text, ...(s ? { id: s.id } : { executor: ex, env, cwd: dir, ...(acct && acct !== 'default' && { slot: acct }) }), ...sendOpts, ...(phone ? { messageKey: mKey } : {}), ...(images.length && { images }) };
         if (s?.hasPendingPlan && !s.running) {
           if (images.length) { clearPhoneOpt(true); return hint('改计划时不能附图片，先去掉图片'); }
           body = { action: 'plan-revise', id: s.id, text };
@@ -4348,7 +4399,7 @@
     if (k === 'fam-back') { const prev = CM.fam; CM.fam = null; renderMenu(false); return document.querySelector(`#cm-pkm [data-cm="fam"][data-v="${prev}"]`)?.focus?.(); }
     if (k === 'pick-dir') return pickDir().then((d) => { if (d) { CM.dir = d; put('lp.codeDir', d); tip(''); paintPad(); paintPicks(); } });
     if (k === 'gh-connect') { closeMenu(); return window.lpGithub?.connect({ onDone: (r) => { if (CM.env !== 'local' || S0()) return; CM.dir = r.path; put('lp.codeDir', r.path); tip(''); paintPad(); paintPicks(); if (typeof loadFlow === 'function') loadFlow(); } }); }
-    if (['env', 'dir', 'model', 'effort', 'perm'].includes(k)) return pick(k, b.dataset.v, b);
+    if (['env', 'dir', 'acct', 'model', 'effort', 'perm'].includes(k)) return pick(k, b.dataset.v, b);
     if (k === 'act') return togglePanel('act');
     if (k === 'side-toggle') return togglePanel('side');
     if (k === 'send') return send();

@@ -95,7 +95,12 @@ test('哪些调用要等：只读工具和只读命令放行，其余都等', ()
   const ro = ['ls -la', 'git status', 'git log --oneline -5', 'git diff HEAD~1', 'rg foo src | head -20', 'cat a.txt', 'Get-ChildItem', 'find . -name x'];
   for (const c of ro) assert.equal(gateMod.needsGate('Bash', { command: c }), false, c);
   const rw = ['rm -rf x', 'echo a > b', 'ls; rm x', 'git commit -m x', 'git -c core.x=1 status', 'git diff --output=x', 'find . -delete', 'cat $(rm x)',
-    'ls && rm x', 'rg --pre ./x foo', 'npm test', 'git checkout .', 'cat a\nrm b', ''];
+    'ls && rm x', 'rg --pre ./x foo', 'npm test', 'git checkout .', 'cat a\nrm b', '',
+    // PowerShell 会先跑括号里的命令
+    'gc (rm a)', 'ls (Remove-Item a)', 'cat {rm a}', 'gci -Path (Set-Content a b)', 'cat @(ni x)', 'ls "$(rm a)"',
+    // 引号、转义、变量藏起来的参数，缩写和别的能跑程序的参数，项目里同名的脚本
+    'find . "-delete"', "find . '-exec' rm x", 'find . -del\\ete', 'find . -de$@lete', 'git diff "--output=x"', 'git diff --outpu=x',
+    'git --config-env=diff.external=X diff', 'rg --hostname-bin ./x foo', './ls', 'tools\\cat.exe a'];
   for (const c of rw) assert.equal(gateMod.needsGate('Bash', { command: c }), true, JSON.stringify(c));
   assert.equal(gateMod.needsGate('PowerShell', { command: 'Remove-Item x' }), true);
   assert.equal(gateMod.acpNeedsGate('read'), false);
