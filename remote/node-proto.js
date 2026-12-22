@@ -337,6 +337,8 @@ function checkHello(x) {
       e.unavailableSlots.forEach(slot => need(safeSlot(slot), 'unavailableSlots'));
     }
     if (e.models !== undefined) { arr(e.models, 'models'); e.models.forEach(m => str(m, 'models', 200)); }
+    // 程序里写着的模型号（Claude 不报清单，local/claude-models.js）：只给界面补清单，不参与自动挑模型
+    if (e.builtin !== undefined) { arr(e.builtin, 'builtin', 16); e.builtin.forEach(m => need(/^claude-[a-z]{1,20}-\d{1,2}(-\d)?$/.test(m), 'builtin')); }
     if (e.modelCaps !== undefined) {
       obj(e.modelCaps, 'modelCaps');
       const entries = Object.entries(e.modelCaps);

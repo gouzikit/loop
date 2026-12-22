@@ -66,7 +66,7 @@ async function loadFlow(background = false) {
       nodes = (await vps('/flow/nodes', { timeout: 15000 })).list;
       if (!Array.isArray(nodes)) throw Error('电脑列表不完整，请重新读取。');
       if (seq !== FL.loadSeq) return;
-      FL.nodes = nodes; FL.nodesError = '';
+      FL.nodes = nodes; FL.nodesError = ''; fcSyncModels(nodes);
     } catch (e) {
       if (seq !== FL.loadSeq) return;
       FL.nodesError = friendlyErr(e); $('#fl-nodes').textContent = FL.nodesError;
@@ -1721,8 +1721,28 @@ function fcSlots() {
   sel.innerHTML = '<option value="auto">自动挑账号</option>' + (slots.length ? slots : ['default']).map((s) => `<option value="${esc(s)}">Claude · ${esc(s)}</option>`).join('');
   sel.value = slots.includes(cur) ? cur : 'auto';
 }
-const FC_MODELS = [['', '模型：账号默认'], ['claude-opus-5-5', 'Opus 5.5'], ['claude-sonnet-5-5', 'Sonnet 5.5'], ['claude-haiku-5-5', 'Haiku 5.5（快、省）'], ['claude-fable-5-2', 'Fable 5.2（要额外额度）']];
-const FC_ALIAS = { opus: 'claude-opus-5-5', sonnet: 'claude-sonnet-5-5', haiku: 'claude-haiku-5-5', fable: 'claude-fable-5-2', default: '', '默认': '' };
+const FC_MODELS = [['', '模型：账号默认'], ['claude-opus-5-6', 'Opus 5.6'], ['claude-sonnet-5-6', 'Sonnet 5.6'], ['claude-haiku-5-5', 'Haiku 5.5（快、省）'], ['claude-fable-5-2', 'Fable 5.2（要额外额度）'],
+  ['claude-opus-5-5', 'Opus 5.5'], ['claude-sonnet-5-5', 'Sonnet 5.5']];
+const FC_ALIAS = { opus: 'claude-opus-5-6', sonnet: 'claude-sonnet-5-6', haiku: 'claude-haiku-5-5', fable: 'claude-fable-5-2', default: '', '默认': '' };
+// 电脑上的 Claude 更新后认得更新的模型：随节点报到带来（executors[].builtin），顶上原来那版，短名跟着指过去；原来那版挪到后面
+function fcSyncModels(nodes) {
+  const num = (id) => { const m = /^claude-([a-z]+)-(\d+)(?:-(\d+))?$/.exec(id); return m && { fam: m[1], v: m[2] * 100 + Number(m[3] || 0), name: m[2] + (m[3] ? '.' + m[3] : '') }; };
+  let changed = false;
+  for (const id of (nodes || []).flatMap((n) => (n.executors || []).flatMap((e) => e.builtin || []))) {
+    const m = num(id), cur = m && FC_ALIAS[m.fam];
+    if (!cur || m.v <= num(cur).v) continue;
+    const i = FC_MODELS.findIndex(([x]) => x === cur), [, label] = FC_MODELS[i], note = (label.match(/（.*$/) || [''])[0];
+    FC_MODELS[i] = [id, m.fam[0].toUpperCase() + m.fam.slice(1) + ' ' + m.name + note];
+    FC_MODELS.splice(5, 0, [cur, label.replace(/（.*$/, '')]);
+    FC_ALIAS[m.fam] = id; changed = true;
+  }
+  if (changed) fcModels($('#fc-model')?.value);
+}
+// 同一家有新旧两版时，短名只指最新那版，旧版写全（opus → 5.6，opus5.5 → 5.5）
+function fcModelCmd(id, label) {
+  const short = id.replace(/^claude-|-\d.*$/g, '');
+  return FC_ALIAS[short] === id ? short : label.replace(/（.*$/, '').toLowerCase().replace(/\s+/g, '');
+}
 function fcModels(v) {
   const sel = $('#fc-model'); if (!sel) return;
   const opts = FC_MODELS.some(([id]) => id === v) || !v ? FC_MODELS : [...FC_MODELS, [v, v]];
@@ -1818,7 +1838,7 @@ function fcRender() {
     } else if (m.role === 'tool') h = `<div class="fc-tool">${prev === 'user' ? '<div class="fc-who"><span class="fc-av">✳</span><b>Claude</b></div>' : ''}<span>${esc(m.text)}</span></div>`;
     else if (m.role === 'card') h = `<div class="fc-card" data-rt-card="${m.key}">${rtCardHtml(m.key)}</div>`;
     else if (m.job) h = `<div class="fc-sys job">${esc(m.text)}<button class="link" data-act="fc-ask" data-id="${m.job}">让 Claude 看看</button><button class="link" data-act="fc-job" data-id="${m.job}">详情</button></div>`;
-    else if (m.fix === 'model') h = `<div class="fc-sys">${esc(m.text)}<button class="btn sm primary" data-act="fc-fix" data-m="claude-opus-5-5">换成 Opus 5.5 重发</button><button class="btn sm" data-act="fc-fix" data-m="claude-sonnet-5-5">换成 Sonnet 5.5 重发</button></div>`;
+    else if (m.fix === 'model') h = `<div class="fc-sys">${esc(m.text)}<button class="btn sm primary" data-act="fc-fix" data-m="claude-opus-5-6">换成 Opus 5.6 重发</button><button class="btn sm" data-act="fc-fix" data-m="claude-sonnet-5-5">换成 Sonnet 5.5 重发</button></div>`;
     else h = `<div class="fc-sys${m.err ? ' err' : ''}">${m.err ? '⚠ ' : ''}${esc(m.text)}</div>`;
     prev = m.role;
     return h;
@@ -1848,7 +1868,7 @@ async function fcCommand(text) {
   const m = text.match(/^\/(\S+)\s*([\s\S]*)$/); if (!m) return false;
   const [, cmd, arg] = m;
   if (cmd === 'model') {
-    if (!arg.trim()) { fcNote('可选模型：' + FC_MODELS.slice(1).map(([id, l]) => l + '（/model ' + id.replace(/^claude-|-\d.*$/g, '') + '）').join('、') + '；/model default 回到账号默认。'); return true; }
+    if (!arg.trim()) { fcNote('可选模型：' + FC_MODELS.slice(1).map(([id, l]) => l + '（/model ' + fcModelCmd(id, l) + '）').join('、') + '；/model default 回到账号默认。'); return true; }
     const k = arg.trim().toLowerCase().replace(/\s+/g, '');
     const v = k in FC_ALIAS ? FC_ALIAS[k] : (FC_MODELS.find(([id, l]) => l.toLowerCase().replace(/\s+/g, '').startsWith(k)) || [arg.trim()])[0];
     await fcSetModel(v);

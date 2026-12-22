@@ -34,6 +34,7 @@
    导入后配置是：开启、隔离 = bwrap、并发 1。
 4. **执行者和项目**（以 worker 运行 `node-cli.js`）：
    - 执行者建议 root 用 `/opt/node22/bin/npm i -g …` 装进 `/opt/node22`（沙箱整份只读挂这里，worker 改不了）；
+     装好的 Codex 和 Claude Code 由 `flow-cli-update.timer` 自动更新（每 6 小时查一次；大版本、大补丁、带新模型的马上换，小补丁攒够 5 版或满 7 天一起换）：新版装进 `/opt/node22/cli/`，试跑通过才换链接，在跑的单子不受影响。看结果用 `journalctl -u flow-cli-update`，不想攒、现在就换用 `flow-cli-update now`，不想要就 `systemctl disable --now flow-cli-update.timer`。
      装在别处时只读挂它所在那一层目录，家目录、状态目录、登录目录会被拒。
    - `executor codex /opt/node22/bin/codex`（OpenCode、Claude 同理：`executor opencode …`、`executor claude …`）
    - `project add demo /home/worker/projects/demo --verify "npm test" --executors codex`

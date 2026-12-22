@@ -12,6 +12,7 @@ const { writeJson, readJson } = require('../remote/jsonfile.js');
 const { accept, acceptAction } = require('./node-approval.js');
 const { runJob: executeJob, withJobPower, sweepIdle, diskSpace, sweep, missingLock } = require('./node-work.js');
 const { probe, probeModels, probeFreeModel } = require('./node-executor.js');
+const { claudeModels } = require('./claude-models.js');
 const { sanitizeModelCaps, isFreeModel } = require('../remote/flow-model.js');
 const freeHealthMod = require('../remote/free-health.js');
 const { applyJob, revertJob, remember } = require('./node-apply.js');
@@ -108,9 +109,11 @@ async function startupChecks(checks, isolation, { runtime = process.versions.nod
   return issues.concat(configFile.ids.filter(id => !checks[id]?.installed || account.toolFailed(isolation, id)));
 }
 async function capabilities(cfg, dir, profile) {
+  const builtin = async (id, r) => { if (capsOf(id).builtinModels && r.installed) r.builtin = await claudeModels(cfg.executors[id].bin); };
   if (profile) {
     const { id, slot, explicit } = profile;
     const r = await probe(id, cfg.executors[id].bin, dir, undefined, explicit, undefined, undefined, explicit ? slot : undefined);
+    await builtin(id, r);
     if (r.installed && r.loggedIn) {
       const m = await probeModels(id, cfg.executors[id].bin, dir, undefined, explicit, undefined, undefined, explicit ? slot : undefined);
       if (m.models.length) Object.assign(r, m);
@@ -119,6 +122,7 @@ async function capabilities(cfg, dir, profile) {
   }
   const checks = await Promise.all(configFile.ids.map(async id => {
     const r = await probe(id, cfg.executors[id].bin, dir);
+    await builtin(id, r);
     if (r.installed && slotsOn(id, process.platform) && process.env.VPSC_EDITION !== 'loop') {
       r.accounts = await require('./node-accounts.js').inventory(id, dir, r.loggedIn, undefined, {
         proxyForSlot: slot => configFile.executorProxy(cfg, id, slot),
@@ -439,11 +443,11 @@ function agent({ dir, token, publicKey, post = transport(token), inspect = capab
   async function inspectPublic(config, profile) {
     const checks = await inspect(config, dir, profile);
     return Object.fromEntries(configFile.ids.filter(id => checks[id]).map(id => {
-      const { installed, loggedIn, version, models, modelCaps, accounts } = checks[id];
+      const { installed, loggedIn, version, models, modelCaps, accounts, builtin } = checks[id];
       const list = Array.isArray(models) && models.filter(m => protection.safeModel(m) && !sensitive(m));
       const caps = list?.length ? sanitizeModelCaps(modelCaps, list) : {};
       const report = reportedCaps(id, checks[id].caps, m => protection.safeModel(m) && !sensitive(m));
-      return [id, { ...(report && { caps: report }), installed: !!installed, loggedIn: !!loggedIn, ...(proto.cliVersion(version) && { version: proto.cliVersion(version) }), ...(accounts && { accounts: require('./node-accounts.js').publicAccounts(accounts, sensitive) }), ...(list?.length && { models: list }), ...(Object.keys(caps).length && { modelCaps: caps }) }];
+      return [id, { ...(report && { caps: report }), installed: !!installed, loggedIn: !!loggedIn, ...(proto.cliVersion(version) && { version: proto.cliVersion(version) }), ...(accounts && { accounts: require('./node-accounts.js').publicAccounts(accounts, sensitive) }), ...(list?.length && { models: list }), ...(builtin?.length && { builtin }), ...(Object.keys(caps).length && { modelCaps: caps }) }];
     }));
   }
   async function recheckLogins() {
@@ -790,7 +794,7 @@ function agent({ dir, token, publicKey, post = transport(token), inspect = capab
     });
   }
   let refreshing;
-  const modelsStamp = checks => JSON.stringify(configFile.ids.map(id => [id, checks?.[id]?.version, checks?.[id]?.models || [], checks?.[id]?.modelCaps || {}, checks?.[id]?.accounts, checks?.[id]?.caps]));
+  const modelsStamp = checks => JSON.stringify(configFile.ids.map(id => [id, checks?.[id]?.version, checks?.[id]?.models || [], checks?.[id]?.modelCaps || {}, checks?.[id]?.accounts, checks?.[id]?.caps, checks?.[id]?.builtin]));
   async function refreshInventory(config, generation) {
     const refreshed = await inspectPublic(config);
     if (closing || cfg !== config || generation !== authGeneration) return;
@@ -877,9 +881,9 @@ function agent({ dir, token, publicKey, post = transport(token), inspect = capab
         const caps = capsOf(id);
         return runnable(id) && (reportedLogin(id) || hasRoutes && caps.gateway && !caps.loginRequired);
       }).map(id => {
-        const { models, modelCaps, accounts, caps } = state.checks[id];
+        const { models, modelCaps, accounts, caps, builtin } = state.checks[id];
         const unavailableSlots = blocked(id);
-        return { id, ...(caps && { caps }), ...(accounts && { accounts: accounts.filter(a => !unavailableSlots.includes(a.slot)) }), ...(unavailableSlots.length && { unavailableSlots }), ...(models?.length && { models }), ...(modelCaps && Object.keys(modelCaps).length && { modelCaps }) };
+        return { id, ...(caps && { caps }), ...(accounts && { accounts: accounts.filter(a => !unavailableSlots.includes(a.slot)) }), ...(unavailableSlots.length && { unavailableSlots }), ...(models?.length && { models }), ...(builtin?.length && { builtin }), ...(modelCaps && Object.keys(modelCaps).length && { modelCaps }) };
       });
       const versions = Object.fromEntries(configFile.ids.filter(id => state.checks[id]?.version).map(id => [id, state.checks[id].version]));
       let communityPlugins = {};
@@ -1143,17 +1147,19 @@ function agent({ dir, token, publicKey, post = transport(token), inspect = capab
     try { await Promise.all([...[...active.values()].map(send), codeSessions.flush()]); }
     finally { flushed = false; }
   }
-  // 反重力不自己更新了（见 agy-update.js），节点空闲时代它更新。
-  const agyUpdate = agyUpdateRun && require('./agy-update.js').keeper({ dir, run: agyUpdateRun, log, signal: abort.signal,
-    bin: () => (cfg?.enabled && cfg.executors?.agy?.bin) || '',
+  // 命令行程序由节点空闲时代为更新（见 cli-update.js、agy-update.js）。
+  const cliUpdate = agyUpdateRun && require('./cli-update.js').keepers({ dir, run: agyUpdateRun, log, signal: abort.signal,
     idle: () => !executing().length && !checksRunning.size && !codeSessions.hasActive(),
-    env: () => {
-      const env = require('./node-executor.js').executorEnv('agy', dir, undefined, owner);
-      for (const k of Object.keys(env)) if (configFile.proxyName.test(k)) delete env[k];
-      return Object.assign(env, configFile.proxyEnv(cfg.executors.agy.proxy, process.env));
-    } });
+    of: id => ({
+      bin: () => (cfg?.enabled && cfg.executors?.[id]?.bin) || '',
+      env: () => {
+        const env = require('./node-executor.js').executorEnv(id, dir, undefined, owner);
+        for (const k of Object.keys(env)) if (configFile.proxyName.test(k)) delete env[k];
+        return Object.assign(env, configFile.proxyEnv(cfg.executors[id].proxy, process.env));
+      },
+    }) });
   async function loop() {
-    const agyTimer = agyUpdate && setInterval(() => agyUpdate.tick().catch(() => {}), 60e3);
+    const cliTimer = cliUpdate && setInterval(() => cliUpdate.tick().catch(() => {}), 60e3);
     const sampling = setInterval(() => sampleRun(executing().length), sampleInterval);
     const timer = setInterval(() => flush().catch(() => { log('节点配置读取失败'); stop(); }), 1000);
     const codeFlushTimer = setInterval(() => {
@@ -1171,7 +1177,7 @@ function agent({ dir, token, publicKey, post = transport(token), inspect = capab
         }
       }
     } finally {
-      clearInterval(sampling); clearInterval(timer); clearInterval(codeFlushTimer); clearInterval(agyTimer); stop();
+      clearInterval(sampling); clearInterval(timer); clearInterval(codeFlushTimer); clearInterval(cliTimer); stop();
       await Promise.allSettled([...active.values(), ...checksRunning.values()].map(j => j.task).concat(codeSessions.tasks()));
       gateway.stop(); delete state.gateway; delete state.gatewayPid;
       state.online = false; state.running = []; save();

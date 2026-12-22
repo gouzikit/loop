@@ -230,7 +230,7 @@ async function decorate(p, result, scope) {
     const list = data.list.map(n => ({
       name: n.name, online: n.online, platform: n.platform, running: n.running, queued: n.queued, recipes: n.recipes,
       requiresApproval: n.requiresApproval, concurrency: n.concurrency, version: n.version,
-      executors: n.executors.map(({ id, models, modelCaps }) => ({ id, models, modelCaps })),
+      executors: n.executors.map(({ id, models, modelCaps, builtin }) => ({ id, models, modelCaps, ...(builtin && { builtin }) })),
       projects: n.projects.filter(x => trusted(scope, n, { node: n.name, project: x.id }))
         .map(({ id, label, path, kind, parent, summary, allowedExecutors }) => ({ id, label, path, kind, parent, summary, allowedExecutors, trusted: true })),
     }));

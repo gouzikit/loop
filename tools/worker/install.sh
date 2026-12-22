@@ -36,9 +36,11 @@ if [ "$(/opt/node22/bin/node -v 2>/dev/null || true)" != "$NODE_VERSION" ]; then
   curl -fsSLo "$tmp/SHASUMS256.txt" "https://nodejs.org/dist/$NODE_VERSION/SHASUMS256.txt"
   (cd "$tmp" && grep " $file\$" SHASUMS256.txt | sha256sum -c -)
   rm -rf /opt/node22 && mkdir -p /opt/node22
-  tar -xJf "$tmp/$file" -C /opt/node22 --strip-components=1
+  tar -xJf "$tmp/$file" -C /opt/node22 --strip-components=1 --no-same-owner
   rm -rf "$tmp"
 fi
+# 官方包里的文件属主是 1000 号，正好是 worker；早先装过的机器重跑时也在这里改回 root
+chown -hR root:root /opt/node22
 /opt/node22/bin/node -v
 
 log '3/9 账户'
@@ -201,6 +203,168 @@ PrivateTmp=yes
 [Install]
 WantedBy=multi-user.target
 EOF
+# 执行者自动更新：程序归 root，worker 改不了，由 root 的定时器更新。只更新已经装了的。
+# 和回环一致：每 6 小时查一次；大版本、大补丁、带新模型的马上换，小补丁攒着一起换。
+# 下面这段和 local/cli-worth.js 一字不差（tools/test/setup-scripts.test.js 比对）；root 不能去跑 worker 名下的那份。
+cat > /usr/local/lib/flow-cli-worth.js <<'WORTH'
+'use strict';
+// 命令行程序有新版时，现在就换还是再攒攒（12-21 用户定）：
+//   大版本、大补丁、带新模型的 → 马上换；小补丁 → 攒够 5 版或等满 7 天一起换。
+// 从发布说明里只按固定格式取版本号、条目数和模型名；说明取不到就只看版本号。
+// 回环（cli-update.js）和执行机共用：装机脚本 tools/worker/install.sh 里嵌着同一份，改这里要同步那边（有测试比对）。
+const BATCH = 5, WAIT = 7 * 864e5;
+// Claude 几乎只动最后一位，只能看条目数：近 25 版一般 75–180 条，只有 3 版到 200
+const BIG = 200;
+
+const parts = v => v.split('.').map(Number);
+function newer(a, b) {
+  const [x, y] = [parts(a), parts(b)];
+  for (let i = 0; i < 3; i++) if (x[i] !== y[i]) return x[i] > y[i];
+  return false;
+}
+const items = text => (text.match(/^\s*[-*] /gm) || []).length;
+
+// 每个系列提到的最高版本：{ opus: 5.06, 'gemini-neon': 4 }（次版本按两位算，5.10 比 5.9 新）；代号不同算不同系列
+const MODEL = /\b([Oo]pus|[Ss]onnet|[Hh]aiku|[Ff]able|[Gg]emini|GPT|gpt)[ -](\d{1,2})(?:[.-](\d{1,2}))?(?!\d)(?: ([A-Z][a-z]+)|-([a-z]+))?/g;
+// 只有这样说的那一行才算出新模型；修复、停用里提到的不算
+const ADDED = /\b(add(ed|s)?|new|introduc\w+|support for|now (available|the default)|default to)\b/i;
+function mentioned(text) {
+  const top = {};
+  for (const [, family, major, minor, name, tail] of text.matchAll(MODEL)) {
+    const key = [family, name || tail].filter(Boolean).join('-').toLowerCase(), v = Number(major) + Number(minor || 0) / 100;
+    if (!(top[key] >= v)) top[key] = v;
+  }
+  return top;
+}
+
+const github = (repo, tail) => `https://api.github.com/repos/${repo}/releases${tail}`;
+const release = r => ({ version: (String(r.tag_name).match(/\d+\.\d+\.\d+$/) || [])[0], text: String(r.body || '') });
+// 各家的发布说明：[{ version, text }]。get(url, 只取前多少字节) 返回正文
+const NOTES = {
+  async claude(cur, latest, get) {
+    const text = await get('https://raw.githubusercontent.com/anthropics/claude-code/main/CHANGELOG.md', 1 << 19);
+    return text.split(/^## /m).slice(1).map(s => ({ version: (s.match(/^\d+\.\d+\.\d+(?=\s)/) || [])[0], text: s }));
+  },
+  // 发布列表一页十几 MB（每版带上百个附件），按版本号一个个取；差够 5 个号反正要换，不用取
+  async codex(cur, latest, get) {
+    const [major, minor, from] = parts(cur), to = parts(latest)[2], list = [];
+    for (let p = from; p <= to && to - from < BATCH; p++) {
+      try { list.push(release(JSON.parse(await get(github('openai/codex', `/tags/rust-v${major}.${minor}.${p}`))))); } catch { /* 没发过这个号 */ }
+    }
+    return list;
+  },
+  async agy(cur, latest, get) {
+    return JSON.parse(await get(github('google-antigravity/antigravity-cli', '?per_page=15'))).map(release);
+  },
+};
+
+// since：从什么时候起停在 cur 上等。返回 { go, why }
+async function worth(id, cur, latest, { get, since, now = Date.now() }) {
+  if (!cur) return { go: true, why: '现在这版跑不起来' };
+  const [a, b] = [parts(cur), parts(latest)];
+  if (a[0] !== b[0] || a[1] !== b[1]) return { go: true, why: '大版本' };
+  if (now - since >= WAIT) return { go: true, why: '小补丁等满 7 天' };
+  let notes = [];
+  try { notes = (await NOTES[id](cur, latest, get)).filter(n => n.version && !newer(n.version, latest)); } catch { /* 取不到说明 */ }
+  const fresh = notes.filter(n => newer(n.version, cur));
+  if (fresh.some(n => items(n.text) >= BIG)) return { go: true, why: '大补丁' };
+  const known = mentioned(notes.filter(n => !fresh.includes(n)).map(n => n.text).join('\n'));
+  const lines = fresh.flatMap(n => n.text.split('\n')).filter(l => ADDED.test(l));
+  const added = Object.entries(mentioned(lines.join('\n'))).filter(([k, v]) => !(known[k] >= v));
+  if (added.length) return { go: true, why: '新模型 ' + added.map(([k]) => k).join('、') };
+  // 有的号跳过没发，有说明时按实际发了几版算
+  if ((fresh.length || b[2] - a[2]) >= BATCH) return { go: true, why: '小补丁攒够了' };
+  return { go: false, why: '小补丁，再攒攒' };
+}
+
+module.exports = { worth, mentioned, newer, BATCH, WAIT, BIG };
+
+// 执行机：node flow-cli-worth.js <claude|codex> <现在的版本，可为空> <最新版本> <记录文件>；退出码 0 换、3 再等
+if (require.main === module) {
+  const fs = require('fs'), [id, cur, latest, file] = process.argv.slice(2);
+  const get = async (url, bytes) => {
+    const r = await fetch(url, { signal: AbortSignal.timeout(30e3), headers: { 'user-agent': 'flow-cli-update', ...(bytes && { range: `bytes=0-${bytes - 1}` }) } });
+    if (!r.ok) throw Error('HTTP ' + r.status);
+    return r.text();
+  };
+  let last = {};
+  try { last = JSON.parse(fs.readFileSync(file, 'utf8')); } catch { /* 第一次 */ }
+  const since = last.cur === cur && last.since <= Date.now() ? last.since : Date.now();
+  worth(id, cur, latest, { get, since }).then(r => {
+    fs.writeFileSync(file, JSON.stringify({ cur, since, latest })); // guard:ok 执行机上单独运行，引不到 jsonfile.js；写坏了只是重新计时
+    console.log(`${id}：${cur || '?'} → ${latest}，${r.why}`);
+    process.exitCode = r.go ? 0 : 3;
+  });
+}
+WORTH
+# 新版装进单独目录，以 worker 身份试跑通过才换链接；在跑的单子继续用旧目录，上一版留着。
+cat > /usr/local/sbin/flow-cli-update <<'EOF'
+#!/bin/bash
+# flow 执行节点（install.sh 生成，重跑会覆盖）
+set -uo pipefail
+umask 022
+ROOT=${FLOW_CLI_ROOT:-/opt/node22}
+WORTH=${FLOW_CLI_WORTH:-/usr/local/lib/flow-cli-worth.js}
+MODE=${1:-} # 传 now：有新版就换，不攒
+export PATH=$ROOT/bin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+number() { grep -oE '[0-9]+\.[0-9]+\.[0-9]+' | head -n 1; }
+try() { (cd / && timeout 60 runuser -u worker -- env -i HOME=/tmp PATH="$PATH" DISABLE_AUTOUPDATER=1 DISABLE_TELEMETRY=1 "$1" --version 2>/dev/null) | number; }
+update() { # 包名 命令名
+  local pkg=$1 bin=$2 link=$ROOT/bin/$2 cur new dir old d
+  [ -L "$link" ] || return 0
+  cur=$(try "$link"); new=$(timeout 60 npm view "$pkg" version 2>/dev/null | tail -n 1)
+  [[ $new =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "$bin：查不到最新版本"; return 1; }
+  [ "$cur" != "$new" ] || return 0
+  # 源上比现在旧就不动；现在这版跑不起来（cur 为空）时照装
+  [ "$(printf '%s\n' "$cur" "$new" | sort -V | tail -n 1)" = "$new" ] || return 0
+  # 退出码 3 是先攒着；判断脚本自己出错时照旧更新
+  if [ "$MODE" != now ]; then node "$WORTH" "$bin" "$cur" "$new" "$ROOT/cli/.$bin-wait"; [ $? -ne 3 ] || return 0; fi
+  dir=$ROOT/cli/$bin-$new
+  rm -rf "$dir" && mkdir -p "$dir" || return 1
+  if ! timeout 600 npm install --prefix "$dir" --no-fund --no-audit --no-update-notifier "$pkg@$new" >/dev/null 2>&1 ||
+     [ "$(try "$dir/node_modules/.bin/$bin")" != "$new" ]; then
+    rm -rf "$dir"; echo "$bin：$new 没装好或跑不起来，继续用 $cur"; return 1
+  fi
+  old=$(readlink -f "$link")
+  ln -sfn "$dir/node_modules/.bin/$bin" "$link.new" && mv -Tf "$link.new" "$link" || return 1
+  echo "$bin：已换到 $new"
+  # 只留这一版和上一版
+  for d in "$ROOT/cli/$bin"-[0-9]*; do
+    [ -d "$d" ] && [ "$d" != "$dir" ] && [ "${old#"$d"/}" = "$old" ] && rm -rf "$d"
+  done
+  return 0
+}
+exec 9>"${FLOW_CLI_LOCK:-/run/flow-cli-update.lock}"; flock -n 9 || exit 0
+rc=0
+mkdir -p "$ROOT/cli"
+update @openai/codex codex || rc=1
+update @anthropic-ai/claude-code claude || rc=1
+exit $rc
+EOF
+chmod 755 /usr/local/sbin/flow-cli-update
+cat > /etc/systemd/system/flow-cli-update.service <<'EOF'
+[Unit]
+Description=更新执行者命令行程序
+After=network-online.target
+Wants=network-online.target
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/flow-cli-update
+Environment=HOME=/root
+Nice=10
+TimeoutStartSec=30min
+EOF
+cat > /etc/systemd/system/flow-cli-update.timer <<'EOF'
+[Unit]
+Description=每 6 小时检查执行者更新
+[Timer]
+OnBootSec=10min
+OnUnitActiveSec=6h
+RandomizedDelaySec=10min
+[Install]
+WantedBy=timers.target
+EOF
 systemctl daemon-reload
+systemctl enable --quiet --now flow-cli-update.timer
 systemctl is-active --quiet flow-node && systemctl restart flow-node || true
 echo '装机完成。节点登记后 systemctl enable --now flow-node。'

@@ -63,6 +63,21 @@ function flowFixture() {
   return { $, run };
 }
 
+test('Claude 更新后带来的新模型自动进清单：顶上原来那版，短名跟着走，重复报到不重复加', async () => {
+  const w = flowFixture(), before = plain(w.run('FC_MODELS'));
+  const sync = list => w.run(`fcSyncModels([{ executors: [{ id: 'codex' }, { id: 'claude', builtin: ${JSON.stringify(list)} }] }, {}])`);
+  sync(['claude-opus-5-5', 'claude-sonnet-5-6', 'claude-mythos-9']);
+  assert.deepEqual(plain(w.run('FC_MODELS')), before, '没有更新的就不动');
+  for (let i = 0; i < 2; i++) sync(['claude-opus-5-10', 'claude-haiku-6']);
+  const now = plain(w.run('FC_MODELS'));
+  assert.deepEqual(now.slice(1, 5).map(([, l]) => l), ['Opus 5.10', 'Sonnet 5.6', 'Haiku 6（快、省）', 'Fable 5.2（要额外额度）']);
+  assert.equal(now.length, before.length + 2);
+  assert.deepEqual(now.filter(([id]) => /opus-5-6|haiku-5-5/.test(id)), [['claude-haiku-5-5', 'Haiku 5.5'], ['claude-opus-5-6', 'Opus 5.6']]);
+  assert.equal(w.run("FC_ALIAS.opus"), 'claude-opus-5-10');
+  assert.equal(w.run("fcModelCmd('claude-opus-5-6', 'Opus 5.6')"), 'opus5.6');
+  assert.match(w.$('#fc-model').innerHTML, /claude-opus-5-10/);
+});
+
 test('派单页：Claude 也列 FC_MODELS 里的模型（不带思考强度），别家照节点报的', async () => {
   const w = flowFixture();
   const fc = plain(w.run('FC_MODELS')).filter(([id]) => id).map(([id]) => id);
@@ -80,6 +95,25 @@ test('派单页：Claude 也列 FC_MODELS 里的模型（不带思考强度）�
   await w.run("flModels('claude')");
   assert.deepEqual(plain(w.run('FL.mdl')).map(m => m.id), fc);
   assert.match(w.$('#fl-model').innerHTML, /value="claude-opus-5-5"/);
+  assert.match(w.$('#fl-model').innerHTML, /value="claude-opus-5-6"[\s\S]*value="claude-sonnet-5-6"/);
   await w.run("flModels('codex')");
   assert.deepEqual(plain(w.run('FL.mdl')).map(m => m.id), ['gpt-6.3-astra']);
+});
+
+test('/model 短名指最新一版，旧版写全；提示里给的写法都能换到对应模型', async () => {
+  const w = flowFixture();
+  w.run('var picked = [], notes = []; fcSetModel = async v => { picked.push(v); }; fcNote = t => { notes.push(t); };');
+  await w.run("fcCommand('/model')");
+  const listed = plain(w.run('notes'))[0];
+  const cmds = [...listed.matchAll(/（\/model ([^）]+)）/g)].map(m => m[1]);
+  assert.deepEqual(cmds, ['opus', 'sonnet', 'haiku', 'fable', 'opus5.5', 'sonnet5.5']);
+  for (const c of cmds) await w.run('fcCommand(' + JSON.stringify('/model ' + c) + ')');
+  assert.deepEqual(plain(w.run('picked')), plain(w.run('FC_MODELS')).slice(1).map(([id]) => id));
+});
+
+test('Claude 5.6 和 5.5 同价，不落到更贵的旧 Opus 5 一档', () => {
+  const { claudeCost } = require('../../remote/ai.js');
+  const use = { in: 1e6, out: 1e6, cr: 1e6, cw5: 0, cw1: 0 };
+  for (const [name, usd] of [['opus', 24.2], ['sonnet', 12.1]])
+    for (const v of ['5-5', '5-6']) assert.ok(Math.abs(claudeCost({ ...use, model: 'claude-' + name + '-' + v }) - usd) < 1e-9, name + v);
 });

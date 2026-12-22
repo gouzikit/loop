@@ -13,7 +13,7 @@ const accounts = (homeEnv = null, supported = []) => ({ multiSlot: !!homeEnv, ho
 const conservative = freeze({
   name: '', roles: ['worker'], nodeAdapter: false, deviceLogin: false, loginForwardPort: null,
   resume: { supported: false, scope: 'session' }, readonly: 'outer-box-only', output: 'text', progress: null,
-  accounts: accounts(), credentialFiles: [], providerCredentials: false, claudeEvents: false, loginRequired: true, gateway: false, acp: null,
+  accounts: accounts(), credentialFiles: [], providerCredentials: false, claudeEvents: false, builtinModels: false, loginRequired: true, gateway: false, acp: null,
   tools: null,
 });
 const session = { supported: true, scope: 'session' };
@@ -37,7 +37,7 @@ const defaults = {
       skills: { supported: true, dir: 'skills', ignoreNames: ['.system'] },
       sensitiveBlock: 'hold',
     } },
-  claude: { name: 'Claude Code', roles: ['worker', 'master'], claudeEvents: true, nodeAdapter: true, resume: session, readonly: 'agent-mode', output: 'stream-json',
+  claude: { name: 'Claude Code', roles: ['worker', 'master'], claudeEvents: true, builtinModels: true, nodeAdapter: true, resume: session, readonly: 'agent-mode', output: 'stream-json',
     accounts: accounts('CLAUDE_CONFIG_DIR', platforms), credentialFiles: ['.credentials.json'],
     privacyEnv: { DISABLE_TELEMETRY: '1', DISABLE_ERROR_REPORTING: '1', DISABLE_BUG_COMMAND: '1' },
     settingsPrivacyFile: 'settings.json',

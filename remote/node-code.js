@@ -27,7 +27,7 @@ function digestFiles(root, files, read = f => fs.readFileSync(path.join(root, f)
 }
 // 可交付的程序文件只从此清单读；项目、状态目录和未跟踪的同名模式文件均不打包。
 const personalFiles = [
-  'node-events.js', 'agy-update.js',
+  'node-events.js', 'agy-update.js', 'cli-update.js', 'cli-worth.js', 'claude-models.js',
   'caller-auth.js', 'linux-box.js', 'node-accounts.js', 'node-agent.js', 'node-apply.js', 'node-approval.js',
   'node-claude-permission.js', 'node-cli.js', 'node-code-session.js', 'node-config.js', 'node-console.js', 'node-executor.js', 'node-logon.js',
   'node-session.js', 'node-hybrid.js', 'node-work.js', 'slot-proxy.js', 'project-map.js', 'snap-build.js', 'node-recipe.js', 'media-recipes.js', 'media-run.js', 'media-tools.js', 'git-tool.js', 'exec-tools.js', 'opencode-bin.js', 'mini-npm.js', 'window-sign.js', 'win-ps.js', 'win-box/account.js', 'win-box/acl.ps1',

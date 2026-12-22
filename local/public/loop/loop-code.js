@@ -2505,7 +2505,7 @@
     if (!CM.caps && ready()) loadCaps();
     renderMenu(true);
     // Claude 的 CLI 不报模型清单（/flow/models 给空）：用和主控对话同一份 FC_MODELS，强度按 claude --effort 支持的几档
-    if (v === 'model' && !CM.models.claude) CM.models.claude = UX.claudeModels(typeof FC_MODELS === 'object' ? FC_MODELS : []);
+    if (v === 'model') CM.models.claude = UX.claudeModels(typeof FC_MODELS === 'object' ? FC_MODELS : []);
     if (v === 'model') for (const x of EXECS) if (!CM.models[x.id] || CM.models[x.id] === 'failed') loadModels(x.id);
   }
   async function loadModels(id) {

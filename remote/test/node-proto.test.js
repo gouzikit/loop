@@ -88,6 +88,9 @@ test('UX-C ①a 协议：hello 新能力只认布尔；轮次的快照 / 副本�
   // 存底不卡对话 I：写闸门能力、轮次的 snap.gate、结果里存底没成功 / 钩子没挂上的标记
   assert.doesNotThrow(() => p.checkHello({ ...hello, codeWriteGate: true }));
   assert.throws(() => p.checkHello({ ...hello, codeWriteGate: 'yes' }));
+  const builtin = list => ({ ...hello, executors: [{ id: 'claude', builtin: list }] });
+  assert.doesNotThrow(() => p.checkHello(builtin(['claude-opus-5-6', 'claude-fable-6'])));
+  for (const bad of ['claude-opus-5-6', ['opus'], ['claude-opus-5-6"><img>'], Array(17).fill('claude-opus-5-6')]) assert.throws(() => p.checkHello(builtin(bad)), /builtin/);
   assert.doesNotThrow(() => p.checkCodeTurnSpec({ ...turn, snap: { base: true, gate: true } }));
   assert.doesNotThrow(() => p.checkCodeTurnSpec({ ...turn, snap: { prev: 'a'.repeat(40), gate: true } }));
   assert.throws(() => p.checkCodeTurnSpec({ ...turn, snap: { base: true, gate: 1 } }));

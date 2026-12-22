@@ -1,0 +1,3 @@
+- 新增：Claude Opus 5.6、Sonnet 5.6 可以选了，/model opus、/model sonnet 默认指这两版
+- 新增：Claude Code、Codex 会在空闲时自动更新：大版本、大补丁和带新模型的马上换，小补丁攒几版一起换；反重力也按这个规则
+- 新增：以后 Claude 更新后带来的新模型会自动出现在模型清单里

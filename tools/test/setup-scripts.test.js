@@ -2,6 +2,7 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
+const os = require('node:os');
 const path = require('node:path');
 const { spawnSync } = require('node:child_process');
 
@@ -61,4 +62,83 @@ test('L3-03：从 install.sh 抽出的口令生成函数连跑 100 次长度均�
     assert.equal(pw.length, 20, '口令长度必须严格为 20：' + pw);
     assert.match(pw, /^[A-Za-z0-9]{20}$/);
   }
+});
+
+test('执行机装机脚本：Node 目录归 root，新装和已装过的机器重跑都改回来', () => {
+  const sh = fs.readFileSync(path.join(ROOT, 'tools', 'worker', 'install.sh'), 'utf8');
+  const start = sh.indexOf("log '2/9"), end = sh.indexOf("log '3/9");
+  assert.ok(start >= 0 && end > start, '应能取出装 Node 的一节');
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'vpsc-worker-node-'));
+  try {
+    // 真跑这一节：目录换成临时的，下载、解压、改属主换成只记参数的桩
+    const block = sh.slice(start, end).replaceAll('/opt/node22', '$NODE_ROOT');
+    const stubs = `set -euo pipefail
+NODE_VERSION=v22.0.0; NODE_ROOT="$PWD/node22"
+log() { :; }
+curl() { :; }
+sha256sum() { cat >/dev/null; }
+grep() { echo ok; }
+chown() { echo "chown $*"; }
+tar() { echo "tar $*"; mkdir -p "$NODE_ROOT/bin"; printf '#!/bin/sh\\necho v22.0.0\\n' > "$NODE_ROOT/bin/node"; chmod +x "$NODE_ROOT/bin/node"; }
+`;
+    const script = path.join(dir, 'node-step.sh');
+    fs.writeFileSync(script, stubs + block);
+    const run = () => {
+      const r = spawnSync('bash', ['node-step.sh'], { cwd: dir, encoding: 'utf8', windowsHide: true });
+      assert.equal(r.status, 0, r.stderr);
+      return r.stdout.trim().split(/\r?\n/);
+    };
+    const fresh = run();
+    assert.match(fresh[0], /^tar .*--no-same-owner/);
+    assert.match(fresh[1], /^chown -hR root:root .*node22$/);
+    const again = run();
+    assert.ok(!again.some(l => l.startsWith('tar ')), '版本一致时不重装');
+    assert.match(again[0], /^chown -hR root:root .*node22$/);
+  } finally { fs.rmSync(dir, { recursive: true, force: true }); }
+});
+
+// 真跑执行机上的更新脚本：目录换成临时的，npm / runuser 等换成桩。Windows 的 Git Bash 建不了真符号链接，只核对语法和 PATH
+test('执行机自动更新执行者：试跑通过才换链接，坏版本继续用旧的，只留上一版', () => {
+  const sh = fs.readFileSync(path.join(ROOT, 'tools', 'worker', 'install.sh'), 'utf8');
+  const script = sh.split("cat > /usr/local/sbin/flow-cli-update <<'EOF'\n")[1].split('\nEOF\n')[0];
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'vpsc-cli-update-'));
+  try {
+    const bin = path.join(dir, 'bin'), file = path.join(dir, 'update.sh');
+    fs.writeFileSync(file, script);
+    assert.equal(spawnSync('bash', ['-n', 'update.sh'], { cwd: dir, windowsHide: true }).status, 0);
+    const lf = s => s.replace(/\r\n/g, '\n');
+    assert.equal(lf(sh).split("cat > /usr/local/lib/flow-cli-worth.js <<'WORTH'\n")[1].split('WORTH\n')[0],
+      lf(fs.readFileSync(path.join(ROOT, 'local', 'cli-worth.js'), 'utf8')), '改了 local/cli-worth.js 要同步到 install.sh');
+    assert.match(script, /^export PATH=.*:\/usr\/sbin:/m, 'runuser 在 /usr/sbin（12-21 真机漏过）');
+    if (process.platform === 'win32') return;
+    fs.mkdirSync(bin);
+    const exe = (p, body) => { fs.mkdirSync(path.dirname(p), { recursive: true }); fs.writeFileSync(p, '#!/bin/bash\n' + body + '\n', { mode: 0o755 }); };
+    exe(path.join(dir, 'lib', 'codex'), 'echo codex-cli 1.0.0');
+    fs.symlinkSync(path.join(dir, 'lib', 'codex'), path.join(bin, 'codex'));
+    // 只装了 codex：没装的 claude 不许去查、去装
+    exe(path.join(bin, 'npm'), `echo "$*" >> ${dir}/npm.log
+if [ "$1" = view ]; then cat ${dir}/latest; exit; fi
+mkdir -p "$3/node_modules/.bin"; printf '#!/bin/bash\\necho codex-cli %s\\n' "$(cat ${dir}/packed)" > "$3/node_modules/.bin/codex"; chmod +x "$3/node_modules/.bin/codex"`);
+    exe(path.join(bin, 'runuser'), 'shift 3; exec "$@"');
+    fs.symlinkSync(process.execPath, path.join(bin, 'node'));
+    const stub = path.join(dir, 'stub.js');
+    fs.writeFileSync(stub, 'process.exit(3)');
+    const run = (latest, packed = latest, { mode, judge = path.join(ROOT, 'local', 'cli-worth.js') } = {}) => {
+      fs.writeFileSync(path.join(dir, 'latest'), latest); fs.writeFileSync(path.join(dir, 'packed'), packed);
+      const r = spawnSync('bash', [file, ...(mode ? [mode] : [])], { encoding: 'utf8', env: { ...process.env, FLOW_CLI_ROOT: dir, FLOW_CLI_LOCK: path.join(dir, 'lock'), FLOW_CLI_WORTH: judge } });
+      return { code: r.status, out: r.stdout.trim(), now: spawnSync(path.join(bin, 'codex'), { encoding: 'utf8' }).stdout.trim() };
+    };
+    assert.deepEqual(run('1.0.0'), { code: 0, out: '', now: 'codex-cli 1.0.0' });
+    assert.deepEqual(run('1.1.0'), { code: 0, out: 'codex：1.0.0 → 1.1.0，大版本\ncodex：已换到 1.1.0', now: 'codex-cli 1.1.0' });
+    assert.deepEqual(run('1.1.1', '1.1.1', { judge: stub }), { code: 0, out: '', now: 'codex-cli 1.1.0' }, '小补丁先攒着');
+    assert.equal(run('1.1.1', '1.1.1', { judge: path.join(dir, '没有.js') }).now, 'codex-cli 1.1.1', '判断脚本坏了照旧更新');
+    assert.equal(run('1.1.2', '1.1.2', { judge: stub, mode: 'now' }).now, 'codex-cli 1.1.2', '手动传 now 不攒');
+    assert.deepEqual(run('1.2.0', '0.0.1'), { code: 1, out: 'codex：1.1.2 → 1.2.0，大版本\ncodex：1.2.0 没装好或跑不起来，继续用 1.1.2', now: 'codex-cli 1.1.2' });
+    assert.deepEqual(run('1.0.5'), { code: 0, out: '', now: 'codex-cli 1.1.2' });
+    assert.equal(run('1.10.0').now, 'codex-cli 1.10.0');
+    assert.equal(run('1.11.0').now, 'codex-cli 1.11.0');
+    assert.deepEqual(fs.readdirSync(path.join(dir, 'cli')).filter(n => n !== '.codex-wait').sort(), ['codex-1.10.0', 'codex-1.11.0']);
+    assert.equal(run('坏的').code, 1);
+    assert.doesNotMatch(fs.readFileSync(path.join(dir, 'npm.log'), 'utf8'), /claude/);
+  } finally { fs.rmSync(dir, { recursive: true, force: true }); }
 });

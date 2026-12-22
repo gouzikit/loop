@@ -8,14 +8,14 @@ const session = { supported: true, scope: 'session' };
 const base = {
   name: '', roles: ['worker'], nodeAdapter: false, deviceLogin: false, loginForwardPort: null,
   resume: { supported: false, scope: 'session' }, readonly: 'outer-box-only', output: 'text', progress: null,
-  accounts: { multiSlot: false, homeEnv: null, platforms: [] }, credentialFiles: [], providerCredentials: false, claudeEvents: false,
+  accounts: { multiSlot: false, homeEnv: null, platforms: [] }, credentialFiles: [], providerCredentials: false, claudeEvents: false, builtinModels: false,
   loginRequired: true, gateway: false, acp: null,
 };
 const baseAll = { ...base, tools: null }; // 没有「技能与工具」配置表的执行者
 const expected = {
   codex: { name: 'Codex', nodeAdapter: true, deviceLogin: true, loginForwardPort: 1455, resume: session, readonly: 'sandbox', output: 'jsonl',
     accounts: { multiSlot: true, homeEnv: 'CODEX_HOME', platforms: all }, credentialFiles: ['auth.json'] },
-  claude: { name: 'Claude Code', roles: ['worker', 'master'], nodeAdapter: true, claudeEvents: true, resume: session, readonly: 'agent-mode', output: 'stream-json',
+  claude: { name: 'Claude Code', roles: ['worker', 'master'], nodeAdapter: true, claudeEvents: true, builtinModels: true, resume: session, readonly: 'agent-mode', output: 'stream-json',
     accounts: { multiSlot: true, homeEnv: 'CLAUDE_CONFIG_DIR', platforms: all }, credentialFiles: ['.credentials.json'],
     privacyEnv: { DISABLE_TELEMETRY: '1', DISABLE_ERROR_REPORTING: '1', DISABLE_BUG_COMMAND: '1' },
     settingsPrivacyFile: 'settings.json',
