@@ -110,6 +110,36 @@ test('窗口签名绑定实际槽位，阻止无签名和 MCP；移除后目录�
   assert.ok(fs.existsSync(path.join(HOME, '.codex-other')));
 });
 
+test('移除账号时隔离浏览器资料一起进回收处、出口绑定一起删；窗口还开着就先拦下，过期后清掉', async (t) => {
+  const nodeConfig = require('../../local/node-config.js');
+  const { HOME, CONF_DIR, put, ai, remove } = setup(t);
+  put('.codex/auth.json', codex('one'));
+  put('.codex-b/auth.json', codex('two'));
+  nodeConfig.save(CONF_DIR, { ...nodeConfig.defaults(CONF_DIR), name: 'local-pc', enabled: false });
+  nodeConfig.update(CONF_DIR, (c) => ({ executors: { ...c.executors, codex: { ...c.executors.codex, slotProxies: { b: 'http://127.0.0.1:7901', c: 'http://127.0.0.1:7902' } } } }));
+  const profiles = path.join(CONF_DIR, 'browser-profiles'), profile = path.join(profiles, 'codex-b');
+  fs.mkdirSync(path.join(profile, 'Default'), { recursive: true });
+  fs.writeFileSync(path.join(profile, 'Default', 'Cookies'), 'fixture');
+  const release = require('./fixtures/browser-lock.js').holdProfile(profile);
+  t.after(release);
+  const blocked = await remove('codex:b');
+  assert.equal(blocked[0], 409);
+  assert.match(blocked[1].error, /隔离浏览器窗口还开着/);
+  assert.ok(fs.existsSync(path.join(HOME, '.codex-b/auth.json')) && fs.existsSync(profile));
+  release();
+
+  assert.deepEqual(await remove('codex:b'), [200, { ok: true, slot: 'b' }]);
+  assert.equal(fs.existsSync(profile), false);
+  assert.deepEqual(nodeConfig.read(CONF_DIR).executors.codex.slotProxies, { c: 'http://127.0.0.1:7902' });
+  const kept = path.join(profiles, '.removed'), [name] = fs.readdirSync(kept);
+  assert.match(name, /^codex-b-\d{13}$/);
+  assert.equal(fs.readFileSync(path.join(kept, name, 'Default', 'Cookies'), 'utf8'), 'fixture');
+  await ai.cleanAccountTrash(Date.now() + TRASH_AGE / 2);
+  assert.equal(fs.readdirSync(kept).length, 1);
+  await ai.cleanAccountTrash(Date.now() + TRASH_AGE + 60e3);
+  assert.equal(fs.readdirSync(kept).length, 0);
+});
+
 test('保护 default、当前槽位、排队和运行单、进行中的 Claude 对话及保留槽位', async (t) => {
   const { put, ai, flow, chat, child, remove, preview } = setup(t);
   put('.codex-current/auth.json', {});

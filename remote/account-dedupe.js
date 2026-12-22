@@ -54,7 +54,8 @@ function duplicates(rows, current) {
 const fail = (status, message) => Object.assign(new Error(message), { status });
 const { processUsing, accountPids, ancestry, stopPids } = require('./platform/account-procs.js');
 function service({ HOME, CONF_DIR, NAME_RE, names, homeOf, slotPaths, current, busy, clear, log, beat, procs = dir => processUsing(dir),
-  procRoot, kill, unavailable, localProfiles = false, reapBeforeRemove = true, reapDir }) {
+  procRoot, kill, unavailable, localProfiles = false, reapBeforeRemove = true, reapDir,
+  retire = () => ({ undo() {}, unbind() {} }), retiredDir = '' }) {
   const trash = localProfiles ? path.join(HOME, '.vpsc-account-trash') : path.join(CONF_DIR, 'trash/accounts');
   const canReap = tool => tool === 'codex' || tool === 'agy' || localProfiles && tool === 'claude';
   function realDir(dir, create = false) {
@@ -143,21 +144,28 @@ function service({ HOME, CONF_DIR, NAME_RE, names, homeOf, slotPaths, current, b
     fs.chmodSync(trash, 0o700);
     let at = Date.now(), dest;
     do { dest = path.join(trash, tool + '-' + slot + '-' + at++); } while (fs.lstatSync(dest, { throwIfNoEntry: false }));
-    fs.renameSync(dir, dest);
-    try { fs.chmodSync(dest, 0o700); } catch (err) { fs.renameSync(dest, dir); throw err; }
+    // 先收走这个号的隔离浏览器资料（窗口开着会在这里拦下），账号目录没挪成就放回去
+    const local = retire(tool, slot);
+    try {
+      fs.renameSync(dir, dest);
+      try { fs.chmodSync(dest, 0o700); } catch (err) { fs.renameSync(dest, dir); throw err; }
+    } catch (err) { local.undo(); throw err; }
     log('移除 ' + id + (keeper ? '（与 ' + keeper + ' 重复）' : ''));
+    let warning = '';
+    try { local.unbind(); } catch { warning = '账号已移除，但它的专属出口绑定没删掉；以后再加同名的号会接着用那个出口'; log(warning); }
     clear(tool, slot);
-    return { ok: true, slot };
+    return { ok: true, slot, ...(warning && { warning }) };
   }
 
   async function clean(now = Date.now()) {
     let removed = 0;
     try {
-      if (realDir(trash)) for (const e of fs.readdirSync(trash, { withFileTypes: true })) {
+      for (const root of [realDir(trash) && trash, retiredDir && fs.lstatSync(retiredDir, { throwIfNoEntry: false })?.isDirectory() && retiredDir])
+      if (root) for (const e of fs.readdirSync(root, { withFileTypes: true })) {
         const m = /^(codex|agy|claude)-(.+)-(\d{13})$/.exec(e.name);
         if (!e.isDirectory() || !m || !NAME_RE.test(m[2]) || m[2] === 'default' || now - Number(m[3]) <= TRASH_AGE) continue;
-        const dir = path.join(trash, e.name);
-        if (!realDir(dir)) continue;
+        const dir = path.join(root, e.name);
+        if (root === trash && !realDir(dir)) continue;
         await fs.promises.rm(dir, { recursive: true, force: true });
         removed++;
       }

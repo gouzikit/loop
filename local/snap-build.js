@@ -100,8 +100,11 @@ async function addBatch({ root, run, chunk, list, signal }) {
     // 列出来之后又被删掉的文件会让整批失败：去掉不在了的再试一次
     const still = [];
     for (const rel of chunk) if (await fsp.lstat(path.join(root, ...rel.split('/'))).then(() => true, () => false)) still.push(rel);
-    if (still.length === chunk.length) throw e;
-    if (still.length) await add(still);
+    if (!still.length) return;
+    await fsp.writeFile(list, still.join('\0') + '\0'); // guard:ok 临时路径清单，用完即删
+    // 还失败的：没提交过的子仓库、nul 这类保留名跳过，别的照旧报错
+    await require('../remote/snap-store.js').addAll(run, root, ['--literal-pathspecs', 'add', '--pathspec-from-file=' + list, '--pathspec-file-nul'],
+      still.length === chunk.length ? e : null);
   }
 }
 

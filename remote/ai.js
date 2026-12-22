@@ -21,6 +21,7 @@ const path = require('path');
 const { spawn } = require('child_process');
 const { writeText } = require('./jsonfile.js');
 const { agyEnv } = require('./platform/account-cli.js');
+const slotExit = require('./slot-exit.js');
 const hostPlatform = require('./platform/index.js');
 
 const TOOLS = new Set(['codex', 'agy']);
@@ -79,7 +80,7 @@ module.exports.parseAgyUsage = parseAgyUsage;
 module.exports.claudeCost = claudeCost; // 成本月账也按这张价目估
 
 function ai({ HOME, CONF_DIR, NAME_RE, listSlotNames, slotPaths, flow, busyChat, clearClaudeQuota, balanceRequest,
-  loop = false, quotaEnv = env => env, agyUsageCmd = null, spawn: spawnFn = spawn, platform = hostPlatform, features = require('./features.js').enabled(loop ? 'loop' : undefined), loginConsole = platform.loginConsole, accountProfileIssue = platform.accountProfileIssue, log = console.log, beat = () => {} }) {
+  loop = false, openLoginWindow = slotExit.openWindow, quotaEnv = null, /* 节点查额度时由调用方给出口；回环主进程不给，自己按号开（slot-exit.js） */ agyUsageCmd = null, spawn: spawnFn = spawn, platform = hostPlatform, features = require('./features.js').enabled(loop ? 'loop' : undefined), loginConsole = platform.loginConsole, accountProfileIssue = platform.accountProfileIssue, log = console.log, beat = () => {} }) {
   const { presets, readKey, storeDir } = require('./opencode-auth.js');
   const authStore = storeDir(HOME, loop && process.env.XDG_DATA_HOME);
   const providerKey = provider => readKey(authStore, provider);
@@ -206,12 +207,12 @@ function ai({ HOME, CONF_DIR, NAME_RE, listSlotNames, slotPaths, flow, busyChat,
 
   // ------------------------------------------------------------ 额度
   const qCache = new Map(), quotaGeneration = new Map();
-  function codexRpc(home) {
+  function codexRpc(home, exitEnv = env => env) {
     return new Promise((resolve) => {
       const bin = loop ? cli('codex') : CODEX;
       if (!bin) return resolve({ error: '本机找不到 Codex，请在节点设置中选择程序' });
       const [exe, args] = platform.accountCommand(bin, ['app-server']);
-      const env = quotaEnv(dropGatewayEnv({ ...process.env }, true));
+      const env = exitEnv(dropGatewayEnv({ ...process.env }, true));
       env.CODEX_HOME = home;
       const p = spawnFn(exe, args, { stdio: ['pipe', 'pipe', 'ignore'], env, windowsHide: true }); // 回环在 Windows 上查额度时不弹控制台窗口
       const got = {}; let buf = '';
@@ -241,12 +242,12 @@ function ai({ HOME, CONF_DIR, NAME_RE, listSlotNames, slotPaths, flow, busyChat,
   // 反重力额度：跑 `agy usage --json`（账号环境和派单时一样：Linux 换 HOME，Windows 换 USERPROFILE + 文件令牌）
   const AGY_API = 'https://cloudcode-pa.googleapis.com/v1internal:';
   const agyProj = new Map();
-  function agyUsage(slot) {
+  function agyUsage(slot, exitEnv) {
     return new Promise((resolve) => {
       const bin = loop ? cli('agy') : AGY;
       if (!bin) return resolve({ error: '本机找不到反重力，请在节点设置中选择程序' });
       const [exe, args] = platform.accountCommand(bin, ['usage', '--json']);
-      const env = quotaEnv(agyEnv({ ...process.env }, homeOf('agy', slot), { windows: !!platform.windows }));
+      const env = exitEnv(agyEnv({ ...process.env }, homeOf('agy', slot), { windows: !!platform.windows }));
       let p, out = '', over = false;
       const done = (error) => {
         if (over) return; over = true; clearTimeout(timer);
@@ -266,6 +267,8 @@ function ai({ HOME, CONF_DIR, NAME_RE, listSlotNames, slotPaths, flow, busyChat,
     if (agyProj.has(slot + ':tier')) return agyProj.get(slot + ':tier');
     let tok; try { tok = JSON.parse(await fsp.readFile(agyLoginFile(slot), 'utf8')).token; } catch { return null; }
     if (!tok?.access_token) return null;
+    // 这一步是主进程自己发请求，套不上这个号的出口：配了出口（或说不清配没配）就不查，只是少显示一个档位名称
+    try { if (slotExit.bound(CONF_DIR, 'agy', slot).addr) return null; } catch { return null; }
     const ac = new AbortController(), t = setTimeout(() => ac.abort(), 10e3);
     try {
       const r = await fetch(AGY_API + 'loadCodeAssist', { method: 'POST', signal: ac.signal,
@@ -277,8 +280,8 @@ function ai({ HOME, CONF_DIR, NAME_RE, listSlotNames, slotPaths, flow, busyChat,
       return tier;
     } catch { return null; } finally { clearTimeout(t); }
   }
-  async function agyQuota(slot, now) {
-    const r = await (agyUsageCmd ? agyUsageCmd(slot, homeOf('agy', slot)) : agyUsage(slot)); // 测试可注入
+  async function agyQuota(slot, now, exitEnv) {
+    const r = await (agyUsageCmd ? agyUsageCmd(slot, homeOf('agy', slot)) : agyUsage(slot, exitEnv)); // 测试可注入
     if (r.error) return { at: now, error: 'query_failed', detail: r.error === 'timeout' ? '超时' : fileProfiles ? '反重力额度查询失败' : r.error };
     const data = parseAgyUsage(r.out);
     if (!data) {
@@ -325,16 +328,22 @@ function ai({ HOME, CONF_DIR, NAME_RE, listSlotNames, slotPaths, flow, busyChat,
     return entry.promise;
   }
   async function queryQuota(tool, slot, viaAgy, importDefault, cacheable) {
+    let exit;
+    try { exit = quotaEnv ? { env: quotaEnv, async close() {} } : await slotExit.open(CONF_DIR, tool, slot); }
+    catch (e) { return { at: Date.now(), error: 'query_failed', detail: e.message }; } // 说不清该走哪个出口：不查，也不进缓存
+    try { return await queryVia(exit.env, tool, slot, viaAgy, importDefault, cacheable); } finally { await exit.close(); }
+  }
+  async function queryVia(exitEnv, tool, slot, viaAgy, importDefault, cacheable) {
     const key = tool + ':' + slot, now = Date.now();
     let out;
     if (viaAgy) {
       const i = await info('agy', slot, importDefault);
-      out = i.loggedIn ? await agyQuota(slot, now) : { at: now, error: 'not_logged_in' };
+      out = i.loggedIn ? await agyQuota(slot, now, exitEnv) : { at: now, error: 'not_logged_in' };
     } else {
       const i = await info('codex', slot);
       if (!i.loggedIn) out = { at: now, error: 'not_logged_in' };
       else {
-        const r = await codexRpc(homeOf('codex', slot));
+        const r = await codexRpc(homeOf('codex', slot), exitEnv);
         const rl = r[2] && r[2].rateLimits;
         if (r.error || !rl) out = { at: now, error: 'query_failed', detail: r.error || (r[2] && r[2].error) || '' };
         else {
@@ -497,7 +506,7 @@ function ai({ HOME, CONF_DIR, NAME_RE, listSlotNames, slotPaths, flow, busyChat,
   const dedupe = features.accounts && accountDedupe.service({ HOME, CONF_DIR, NAME_RE, localProfiles: loop,
     ...(loop && { reapBeforeRemove: platform.canReap || platform.windows, procs: (dir, tool) => platform.accountProcess(tool, cli(tool), dir),
       ...(platform.windows && { reapDir: (tool, dir) => platform.reapAccount(tool, cli(tool), dir) }) }), homeOf, slotPaths, current, log, beat,
-    unavailable,
+    unavailable, retire: (tool, slot) => slotExit.retire(CONF_DIR, tool, slot, { loop }), retiredDir: slotExit.retiredDir(CONF_DIR),
     names: (tool) => capsOf(tool).accounts.homeEnv === 'CLAUDE_CONFIG_DIR' ? listSlotNames() : slotNames(tool),
     busy: (tool, slot) => flow?.accountInUse(tool, slot) || (capsOf(tool).roles.includes('master') && busyChat?.(slot, tool)),
     clear(tool, slot) {
@@ -541,21 +550,18 @@ function ai({ HOME, CONF_DIR, NAME_RE, listSlotNames, slotPaths, flow, busyChat,
       }
       const key = tool + ':' + slot;
       if (logins.get(key)?.running) return [409, { error: '该账号的登录窗口已打开' }];
-      let loginProxy = '', explicitSlotProxy = '';
-      try {
-        const nc = require('../local/node-config.js');
-        const cfg = nc.read(CONF_DIR);
-        explicitSlotProxy = nc.hasSlotProxy(cfg, tool, slot);
-        loginProxy = nc.executorProxy(cfg, tool, slot);
-      } catch { /* 纯远端部署或无 node.json 时沿用系统环境 */ }
-      if (explicitSlotProxy) {
-        let check;
-        try { check = require('../local/slot-proxy.js').assertProxyReady; } catch { /* 无本机模块时跳过 */ }
-        if (check) {
-          try { await check(explicitSlotProxy, { slot }); }
-          catch (e) { return [503, { error: e.message }]; }
+      let loginProxy = '';
+      try { loginProxy = (await slotExit.ready(CONF_DIR, tool, slot, { home: HOME })).url || ''; }
+      catch (e) { return [503, { error: e.message }]; }
+      let hint = '';
+      if (loginProxy) {
+        try { await openLoginWindow(CONF_DIR, tool, slot); }
+        catch (e) {
+          if (e.status === 409) return [409, { error: e.message }]; // 窗口还开着旧出口：在那里登录就走错了
+          hint = '这个号的隔离浏览器没打开：' + e.message + ' 终端里的网址先别用平时的浏览器打开。';
         }
       }
+      if (logins.get(key)?.running) return [409, { error: '该账号的登录窗口已打开' }]; // 等预检时可能又点了一次
       const state = { running: true };
       logins.set(key, state);
       Promise.resolve().then(() => (loginProxy ? loginConsole(tool, dir, cli(tool), undefined, { proxy: loginProxy }) : loginConsole(tool, dir, cli(tool)))).then(async () => {
@@ -593,7 +599,7 @@ function ai({ HOME, CONF_DIR, NAME_RE, listSlotNames, slotPaths, flow, busyChat,
         }
       }).catch(() => { state.error ||= '无法完成官方 CLI 登录，请检查节点设置中的程序路径'; })
         .finally(() => { state.running = false; });
-      return [200, { ok: true }];
+      return [200, { ok: true, ...(hint && { hint }) }];
     }
     if (loop && p === '/ai/login' && M === 'GET') return [200, logins.get(q.get('tool') + ':' + q.get('slot')) || { running: false }];
 

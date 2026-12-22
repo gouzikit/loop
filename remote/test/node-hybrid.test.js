@@ -237,4 +237,17 @@ test('存底不卡对话 A：没存过底的文件夹只遍历一趟，结果交
   t.mock.method(pm, 'walkFolder', async () => ({ ...real, timedOut: true }));
   await assert.rejects(hybrid.prepare({ path: root }, dir, { git, gitBinary }), /文件太多/);
   assert.ok(!fs.existsSync(path.join(root, '.git')));
+  // 看过的项数到了上限也一样没数全（R1222-F3）
+  pm.walkFolder.mock.mockImplementation(async () => ({ ...real, full: true }));
+  await assert.rejects(hybrid.prepare({ path: root }, dir, { git, gitBinary }), /文件太多（超过 \d+ 万项）/);
+  assert.ok(!fs.existsSync(path.join(root, '.git')));
+});
+
+test('R1222-F3 复审：新文件再多也不截断，排在 20 万个之后的原片照样登记', async (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'loop-many-'));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  fs.mkdirSync(path.join(root, '.git', 'info'), { recursive: true });
+  const names = '输出/x\0'.repeat(200000) + '素材/最后.mp4\0'; // 输出/ 下的不逐个查，跑得快
+  assert.deepEqual(await hybrid.refreshBig(root, { git: async () => names }), ['素材/最后.mp4']);
+  assert.match(fs.readFileSync(path.join(root, '.git', 'info', 'exclude'), 'utf8'), /\/素材\/最后\.mp4/);
 });

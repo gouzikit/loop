@@ -556,6 +556,12 @@
   async function login(tool, slot) {
     const key = tool + ':' + slot;
     if (A.logins.has(key)) return toast('登录窗口已经打开了，先在那边登完', 'warn');
+    const exit = SUBS.some((p) => p.tool === tool) && (slotProxyLabel(tool, slot) || defaultProxyLabel(tool));
+    if (exit && !await ask(`登录 ${slot}（出口 ${exit}）`, {
+      text: '会打开两个窗口：官方登录终端，和这个号专用的隔离浏览器。网页那一步只在隔离浏览器里做，平时的浏览器不走这个号的出口。\n'
+        + (tool === 'codex' ? '1. 在隔离浏览器里登录这个号\n2. 把终端里显示的一次性代码填进去\nTeam / 企业工作区要管理员先开「设备码授权」。'
+          : '1. 隔离浏览器会先打开官网：就算已经登录着，也还没完成\n2. 复制终端里显示的整条网址，贴到隔离浏览器里打开，登录并授权\n3. 网页给出代码后，贴回终端按回车'), ok: '开始登录' })) return;
+    if (A.logins.has(key)) return;
     A.logins.add(key); paint();
     AI.localTool = tool;
     toast('正在打开官方登录窗口。登录结束后会重新检测，请留意这里的登录状态。');
@@ -591,7 +597,7 @@
     const v = await ask(`设置 ${tool} / ${slot} 的专属代理`, {
       draft: false, // 地址里可能带账密，不留草稿
       text: `${info}${cur ? '\n下面不显示账密。直连代理带账密的，要改就整条重填；不改就原样保存，绑定不动。' : ''}\n绑定后，该账号的派单、Code 对话、额度查询、官方终端登录和隔离浏览器窗口都会强制走此出口；若该端口离线会自动拦截启动以防泄漏 IP（Fail-Closed）。`,
-      fields: [{ name: 'proxy', label: '专属代理地址（HTTP / HTTPS / SOCKS5）', value: shown, placeholder: '例如 http://127.0.0.1:7901（留空清除）' }],
+      fields: [{ name: 'proxy', label: '专属代理地址（HTTP / HTTPS / SOCKS5）', value: shown, placeholder: '例如 socks5://账号:密码@IP:端口，或 IP:端口:账号:密码（留空清除）' }],
       ok: '保存并核验',
     });
     if (!v) return;
@@ -602,6 +608,7 @@
     A.nodeCfg = r?.config || A.nodeCfg;
     delete A.ipProbe[tool + ':' + slot];
     paint();
+    if (r?.settingsWarning) toast(r.settingsWarning, 'warn');
     if (raw) {
       toast(`已绑定 ${slot} → ${r.label || raw}，正在核验出口 IP…`, 'ok');
       await probeSlots(tool, [slot]);
@@ -653,6 +660,7 @@
   }
   async function browserLogin(tool, slot) {
     const r = await nodeApi({ action: 'slot-browser-login', executor: tool, slot });
+    if (r?.settingsWarning) toast(r.settingsWarning, 'warn');
     toast(`已打开 ${slot} 隔离 Chrome 窗口${r?.proxyLabel ? '（出口 ' + r.proxyLabel + '）' : '（未绑定专属代理）'}，请在该窗口完成网页登录`, 'ok');
   }
   // ---- 多号独立 IP 向导（Clash Verge 脚本生成 + 一键绑定端口） ----
@@ -737,6 +745,7 @@
     A.nodeCfg = r?.config || A.nodeCfg;
     for (const s of targetSlots) delete A.ipProbe[tool + ':' + s];
     paint();
+    if (r?.settingsWarning) toast(r.settingsWarning, 'warn');
     toast(`已绑定 ${targetSlots.length} 个账号端口（${targetSlots.map((s, i) => s + ':' + WIZ.mappings[i].localPort).join('、')}），正在体检出口 IP…`, 'ok');
     d.close();
     const existing = (A.lists[tool]?.accounts || []).map((a) => a.slot);

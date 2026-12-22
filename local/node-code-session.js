@@ -12,7 +12,8 @@ const fs = require('node:fs');
 const path = require('node:path');
 
 const configFile = require('./node-config.js');
-const { assertProxyReady } = require('./slot-proxy.js');
+const { assertProxyReady, assertNoSettingsProxy } = require('./slot-proxy.js');
+const { cliUrl, cliUrlNow } = require('./exit-bridge.js');
 const { capsOf } = require('../remote/executor-caps.js');
 const platform = require('../remote/platform/index.js');
 const proto = require('../remote/node-proto.js');
@@ -117,11 +118,19 @@ function createNodeCodeSessions({
     try { return configFile.gitBinary(); } catch { return ''; }
   }
 
+  // 起进程前：账号设置里有没有别的代理会盖过专属出口；socks5 出口的本地转接先开好
+  async function prepareExit(cfg, executor, slot, cwd) {
+    const own = configFile.hasSlotProxy(cfg, executor, slot);
+    if (own && capsOf(executor).settingsPrivacyFile) assertNoSettingsProxy(executor, slot, own, { cwd, configDir: proto.accountHome(owner, executor, slot) });
+    const addr = configFile.executorProxy(cfg, executor, slot);
+    if (addr) await cliUrl(addr);
+  }
+
   function executorBaseEnv(executor, slot) {
     const cfg = getConfig?.();
     // N2 ④-2 / ②：PATH 最后接上回环自带的 node、简易 npm 和视频工具
     const base = require('./exec-tools.js').extendPath(configFile.cleanEnv(), dir, { platform: hostPlatform });
-    const proxy = configFile.proxyEnv(configFile.executorProxy(cfg, executor, slot), process.env);
+    const proxy = configFile.proxyEnv(cliUrlNow(configFile.executorProxy(cfg, executor, slot)), process.env);
     const privacy = capsOf(executor).privacyEnv || {};
     return { ...base, ...privacy, ...proxy };
   }
@@ -652,6 +661,7 @@ function createNodeCodeSessions({
     const slotProxy = entry.mode === 'bwrap' ? configFile.boxUpstream(cfg, spec.executor, spec.slot || 'default')
       : configFile.hasSlotProxy(cfg, spec.executor, spec.slot || 'default');
     if (slotProxy) await assertProxyReady(slotProxy, { slot: spec.slot || 'default' });
+    if (entry.mode !== 'bwrap') await prepareExit(cfg, spec.executor, spec.slot || 'default', runCwd);
     step('启动执行者');
     const allows = new Set(Array.isArray(spec.sessionAllows) ? spec.sessionAllows : []);
     let curSid = spec.sid || '';
@@ -1232,19 +1242,23 @@ function createNodeCodeSessions({
     const confDir = slot !== 'default' ? codeFork.claudeDir(owner, slot) : '';
     const win = hostPlatform === 'win32';
     const q = (v) => win ? '"' + String(v).replace(/"/g, '') + '"' : "'" + String(v).replace(/'/g, "'\\''") + "'";
+    // 这行命令是给人在那台机器上自己跑的，带不上专属出口（写进命令又会露出代理账密）：这种号不给命令，免得走错出口
+    const needExit = Boolean(configFile.hasSlotProxy(getConfig?.(), executor, slot) || getConfig?.()?.requireSlotProxy);
+    const bare = () => { if (needExit) throw fault(409, `账号 ${slot} 要走专属出口，不能在终端里直接接着聊，请在网页里继续`); };
     const cmd = win
       ? `cd /d ${q(where)} && ${confDir ? `set "CLAUDE_CONFIG_DIR=${confDir}" && ` : ''}claude --resume ${sid}${permArgs.length ? ' ' + permArgs.join(' ') : ''}`
       : `cd ${q(where)} && ${confDir ? `CLAUDE_CONFIG_DIR=${q(confDir)} ` : ''}claude --resume ${sid}${permArgs.length ? ' ' + permArgs.join(' ') : ''}`;
-    if (!req.window || !canWindow()) return { opened: false, cmd, offset };
-    if (!binPath || /\.(bat|cmd)$/i.test(binPath)) return { opened: false, cmd, offset, why: '没找到可直接运行的 Claude 程序' };
+    if (!req.window || !canWindow()) { bare(); return { opened: false, cmd, offset }; }
+    if (!binPath || /\.(bat|cmd)$/i.test(binPath)) { bare(); return { opened: false, cmd, offset, why: '没找到可直接运行的 Claude 程序' }; }
     const slotProxy = configFile.hasSlotProxy(getConfig?.(), executor, slot);
     if (slotProxy) await assertProxyReady(slotProxy, { slot });
+    await prepareExit(getConfig?.(), executor, slot, where);
     const args = bin && typeof bin === 'object' ? [bin.cmd, ...(bin.args || []), '--resume', sid, ...permArgs] : [binPath, '--resume', sid, ...permArgs];
     const host = path.join(process.env.SystemRoot || 'C:\\Windows', 'System32', 'conhost.exe');
     const child = (codeSpawn || require('node:child_process').spawn)(host, args, { cwd: where, env: driver.buildExecutorEnv(executor, slot), detached: true, windowsHide: false, stdio: 'ignore' });
     child.on?.('error', () => { /* 开不了窗口：用户会看到窗口没出来，命令仍在回包里 */ });
     child.unref?.();
-    return { opened: true, cmd, offset };
+    return { opened: true, cmd: needExit ? '' : cmd, offset };
   }
 
   async function handleRead(req, cfg) {

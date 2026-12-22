@@ -94,6 +94,20 @@ test('改名后没来得及记段号就崩了，重启自己补上段号，不�
   assert.equal(JSON.parse(fs.readFileSync(path.join(s.dir, 'events-seq.json'), 'utf8')).seg, st.seg + 1);
 });
 
+test('段号文件一时读不出来：不换纪元、不丢事件，刚启动没读到过就报错等下次', async (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'notify-busy-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const open = () => require('../notify.js')({ CONF_DIR: dir, HOME: dir }).events, STATE = path.join(dir, 'events-seq.json');
+  const events = open(), from = events.end(), saved = fs.readFileSync(STATE, 'utf8'), read = fs.readFileSync;
+  fs.writeFileSync(path.join(dir, 'events.jsonl'), '{"t":1,"ev":"Notify","msg":"要批准"}\n');
+  const mock = t.mock.method(fs, 'readFileSync', (p, ...a) => { if (p === STATE) throw Object.assign(Error('占用'), { code: 'EBUSY' }); return read(p, ...a); });
+  const r = await events(from, { limit: 5 });
+  assert.equal(r.reset, undefined); assert.equal(r.list[0].msg, '要批准');
+  await assert.rejects(open()(from, { limit: 5 }), /占用/);
+  mock.mock.restore();
+  assert.equal(fs.readFileSync(STATE, 'utf8'), saved);
+});
+
 test('别的机器或重装前的位置从现在起，落后太多旧段已删就从最早保留的段接着', async (t) => {
   const s = setup(t, { segMax: 100 }), n = s.open();
   s.add({ t: 1, ev: 'x' });

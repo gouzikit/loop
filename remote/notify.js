@@ -15,7 +15,7 @@
 const fs = require('fs');
 const path = require('path');
 const crypto = require('crypto');
-const { writeJson, readJson } = require('./jsonfile.js');
+const { writeJson, readJsonStrict } = require('./jsonfile.js');
 
 const SEG_MAX = 256e3, KEEP = 2, GRACE = 3e3, CHUNK = 1 << 20, LEGACY = 50;
 
@@ -33,14 +33,17 @@ module.exports = function notify({ HOME, CONF_DIR, listSlotNames, slotPaths, mon
   };
   const rotatedAt = new Map(); // 本进程改名的段号 → 改名时的单调时间；启动前就转好的段不用等
 
+  let known = null; // 最近一次读到的纪元和段号
   function state() {
-    let st = readJson(STATE, null);
+    let st;
+    // 文件在但读不出来时不能换新纪元：各处存的位置会全部作废，没投递的事件就都跳过了。先用上次读到的，没有就等下次再读
+    try { st = readJsonStrict(STATE, null); } catch (e) { if (!known) throw e; st = known; }
     const ok = st && /^[0-9a-f]{8,}$/.test(st.epoch) && Number.isSafeInteger(st.seg) && st.seg > 0;
     if (!ok) st = { epoch: crypto.randomBytes(6).toString('hex'), seg: (rotatedSegs().at(-1) || 0) + 1 };
     let fixed = !ok;
     while (exists(`${EVENTS}.${st.seg}`)) { st = { ...st, seg: st.seg + 1 }; fixed = true; } // 改名后崩在记段号之前
     if (fixed) { try { fs.mkdirSync(CONF_DIR, { recursive: true }); } catch { /* 下面写失败也照用内存里的 */ } writeJson(STATE, st); }
-    return st;
+    return known = st;
   }
 
   function rotate() {
@@ -52,7 +55,7 @@ module.exports = function notify({ HOME, CONF_DIR, listSlotNames, slotPaths, mon
     try { fs.closeSync(fs.openSync(EVENTS, 'a', 0o600)); fs.chmodSync(EVENTS, 0o600); } catch { /* 写方追加时会自己建 */ }
     for (const n of rotatedSegs()) if (n <= st.seg - KEEP) try { fs.unlinkSync(`${EVENTS}.${n}`); } catch { /* 下次再删 */ }
   }
-  setInterval(rotate, 60e3).unref(); // 没人读的时候也别让文件一直长
+  setInterval(() => { try { rotate(); } catch { /* 段号文件这会儿读不出来，下次再转 */ } }, 60e3).unref(); // 没人读的时候也别让文件一直长
 
   function parse(l) {
     const ok = (e) => e && typeof e === 'object' && !Array.isArray(e);

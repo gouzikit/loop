@@ -3594,7 +3594,8 @@
     try {
       const r = await revertAskTerminal((more) => api('revert', { action: 'revert-file', id: s.id, expectUpd: s.upd, path: p, ...(turn && { turn: Number(turn) }), ...more }));
       if (!r) return;
-      toast(r.action === 'unchanged' ? '这个文件已经是原样了' : r.paired ? `已撤销（改名的两头一起退回：${r.paired.join(' → ')}）` : '已撤销', 'ok');
+      if (r.warning) toast(r.warning, 'err');
+      else toast(r.action === 'unchanged' && !r.fromBackup ? '这个文件已经是原样了' : r.paired ? `已撤销（改名的两头一起退回：${r.paired.join(' → ')}）` : '已撤销', 'ok');
     } catch (e) { fail(e); }
     refreshChanges(s);
   }
@@ -3606,7 +3607,8 @@
     try {
       const r = await revertAskTerminal((more) => api('revert', { action: 'revert-turn', id: s.id, expectUpd: s.upd, turn: Number(turn), ...more }));
       if (!r) return;
-      toast(`已撤销第 ${turn} 轮（${(r.files || []).length} 个文件）`, 'ok');
+      const done = new Set([...(r.files || []).map((f) => f.path), ...(r.fromBackup || [])]).size;
+      toast(`已撤销第 ${turn} 轮（${done} 个文件）` + (r.warning ? '。' + r.warning : ''), r.warning ? 'err' : 'ok');
     }
     catch (e) {
       const raw = e?.status === 409 ? (Array.isArray(e.data?.conflicts) ? e.data.conflicts : Array.isArray(e.conflicts) ? e.conflicts : null) : null;

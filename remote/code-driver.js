@@ -552,6 +552,7 @@ function createCodeDriver({
   acpTimeout,
   acpMaxTimeout,
   baseEnv = null,
+  warmExit = null, // 空跑探测前先把默认号出口的本地转接开好（socks5 出口才有）
   permSocket = '', // Linux 执行节点每轮独享的 Unix 套接字，不开放宿主回环网络
   now = Date.now,
   probeCacheFile = '', // 慢探测结果落盘位置；不给就只在内存里缓存（与以前一样）
@@ -1026,6 +1027,7 @@ function createCodeDriver({
       let client = null;
       try {
         step?.('初始化探测');
+        if (warmExit) await warmExit(executor, 'default');
         const env = buildExecutorEnv(executor, 'default');
         client = openAcp({
           command: acpCommandOf(bin),
@@ -1092,7 +1094,8 @@ function createCodeDriver({
   }
 
   // §6c：还没起过会话时空跑探一次命令清单：在目标目录起 claude -p，收到 system/init 立刻结束进程
-  function probeClaudeCommands(executor, bin, cwd) {
+  async function probeClaudeCommands(executor, bin, cwd) {
+    if (warmExit) await warmExit(executor, 'default');
     return new Promise((resolve) => {
       const driver = DRIVERS[executor];
       if (!driver || driver.protocol !== 'claude-stream' || !bin) return resolve(null);
@@ -1147,8 +1150,7 @@ function createCodeDriver({
       } else if (!background) defaultToolsCache.set(cacheKey, { ...res, at: Date.now() });
       defaultToolsInflight.delete(cacheKey);
     };
-    const task = new Promise((resolve) => {
-      const env = buildExecutorEnv(executor, 'default');
+    const launch = (resolve) => {
       const [exe, argv] = directCommand(bin, [
         '-p', 'hi',
         '--tools', 'default',
@@ -1160,7 +1162,7 @@ function createCodeDriver({
       try {
         p = spawn(exe, argv, {
           cwd: dirExists(HOME) ? HOME : os.tmpdir(),
-          env,
+          env: buildExecutorEnv(executor, 'default'), // 读不到出口设置会抛错，按探测失败算
           shell: false,
           stdio: ['pipe', 'pipe', 'pipe'],
           detached: platform.processGroup,
@@ -1216,7 +1218,8 @@ function createCodeDriver({
         flush();
         done({ ok: false, defaultTools: null, tools: null, version: probed.version || '', reason: '探测 Claude 默认内置工具未收到 init 事件，已退回默认工具集' });
       });
-    });
+    };
+    const task = warmExit ? warmExit(executor, 'default').then(() => new Promise(launch)) : new Promise(launch);
     defaultToolsInflight.set(cacheKey, task);
     return task;
   }

@@ -48,7 +48,8 @@ async function localAccountPage(tool = AI.localTool || 'codex') {
 }
 async function localLogin(slot) {
   const tool = AI.localTool;
-  await vps('/ai/login', { method: 'POST', body: { tool, slot } });
+  const opened = await vps('/ai/login', { method: 'POST', body: { tool, slot } });
+  if (opened?.hint) toast(opened.hint, 'warn');
   let state;
   do {
     await new Promise(resolve => setTimeout(resolve, 1000));
@@ -125,11 +126,12 @@ async function removeAiAccounts(tool, slot) {
   try {
     const title = slot ? `移除 ${AI_NAME[tool]} 账号 ${slot}` : `移除 ${AI_NAME[tool]} 全部重复账号（${rows.length} 个）`;
     const names = rows.map((a) => a.slot + (a.duplicateOf ? `（同 ${a.duplicateOf}）` : '')).join('、');
-    if (!await ask(title, { text: names + '\n会退出所选账号的登录，文件移到回收站保留 30 天。', ok: '移除' })) return;
+    if (!await ask(title, { text: names + '\n会退出所选账号的登录，文件移到回收站保留 30 天；绑定的专属出口和隔离浏览器里的登录也一起移除。', ok: '移除' })) return;
     const failures = [];
     for (const a of rows) {
       try {
-        await vps('/ai/account-remove', { method: 'POST', body: { action: 'account-remove', id: tool + ':' + a.slot, duplicateOf: a.duplicateOf } });
+        const r = await vps('/ai/account-remove', { method: 'POST', body: { action: 'account-remove', id: tool + ':' + a.slot, duplicateOf: a.duplicateOf } });
+        if (r?.warning) toast(a.slot + ' · ' + r.warning, 'warn');
         delete AI.quota[tool + ':' + a.slot];
         if (tool === 'claude') delete S.usage[a.slot];
       } catch (e) { failures.push(a.slot + ' · ' + friendlyErr(e)); }

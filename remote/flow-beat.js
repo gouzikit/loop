@@ -22,6 +22,7 @@ const MECHS = {
   'free-health': { name: '免费模型体检', within: 50 * H, needOk: true, what: '每天 4 点测免费模型，至少一个能用', when: (c) => c.hasOpencode },
   sweep: { name: '孤儿副本清扫', within: 50 * H, what: '每天清一次 7 天前的临时副本' },
   'feishu-ws': { name: '飞书长连接', downFor: H, what: '配置应用后保持连接，断开超过 1 小时提醒' },
+  'feishu-push': { name: '飞书提醒', onFailure: true, what: '提醒和看板卡能发到飞书，连续半小时发不出去时提醒' },
   brief: { name: '晨报', within: 27 * H, what: '每天 9 点发', when: (c) => c.bjHour >= 12 },
   'executor-network': { name: '执行者网络隔离', onFailure: true, what: '独立网络空间和本单出网代理可以启动' },
   ledger: { name: '省额度账本', onFailure: true, what: '任务和对话结束时记账' },

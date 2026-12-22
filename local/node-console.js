@@ -132,6 +132,15 @@ function projectId(root, taken) {
   return id;
 }
 const samePath = (a, b) => process.platform === 'win32' ? path.resolve(a).toLowerCase() === path.resolve(b).toLowerCase() : path.resolve(a) === path.resolve(b);
+// 给账号补隐私开关。设置文件读不懂的不动它，把原因带回界面；账号目录还没建好的跳过。
+function hardenSlots(executor, slots) {
+  const bad = [];
+  for (const slot of slots) {
+    try { slotProxy.hardenAccountSettings(proto.accountHome(require('os').homedir(), executor, slot), executor); }
+    catch (e) { bad.push(`账号 ${slot}：${e.message}`); }
+  }
+  return bad.length ? { settingsWarning: bad.join('；') } : {};
+}
 function controller(dir, getPort, signedPost, direct, { schedule = platform.windows && platform.scheduleLogon, ssh = require('../remote/platform/worker-ssh.js'), transfer = ssh.transfer, wait = require('timers/promises').setTimeout, opencodeTool = {} } = {}) {
   const file = path.join(dir, 'node.json'), secret = path.join(dir, 'node.token');
   const runner = (!direct || direct.loop) && process.platform === 'win32' && require('./win-box/maintenance.js').maintenance(dir, () => settings.read(dir));
@@ -398,15 +407,15 @@ function controller(dir, getPort, signedPost, direct, { schedule = platform.wind
       if (!settings.ids.includes(b.executor)) throw Error('执行者无效');
       const slot = String(b.slot || 'default');
       if (!proto.safeSlot(slot)) throw Error('账号名无效');
-      try { slotProxy.hardenAccountSettings(proto.accountHome(require('os').homedir(), b.executor, slot), b.executor); } catch { /* 账号目录尚未建好或无需加固时跳过 */ }
+      const hardened = hardenSlots(b.executor, [slot]);
       const proxyUrl = settings.executorProxy(cfg, b.executor, slot);
-      return slotProxy.launchIsolatedBrowser({
+      return { ...await slotProxy.launchIsolatedBrowser({
         dataDir: dir,
         tool: b.executor,
         slot,
         proxyUrl,
         url: typeof b.url === 'string' ? b.url.trim() : '',
-      });
+      }), ...hardened };
     }
     if (b.action === 'pick-dir') return pickDir();
     if (updating) throw Error('设置正在保存：等一两秒再点一次');
@@ -477,8 +486,8 @@ function controller(dir, getPort, signedPost, direct, { schedule = platform.wind
         if (!settings.ids.includes(b.executor)) throw Error('执行者无效');
         const slot = String(b.slot || 'default');
         if (!proto.safeSlot(slot)) throw Error('账号名无效');
-        const proxy = typeof b.proxy === 'string' ? b.proxy.trim() : '';
-        if (proxy && !settings.validProxyUrl(proxy)) throw Error('代理地址格式无效（请使用 http://、https:// 或 socks5:// 开头）');
+        const pasted = typeof b.proxy === 'string' ? b.proxy.trim() : '';
+        const proxy = pasted ? await slotProxy.resolvePastedProxy(pasted) : '';
         settings.update(dir, current => {
           const curEx = current.executors[b.executor] || { bin: '' };
           const nextSlots = { ...(curEx.slotProxies || {}) };
@@ -489,11 +498,9 @@ function controller(dir, getPort, signedPost, direct, { schedule = platform.wind
           else delete nextEx.slotProxies;
           return { executors: { ...current.executors, [b.executor]: nextEx } };
         }, direct?.loop);
-        if (proxy) {
-          try { slotProxy.hardenAccountSettings(proto.accountHome(require('os').homedir(), b.executor, slot), b.executor); } catch { /* 账号目录尚未建好或无需加固时跳过 */ }
-        }
+        const hardened = proxy ? hardenSlots(b.executor, [slot]) : {};
         ensure();
-        return { ...status(), saved: true, label: proxy ? slotProxy.proxyLabel(proxy) : '' };
+        return { ...status(), ...hardened, saved: true, label: proxy ? slotProxy.proxyLabel(proxy) : '' };
       } else if (b.action === 'slot-proxy-save-batch') {
         if (!settings.ids.includes(b.executor)) throw Error('执行者无效');
         const incoming = b.slotProxies;
@@ -530,12 +537,9 @@ function controller(dir, getPort, signedPost, direct, { schedule = platform.wind
           else delete nextEx.slotProxies;
           return { executors: { ...current.executors, [b.executor]: nextEx } };
         }, direct?.loop);
-        for (const [slot, url] of entries) {
-          if (!String(url || '').trim()) continue;
-          try { slotProxy.hardenAccountSettings(proto.accountHome(require('os').homedir(), b.executor, slot), b.executor); } catch { /* 账号目录尚未建好或无需加固时跳过 */ }
-        }
+        const hardened = hardenSlots(b.executor, entries.filter(([, url]) => String(url || '').trim()).map(([slot]) => slot));
         ensure();
-        return status();
+        return { ...status(), ...hardened };
       } else if (b.action === 'slot-proxy-sync-tier') {
         if (!settings.ids.includes(b.executor)) throw Error('执行者无效');
         const curEx = cfg.executors?.[b.executor] || { bin: '' };
@@ -554,7 +558,7 @@ function controller(dir, getPort, signedPost, direct, { schedule = platform.wind
           demoteIfNoHighTier: b.demoteIfNoHighTier === true,
           ...(typeof b.home === 'string' && b.home ? { home: b.home } : {}),
         });
-        const dryRun = b.dryRun === true;
+        const dryRun = b.dryRun === true, hardened = {};
         if (!dryRun) {
           settings.update(dir, current => {
             const ex = current.executors[b.executor] || { bin: '' };
@@ -562,13 +566,11 @@ function controller(dir, getPort, signedPost, direct, { schedule = platform.wind
             if (plan.nextSlotProxies.default) nextEx.proxy = plan.nextSlotProxies.default;
             return { executors: { ...current.executors, [b.executor]: nextEx } };
           }, direct?.loop);
-          for (const slot of Object.keys(plan.nextSlotProxies)) {
-            try { slotProxy.hardenAccountSettings(proto.accountHome(require('os').homedir(), b.executor, slot), b.executor); } catch { /* 账号目录尚未建好或无需加固时跳过 */ }
-          }
+          Object.assign(hardened, hardenSlots(b.executor, Object.keys(plan.nextSlotProxies)));
           ensure();
         }
         const { nextSlotProxies: _hidden, ...publicPlan } = plan;
-        return { ...status(), dryRun, plan: publicPlan };
+        return { ...status(), ...hardened, dryRun, plan: publicPlan };
       } else throw Error('未知节点操作');
       return status();
     } finally { updating = false; }

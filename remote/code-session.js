@@ -27,6 +27,7 @@ const { readJson: readJsonFile, writeJson: writeJsonFile } = require('./jsonfile
 const snapStore = require('./snap-store.js'); // 存底不卡对话 F：外置存底（会话记在 s.store）
 const snapBig = require('./snap-big.js'); // 存底不卡对话 J3 / J4：大文件硬链接兜底、按文件记原样
 const snapIdle = require('./snap-idle.js'); // 存底不卡对话 D：预存、空闲刷新（后台队列，全局同时最多 1 个）
+const slotExit = require('./slot-exit.js');
 const codeFork = require('./code-fork.js');
 const picker = require('./flow-chat-pick.js');
 const flowSolo = require('./flow-solo.js');
@@ -454,19 +455,9 @@ module.exports = function codeSession({
           if (env[k] === undefined) env[k] = v;
         }
       }
-      if (CONF_DIR && executor) {
-        try {
-          const nc = require('../local/node-config.js');
-          const cfg = nc.read(CONF_DIR);
-          const addr = nc.executorProxy(cfg, executor, slot);
-          if (addr) {
-            for (const k of Object.keys(env)) if (nc.proxyName.test(k)) delete env[k];
-            Object.assign(env, nc.proxyEnv(addr, process.env));
-          }
-        } catch { /* 纯远端部署无 local/node-config.js 或未建 node.json 时沿用当前环境 */ }
-      }
-      return env;
+      return slotExit.childEnv(env, CONF_DIR, executor, slot); // 读不到出口设置会抛错，不退回直连
     },
+    warmExit: (executor, slot) => slotExit.warm(CONF_DIR, executor, slot),
     bins,
     cliCaps,
     platformName,
@@ -1986,7 +1977,7 @@ module.exports = function codeSession({
       }
       const r = isNode
         ? await nodeAct(s, 'fork-session', { executor: s.executor, slot: s.slot || 'default', sid: t.sid, turnId: t.turnId || '' }, { where, timeoutMs: 90000 })
-        : await driver.forkSession({ executor: s.executor, slot: s.slot || 'default', cwd: ns.cwd, sid: t.sid, turnId: t.turnId || '' });
+        : await assertLocalSlotProxy(s.executor, s.slot, ns.cwd) && await driver.forkSession({ executor: s.executor, slot: s.slot || 'default', cwd: ns.cwd, sid: t.sid, turnId: t.turnId || '' });
       return r?.sid && SID_OK.test(r.sid) ? { ok: true, sid: r.sid } : { ok: false, reason: '执行者没给新会话号' };
     } catch (e) {
       return { ok: false, reason: String(e.message || e).slice(0, 120) };
@@ -2145,25 +2136,14 @@ module.exports = function codeSession({
     return run.abortStartup && !run.proc && !run.acpClient && !run.codexClient && !run.turn?.endedAt;
   }
 
-  async function assertLocalSlotProxy(executor, slot) {
-    if (!CONF_DIR || !executor) return;
-    let slotProxy = '';
-    try {
-      const nc = require('../local/node-config.js');
-      slotProxy = nc.hasSlotProxy(nc.read(CONF_DIR), executor, slot || 'default');
-    } catch { /* 纯远端部署或未建 node.json 时跳过本机专属代理校验 */ }
-    if (!slotProxy) return;
-    let check;
-    try { check = require('../local/slot-proxy.js').assertProxyReady; } catch { /* 无本机模块时跳过 */ }
-    if (check) await check(slotProxy, { slot: slot || 'default' });
-  }
+  const assertLocalSlotProxy = (executor, slot, cwd) => slotExit.ready(CONF_DIR, executor, slot || 'default', { home: HOME, cwd });
 
   async function executeLocalTurn(s, turn, promptText, run, permCap) {
     const t0 = turn.startedAt;
     const dMeta = DRIVERS[s.executor];
     let outcome = { ok: false, failed: true, cost: 0, tok: null, errText: '' };
     try {
-      await assertLocalSlotProxy(s.executor, s.slot);
+      await assertLocalSlotProxy(s.executor, s.slot, s.cwd);
       outcome = await driver.runTurn({
         sessionId: s.id,
         turnN: turn.n,
@@ -2311,6 +2291,8 @@ module.exports = function codeSession({
         }
         turn.changedFiles = [...seen.values()];
       }
+      const bigDir = turn.bigDir || run.video?.bigDir;
+      if (bigDir) await snapBig.seal({ dir: bigDir, root: s.cwd, session: s.id, turn: turn.n }).catch((e) => console.error('[code] 记不下轮末的样子', e?.message)); // 记不下：撤销时先把现有文件挪到一边
       turn.changedSource = changedFromSnapshot ? 'snapshot' : 'steps';
       recordTrackedFromFiles(s, turn.changedFiles);
       const endedAt = now();
@@ -3250,11 +3232,26 @@ module.exports = function codeSession({
     const store = await snapStore.resolve(s.cwd, snapStoreOpts).catch(() => null);
     return snapStore.isExt(store) ? snapBig.dirFor(store.gitDir, true) : '';
   }
-  async function videoTurn(s, turnN) {
+  // 一轮里第一次用到大文件目录：先清掉上次同号轮的备份（「回到这里」以后轮号重用）
+  const freshBig = (run, dir, s, turnN) => (run.bigFresh ||= snapBig.dropTurn({ dir, session: s.id, turn: turnN }));
+  // 视频文件夹里两轮之间新放进来的原片：拍轮前快照之前先写进 exclude，不然会整个存进一次 Git（videoTurn 在快照之后才登记）。
+  // 这里登记不上不拦开跑：videoTurn 会再做一次，真不行由它报
+  async function excludeNewBig(s, signal) {
+    const vs = autoBase && s.cwd ? videoStoreOf(s) : null;
+    if (!vs) return;
+    try {
+      await require('../local/node-hybrid.js').refreshBig(s.cwd, { git: (dir, args) => codeView.makeGit(dir, { ...gitOf(s), signal })(args), signal, gitDir: vs.gitDir });
+    } catch (e) {
+      signal?.throwIfAborted();
+      console.error('[code] 拍快照前登记不了新原片', e?.message);
+    }
+  }
+  async function videoTurn(s, turnN, run) {
     if (!autoBase || !s.cwd) return null;
     const hybrid = require('../local/node-hybrid.js');
     const vs = videoStoreOf(s);
     if (!vs) return null; // 只认回环建过混合存底的视频文件夹
+    await freshBig(run, vs.bigDir, s, turnN);
     const id = `${String(s.id).replace(/^cs/, '').slice(0, 8)}-${turnN}`;
     const out = hybrid.outDir(s.cwd, id);
     await fs.promises.mkdir(out, { recursive: true });
@@ -3312,6 +3309,16 @@ module.exports = function codeSession({
     await fsp.mkdir(path.dirname(NOSNAP_FILE), { recursive: true });
     if (!writeJsonFile(NOSNAP_FILE, { dirs: [...next].slice(-500) })) throw fault(500, '没能保存「这个文件夹不存底」');
     noSnapDirs = next;
+  }
+
+  // 会话认的外置存底被清掉了（90 天没用自动清、设置页手动删）：这一轮重新存一份，并说明以前的轮不能再恢复（A5）
+  function noteStoreGone(s) {
+    if (!snapStore.isGone(s.store, { dataDir: CONF_DIR })) return;
+    delete s.store;
+    s.baseCommit = null;
+    s.baseWanted = true;
+    for (const t of s.turns) { delete t.startCommit; delete t.endCommit; delete t.fileBackups; }
+    pushMsg(s, 'sys', '这个文件夹以前的存底已经被清理掉了，更早的改动不能再撤销；现在重新存一份。');
   }
 
   // 这个会话的文件夹还要不要存底：开聊时认过要存底（baseWanted），文件夹里还没有回环的仓库
@@ -3444,15 +3451,21 @@ module.exports = function codeSession({
         g.progress({ phase: 'snapshot', done: 0, total: 0 });
         // 视频文件夹第一次存完底：这一轮已经开跑的话，开闸前把原片设成只读（提示补不进这一轮的话里，下一轮起照常带）
         if (g.hybrid && run.videoChecked && !run.video) {
-          const v = await videoTurn(s, turnN);
+          const v = await videoTurn(s, turnN, run);
           if (v && (!g.pending || runs.get(s.id) !== run)) v.guard.release(); else run.video = v;
         }
+        await excludeNewBig(s, g.signal);
         const snap = await codeView.takeSnapshot(s.cwd, s.id, `t${turnN}-start`, {
           withBase: !s.baseCommit,
           parentCommit: s.turns.filter((t) => t.n < turnN).at(-1)?.endCommit || s.baseCommit,
           message: `turn ${turnN} start`,
           ...gitOf(s), signal: g.signal, step: (label) => run.gateStep?.(label),
+          // 存底期间已经被改的文件，用备份的原文顶替（A2）。拍完树才读清单：改之前必先备份，不会漏
+          ...(base && { originals: () => (run.turn?.bigDir ? snapBig.originals({ dir: run.turn.bigDir, session: s.id, turn: turnN }) : []) }),
         });
+        // 认了外置存底却读不到（盘没接上、被别的程序删了）：不能当成「不是仓库」悄悄放行
+        if (!snap?.isGit && snapStore.isExt(s.store)) { g.fail('存底现在读不到'); return; }
+        if (snap?.originals) await snapBig.markInSnap({ dir: run.turn.bigDir, session: s.id, turn: turnN, files: snap.originals });
         if (!g.pending) return;
         g.result = snap || {};
         applyTurnSnap(s, run);
@@ -3524,6 +3537,7 @@ module.exports = function codeSession({
     }
     const dir = turn.bigDir || await bigDirFor(s);
     if (!dir) return { go: false };
+    await freshBig(run, dir, s, turn.n);
     let all = true;
     for (const { abs, rel } of items) {
       if (video && rel.startsWith(hybrid.OUT_DIR + '/')) continue; // 这一轮自己的输出文件夹：本来就是新文件
@@ -3551,28 +3565,41 @@ module.exports = function codeSession({
 
   // 撤销一轮 / 一个文件：先用整体存底（Git），再用这一轮的单文件备份和大文件硬链接（J3 / J4）。
   // 整体存底缺这一轮（存底没赶上、文件夹还不是仓库）而备份能恢复的，只用备份；有冲突照旧报错，什么都不改。
+  // 备份管的文件在这一轮之后又被改过（用户手改、后面几轮改）也算冲突，动手之前先查（A1）。
   async function revertWithBackups(s, turnN, gitRevert, only = '') {
     const t = (s.turns || []).find((x) => x.n === Number(turnN));
     const dir = t ? (t.bigDir || (videoStoreOf(s)?.bigDir || '')) : '';
     if (!dir || !snapBig.hasTurn({ dir, session: s.id, turn: t.n })) return gitRevert();
-    let res = null, gitErr = null;
-    try { res = await gitRevert(); } catch (e) {
-      if (e?.conflicts || ![400, 404, 409].includes(e?.status)) throw e;
-      gitErr = e;
-    }
     const later = new Set();
     for (const x of s.turns) {
       if (x.n <= t.n) continue;
       for (const f of x.changedFiles || []) { if (f?.path) later.add(f.path); if (f?.from) later.add(f.from); }
     }
     const rel = only ? String(only).replace(/\\/g, '/').replace(/^\.\//, '') : '';
-    const r = await snapBig.restore({ dir, root: s.cwd, session: s.id, turn: t.n, only: rel, keep: later });
+    const want = { dir, root: s.cwd, session: s.id, turn: t.n, only: rel, keep: later };
+    const check = async (git) => {
+      const { conflicts } = await snapBig.plan({ ...want, git });
+      if (conflicts.length) {
+        throw fault(409, `${conflicts.slice(0, 5).join('、')}${conflicts.length > 5 ? ` 等 ${conflicts.length} 个文件` : ''} 在这一轮之后又改过，撤销会盖掉后来的内容，一个都没动`,
+          { conflicts: conflicts.slice(0, 500), conflictsTotal: conflicts.length });
+      }
+    };
+    const inGit = Boolean(t.startCommit && t.endCommit);
+    await check(inGit);
+    let res = null, gitErr = null;
+    try { res = await gitRevert(); } catch (e) {
+      if (e?.conflicts || ![400, 404, 409].includes(e?.status)) throw e;
+      gitErr = e;
+      if (inGit) await check(false); // Git 恢复不了，改用备份：那些文件也要查
+    }
+    const r = await snapBig.restore({ ...want, git: inGit && !gitErr });
     if (gitErr && !r.restored.length && !r.lost.length) throw gitErr;
     const few = (list) => list.slice(0, 5).join('、') + (list.length > 5 ? ` 等 ${list.length} 个` : '');
     return {
       ...(res || { ok: true, turn: t.n, files: [] }),
       ...(r.restored.length && { fromBackup: r.restored }),
       ...(r.skipped.length && { backupSkipped: r.skipped }),
+      ...(r.aside.length && { setAside: r.aside, warning: `这一轮没有轮末记录，分不清后来改没改过：盖掉的 ${r.aside.length} 个文件先挪到了 ${path.dirname(r.aside[0])}` }),
       ...(r.lost.length && { cannotRestore: r.lost, warning: `有 ${r.lost.length} 个原片被直接改写了，恢复不了：${few(r.lost)}` }),
     };
   }
@@ -4498,6 +4525,7 @@ module.exports = function codeSession({
       step('检查仓库');
       // 存底不卡对话 B：存底（还没有的话）+ 轮前快照交给这一轮的写闸门在后台做。
       // 宽限时间内做完就照原样等它（跟原来一样）；超了且执行者拦得住写，就先开跑，AI 第一次要改文件时才等
+      noteStoreGone(s);
       const baseDir = needsBase(s) ? s.cwd : '';
       const gate = startTurnSnap(s, run, turnN, { base: baseDir, signal, step });
       const grace = Number.isFinite(gateGraceMs) ? gateGraceMs : (baseDir ? 1000 : 3000);
@@ -4542,7 +4570,7 @@ module.exports = function codeSession({
       if (opts.phone) checkPhonePrompt(s, text, opts.phone);
       const promptToSend = buildRewindContextPrompt(s, text);
       step('准备视频');
-      video = await videoTurn(s, turnN); // 原片设不成只读就不开跑（下面的 catch 回滚）
+      video = await videoTurn(s, turnN, run); // 原片设不成只读就不开跑（下面的 catch 回滚）
       run.video = video;
       run.videoChecked = true;
       let imgRefs;
@@ -4853,7 +4881,7 @@ module.exports = function codeSession({
     const binPath = isExecSpec(bin) ? bin.cmd : bin;
     if (!binPath || /\.(bat|cmd)$/i.test(binPath)) throw fault(400, '未找到可直接运行的 Claude 程序');
     if (s.terminalLogSid !== s.sid) markWebOffset(s);
-    await assertLocalSlotProxy(s.executor, s.slot);
+    await assertLocalSlotProxy(s.executor, s.slot, s.cwd);
     const { cap } = driver.validatePermMode(s.executor, s.permMode);
     const env = driver.buildExecutorEnv(s.executor, s.slot);
     const args = isExecSpec(bin)
@@ -4944,11 +4972,13 @@ module.exports = function codeSession({
     return t;
   }
 
+  const bigUndoCount = (u) => (Array.isArray(u?.big?.files) ? u.big.files.length : 0); // 找回记录里由大文件备份管的那部分
+
   function publicUndo(u) {
-    if (!u || typeof u !== 'object' || !Array.isArray(u.files) || !u.files.length) return null;
+    if (!u || typeof u !== 'object' || !Array.isArray(u.files) || !(u.files.length + bigUndoCount(u))) return null;
     return {
       at: Number(u.at) || 0,
-      files: u.files.length,
+      files: u.files.length + bigUndoCount(u),
       ...(u.refPending && { refPending: true }),
     };
   }
@@ -5125,7 +5155,7 @@ module.exports = function codeSession({
     return { files: cleanFiles, kept: cleanKept };
   }
 
-  function buildUndoRecord(s, { commit, files, after, before, realCwd, tempTag = '', at = now() }) {
+  function buildUndoRecord(s, { commit, files, after, before, realCwd, tempTag = '', big = null, at = now() }) {
     const isNode = isNodeSession(s);
     return {
       at,
@@ -5142,6 +5172,7 @@ module.exports = function codeSession({
         forkId: s.forkId || '',
       }),
       ...(tempTag && { refTag: tempTag }),
+      ...(big && { big }),
     };
   }
 
@@ -5155,10 +5186,11 @@ module.exports = function codeSession({
     if (typeof u.realCwd !== 'string' || !u.realCwd) {
       throw fault(409, '存底记录缺少真实目录信息，不能自动找回');
     }
-    if (typeof u.commit !== 'string' || !codeView.SHA_RE.test(u.commit)) {
+    const onlyBig = Array.isArray(u.files) && !u.files.length && bigUndoCount(u) > 0; // 只换过大文件：没有 Git 存底
+    if (!onlyBig && (typeof u.commit !== 'string' || !codeView.SHA_RE.test(u.commit))) {
       throw fault(409, '存底提交号无效，不能自动找回');
     }
-    if (!Array.isArray(u.files) || !u.files.length || u.files.length > codeView.MAX_REWIND_FILES) {
+    if (!Array.isArray(u.files) || (!u.files.length && !onlyBig) || u.files.length > codeView.MAX_REWIND_FILES) {
       throw fault(409, '存底文件清单无效，不能自动找回');
     }
     if (!u.after || typeof u.after !== 'object' || Array.isArray(u.after)) {
@@ -5272,6 +5304,41 @@ module.exports = function codeSession({
     }
   }
 
+  // 「回到这里」要退的大文件和按文件记的原样（snap-big.js）：Git 快照里没有它们，或那一轮没存上底。
+  // 原片以这里为准：新素材第一次出现的那一轮会进轮前快照、之后又被 exclude，Git 会误判成冲突。
+  // 小文件归 Git；Git 只是因为那一轮缺快照才退不了的，这里有原样就由这里退。没有要管的返回 null
+  async function backPlan(s, targetTurn) {
+    if (isNodeSession(s) || !s.cwd) return null;
+    const fallback = videoStoreOf(s)?.bigDir || '';
+    const turns = s.turns.filter((t) => t.n >= targetTurn.n).sort((a, b) => a.n - b.n).map((t) => {
+      const dir = t.bigDir || fallback;
+      return {
+        dir: dir && snapBig.hasTurn({ dir, session: s.id, turn: t.n }) ? dir : '', session: s.id, turn: t.n, git: Boolean(t.startCommit && t.endCommit),
+        changed: new Set((t.changedFiles || []).flatMap((f) => [f?.path, f?.from]).filter(Boolean)),
+      };
+    });
+    const dir = turns.findLast((x) => x.dir)?.dir;
+    if (!dir) return null;
+    for (const x of turns) x.dir ||= dir; // 没有备份的那一轮也要排进去对
+    const found = await snapBig.planBack({ root: s.cwd, turns });
+    const media = new Set(turns.flatMap((x) => snapBig.mediaOf(x)));
+    if (!found.length && !media.size) return null;
+    const git = await codeView.previewRewind(s.cwd, s, targetTurn.n, { ...gitOf(s), redact: (x) => x, platformName });
+    const gitOk = Boolean(git.isGit && git.canRevert);
+    const canGit = new Set(git.files.map((f) => f.path)), noGit = new Set(git.conflicts.filter((c) => !/快照不完整$/.test(c.why)).map((c) => c.path));
+    const mine = found.filter((x) => (x.big ? !x.why || (!x.noOverwrite && !canGit.has(x.rel)) : false) || (!canGit.has(x.rel) && !noGit.has(x.rel)));
+    const here = new Set(mine.map((x) => x.rel)), changed = new Set(found.map((x) => x.rel));
+    // 这里管的，加上登记过又没动的原片：Git 对它们报的冲突不算
+    const names = new Set([...here, ...[...media].filter((rel) => !changed.has(rel))]);
+    if (!mine.length && !(gitOk && git.conflicts.some((c) => names.has(c.path)))) return null;
+    const files = git.files.filter((f) => !here.has(f.path));
+    const conflicts = git.conflicts.filter((c) => !names.has(c.path));
+    if (!gitOk) { // 整体存底一份都没有：备份里也没有的文件退不了，照实列出来
+      for (const p of new Set(turns.flatMap((x) => [...x.changed]))) if (!names.has(p)) conflicts.push({ path: p, st: 'M', how: 'conflict', why: '这几轮没存上底，退不回去', noOverwrite: true });
+    }
+    return { dir, isGit: git.isGit, gitOk, mine, names, files, conflicts };
+  }
+
   async function rewindPreview(s, params) {
     const targetTurn = locateTurnForMsg(s, params);
     const removedMsgs = s.msgs.filter((m) => m.n >= targetTurn.userMsgN).length;
@@ -5298,7 +5365,15 @@ module.exports = function codeSession({
         conflicts: [],
       };
     }
-    const preview = await codeView.previewRewind(s.cwd, s, targetTurn.n, { ...gitOf(s), redact, platformName });
+    const back = await backPlan(s, targetTurn);
+    const show = (f) => ({ ...f, path: redact(f.path) });
+    const line = (x) => ({ path: x.rel, st: x.st, how: x.why ? 'conflict' : 'restore', ...(x.why && { why: x.why }), ...(x.noOverwrite && { noOverwrite: true }) });
+    const preview = back ? {
+      isGit: back.isGit,
+      canRevert: true,
+      files: [...back.mine.filter((x) => !x.why).map(line), ...back.files].map(show),
+      conflicts: [...back.mine.filter((x) => x.why).map(line), ...back.conflicts].map(show),
+    } : await codeView.previewRewind(s.cwd, s, targetTurn.n, { ...gitOf(s), redact, platformName });
     return {
       turn: targetTurn.n,
       userMsgN: targetTurn.userMsgN,
@@ -5336,18 +5411,44 @@ module.exports = function codeSession({
     }
 
     if (!isNode) {
-      if (!await codeView.isGitRepo(s.cwd, { ...gitOf(s) })) {
+      const back = await backPlan(s, targetTurn);
+      const gitOk = !back || back.gitOk;
+      if (gitOk && !await codeView.isGitRepo(s.cwd, { ...gitOf(s) })) {
         throw fault(400, '不是 git 仓库，git init 后才能撤销');
       }
+      // 大文件先换：只是改名和硬链接，不成就整个取消；后面 Git 或存盘不成也换回去
+      let big = null;
+      const bigKept = [];
+      if (back) {
+        const items = [];
+        for (const x of back.mine) {
+          if (!x.why || (!x.noOverwrite && cleanOverwrite.includes(x.rel))) items.push(x);
+          else bigKept.push({ path: x.rel, why: x.why });
+        }
+        if (!gitOk) bigKept.push(...back.conflicts.map((c) => ({ path: c.path, why: c.why })));
+        if (items.length) {
+          const r = await snapBig.applyBack({ dir: back.dir, session: s.id, items })
+            .catch((e) => { throw fault(500, '大文件没能退回，对话和文件都没动：' + (e?.message || '换文件失败')); });
+          bigKept.push(...r.kept);
+          if (r.rec.files.length) big = r.rec;
+        }
+      }
+      const cancelBig = async (err) => {
+        if (!big) return;
+        const left = await snapBig.cancelBack({ root: s.cwd, rec: big, session: s.id });
+        if (left.length && err) err.message = (err.message || '撤回失败') + `；${left.length} 个大文件没能换回去：${left.slice(0, 3).join('、')}，换下来的在 ${big.dir}`;
+        big = null;
+      };
       let execRes;
       try {
-        execRes = await codeView.executeRewind(s.cwd, s, targetTurn.n, {
+        execRes = gitOk ? await codeView.executeRewind(s.cwd, s, targetTurn.n, {
           sessionId: s.id,
-          overwrite: cleanOverwrite,
+          overwrite: back ? cleanOverwrite.filter((p) => !back.names.has(p)) : cleanOverwrite,
           ...gitOf(s),
           platformName,
-        });
+        }) : { files: [], kept: [], undoCommit: '', tempTag: '', after: {}, before: {}, realCwd: fs.realpathSync.native(s.cwd) };
       } catch (err) {
+        await cancelBig(err);
         if (err?.rollback && err.rollback.ok === false && Array.isArray(err.unrolledFiles) && err.unrolledFiles.length && err.undoCommit) {
           const after = Object.create(null);
           const before = Object.create(null);
@@ -5392,16 +5493,18 @@ module.exports = function codeSession({
       }
 
       const writtenFiles = execRes.files || [];
-      const newUndo = writtenFiles.length
+      const newUndo = writtenFiles.length || big
         ? buildUndoRecord(s, {
-          commit: execRes.undoCommit,
+          commit: writtenFiles.length ? execRes.undoCommit : '',
           files: writtenFiles.map((f) => f.path),
           after: execRes.after,
           before: execRes.before,
           realCwd: execRes.realCwd,
-          tempTag: execRes.tempTag,
+          tempTag: writtenFiles.length ? execRes.tempTag : '',
+          big,
         })
         : null;
+      const oldBig = newUndo && s.undo?.big;
       const prevSnap = snapshotSessionRewindFields(s);
       const removedTurnNums = applyTruncationToSession(s, {
         turnN: targetTurn.n,
@@ -5413,6 +5516,7 @@ module.exports = function codeSession({
         await saveSessionAsync(s);
       } catch (saveErr) {
         restoreSessionRewindFields(s, prevSnap);
+        await cancelBig(saveErr);
         if (writtenFiles.length) {
           const rb = await codeView.rollbackRewindFiles(s.cwd, execRes.undoCommit, writtenFiles, { ...gitOf(s), platformName });
           if (rb.rollback.ok) {
@@ -5453,16 +5557,17 @@ module.exports = function codeSession({
         throw saveErr;
       }
 
+      if (oldBig) await snapBig.dropUndo({ rec: oldBig, session: s.id }).catch(() => { /* 删不掉只占空间 */ });
       let refWarning = null;
-      if (newUndo && execRes.tempTag) {
+      if (writtenFiles.length && execRes.tempTag) {
         refWarning = await promoteUndoRefSafely(s, execRes.tempTag, execRes.undoCommit);
       } else if (execRes.tempTag) {
         await codeView.discardTempRef(s.cwd, s.id, execRes.tempTag, execRes.undoCommit, { ...gitOf(s) });
       }
       await codeView.cleanupTurnRefs(s.cwd, s.id, removedTurnNums, { ...gitOf(s) }).catch(() => { /* 引用可能已不存在 */ });
       return {
-        restoredFiles: writtenFiles.map((f) => ({ path: f.path, action: f.action })),
-        kept: execRes.kept || [],
+        restoredFiles: [...(big?.files || []).map((f) => ({ path: f.rel, action: f.after ? 'restored' : 'deleted' })), ...writtenFiles.map((f) => ({ path: f.path, action: f.action }))],
+        kept: [...bigKept, ...(execRes.kept || []).filter((k) => !back?.names.has(k.path))],
         undoView: publicUndo(newUndo),
         refWarning,
       };
@@ -5817,19 +5922,28 @@ module.exports = function codeSession({
       const lock = { locking: true, kind: 'rewind-undo' };
       runs.set(s.id, lock);
       try {
-        let res;
+        let res, aside = '', left = [];
         if (isNode) {
           const raw = await nodeAct(s, 'rewind-undo', { undo: undoRecord }, { flag: 'codeSafeRewind2' });
           const valid = validateUndoReply(raw, undoRecord);
           if (!valid) throw fault(502, '节点找回回包异常，保留存底以便重试');
           res = valid;
         } else {
-          res = await codeView.undoRewind(s.cwd, undoRecord, { sessionId: s.id, ...gitOf(s), platformName });
+          res = undoRecord.files.length ? await codeView.undoRewind(s.cwd, undoRecord, { sessionId: s.id, ...gitOf(s), platformName }) : { files: [], kept: [] };
+          if (bigUndoCount(undoRecord)) {
+            const big = await snapBig.undoBack({ root: s.cwd, rec: undoRecord.big, session: s.id });
+            res = { files: [...res.files, ...big.files], kept: [...res.kept, ...big.kept] };
+            if (big.aside) aside = big.aside;
+            left = big.left;
+          }
         }
         const tempTagToClean = undoRecord.refPending?.tempTag || undoRecord.refTag || '';
         const commitToClean = undoRecord.commit;
         const prevSnap = snapshotSessionRewindFields(s);
         delete s.undo;
+        // 有大文件没换成（多半正被播放器占着）：Git 那部分已经找回，只给没换成的留着记录，关掉程序后还能再点
+        if (left.length) s.undo = buildUndoRecord(s, { commit: '', files: [], after: {}, before: {}, realCwd: undoRecord.realCwd, big: { ...undoRecord.big, files: left }, at: undoRecord.at });
+        if (aside) pushMsg(s, 'sys', `找回时换下来的原片没有删，放在 ${aside}，确认不要了可以自己删掉。`);
         bumpUpd(s);
         try {
           await saveSessionAsync(s);
@@ -5846,7 +5960,7 @@ module.exports = function codeSession({
           if (tempTagToClean && tempTagToClean !== 'undo') {
             await nodeAct(s, 'rewind-ref-discard', { tag: tempTagToClean, commit: commitToClean }, { flag: 'codeSafeRewind2' }).catch(() => { /* 临时引用已清理 */ });
           }
-        } else {
+        } else if (commitToClean) {
           await codeView.discardTempRef(s.cwd, s.id, 'undo', commitToClean, { ...gitOf(s) }).catch(() => { /* 存底引用已清理 */ });
           if (tempTagToClean && tempTagToClean !== 'undo') {
             await codeView.discardTempRef(s.cwd, s.id, tempTagToClean, commitToClean, { ...gitOf(s) }).catch(() => { /* 临时引用已清理 */ });
@@ -6354,7 +6468,8 @@ module.exports = function codeSession({
       // 设置页：外置存底列表（文件夹、大小、最后使用、几个会话在用）、手动删、改存放位置（F / J1；界面另做）
       if (p === '/flow/code/snap-stores' && (M === 'GET' || M === 'POST')) {
         if (phone) throw fault(403, '只能在电脑上管理存底');
-        const usedBy = (id) => [...sessions.values()].filter((x) => snapStore.isExt(x?.store) && x.store.id === id);
+        // 分叉 / 单跳副本没有自己的存底，但靠它才能用（A6）
+        const usedBy = (id) => [...sessions.values()].filter((x) => [x?.store, x?.forkOf?.store].some((st) => snapStore.isExt(st) && st.id === id));
         if (M === 'GET') {
           const stores = await snapStore.list({ dataDir: CONF_DIR });
           return [200, { root: snapStore.getRoot(CONF_DIR), defaultRoot: '<盘>:\\' + snapStore.DIR_NAME, stores: stores.map((x) => ({ ...x, sessions: usedBy(x.id).length })) }];
@@ -6362,6 +6477,8 @@ module.exports = function codeSession({
         const b = await body0();
         if (b?.action === 'remove') {
           if (usedBy(String(b.id)).some((x) => x.running || runs.has(x.id))) throw fault(409, '有会话正在用这个存底回复，等它结束再删');
+          const copies = snapStore.liveWorktrees(String(b.id || ''), { dataDir: CONF_DIR });
+          if (copies) throw fault(409, `还有 ${copies} 个分叉副本靠这份存底，删了副本就用不了：先把那些分叉会话带回或删掉`);
           await snapStore.remove(String(b.id || ''), { dataDir: CONF_DIR, bin: gitBin });
           return [200, { ok: true }];
         }
@@ -7115,6 +7232,9 @@ module.exports = function codeSession({
             }
             removeSessionImages(s.id);
             if (!isNodeSession(s)) {
+              // 撤销用的单文件备份跟着删；大文件的硬链接可能别的会话还在用，留给下次开跑时按有没有人用来清
+              const bigDirs = new Set([...(s.turns || []).map((t) => t.bigDir), await bigDirFor(s).catch(() => '')].filter(Boolean));
+              for (const dir of bigDirs) await snapBig.dropSession({ dir, session: s.id }).catch(() => { /* 删不掉只占空间 */ });
               await codeView.cleanupSessionRefs(s.forkOf?.cwd || s.cwd, s.id, { ...originGit(s) }).catch(() => { /* 目录可能不存在 */ });
               releaseStore(s);
             } else if (s.baseCommit && nodeFlag(s, 'codeSnapshot')) {

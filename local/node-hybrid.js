@@ -39,9 +39,12 @@ async function bigFiles(root, { signal, deadline } = {}) {
 const isHybrid = w => pm.kindOf(w) === 'video' || w.bytes > HYBRID_BYTES;
 // 没存过底的文件夹走一趟：项目地图的判断、大文件清单、存底前的数文件一起出（同一次开聊只走一遍）
 // 遍历上限放到存底上限的两倍（30 万个文件 + 目录），真正卡住的是 30 秒的截止时间
+const SCAN_LIMIT = Math.max(SCAN_CAP, pm.SNAP_FILES * 2);
 function walkOnce(root, { signal, deadline = Date.now() + WALK_MS } = {}) {
-  return pm.walkFolder(root, { signal, deadline, cap: Math.max(SCAN_CAP, pm.SNAP_FILES * 2), scan: true, big: BIG_SPEC, decide: w => isHybrid(w) ? 'big' : 'scan' });
+  return pm.walkFolder(root, { signal, deadline, cap: SCAN_LIMIT, scan: true, big: BIG_SPEC, decide: w => isHybrid(w) ? 'big' : 'scan' });
 }
+
+const tooMany = (root, w) => `「${path.basename(root)}」文件太多（${w.timedOut ? WALK_MS / 1000 + ' 秒没数完' : '超过 ' + SCAN_LIMIT / 1e4 + ' 万项'}），给小文件存底会很慢：请把素材分到几个子文件夹，在子文件夹里开聊`;
 
 // 这一单该不该走混合存底：回环建过混合存底的直接认；还没存底的，按项目地图的判断（以音视频为主）。
 // share 给了就把这一趟的结果放进 share.walk，后面列大文件、node-work 存底前数文件直接用，不再走一遍
@@ -72,7 +75,7 @@ async function refreshBig(root, { git, signal, gitDir } = {}) {
   }
   signal?.throwIfAborted();
   const fresh = [];
-  const names = String(out).split('\0').filter(Boolean).slice(0, SCAN_CAP);
+  const names = String(out).split('\0').filter(Boolean); // 不能截断：没看到的原片会整个存进 Git
   for (let i = 0; i < names.length; i++) {
     if (i % 500 === 499) { await new Promise(resolve => setImmediate(resolve)); signal?.throwIfAborted(); }
     const rel = names[i], name = rel.slice(rel.lastIndexOf('/') + 1);
@@ -130,7 +133,7 @@ async function prepareIn(root, { log, git, gitBinary, signal, share, onProgress,
     if (!await detect(root, { signal, share, deadline })) return null;
     const w = share.walk;
     // 大文件没数全就存底，漏掉的原片会整个进 Git：宁可不存
-    if (w.timedOut) throw Error(`「${path.basename(root)}」文件太多（${WALK_MS / 1000} 秒没数完），给小文件存底会很慢：请把素材分到几个子文件夹，在子文件夹里开聊或派单`);
+    if (w.timedOut || w.full) throw Error(tooMany(root, w) + '或派单');
     big = w.big;
     signal?.throwIfAborted();
     try { gitBinary(); } catch { throw Error('处理视频文件夹需要本机装 Git：回环用它给脚本、字幕这些小文件存底，不满意能恢复原样。装好 Git（git-scm.com）后再派'); }
@@ -173,7 +176,7 @@ async function prepareExt(root, { log, gitBinary, signal, share, onProgress, ext
   } else {
     if (!await detect(root, { signal, share, deadline })) return null;
     const w = share.walk;
-    if (w.timedOut) throw Error(`「${path.basename(root)}」文件太多（${WALK_MS / 1000} 秒没数完），给小文件存底会很慢：请把素材分到几个子文件夹，在子文件夹里开聊`);
+    if (w.timedOut || w.full) throw Error(tooMany(root, w));
     big = w.big;
     signal?.throwIfAborted();
     const why = await snapStore.checkSpace(store, 0); // 只存小文件，大文件硬链接不占空间：只看那块盘留够余量

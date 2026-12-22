@@ -1433,7 +1433,7 @@ function loadBaseCodeView() {
 }
 
 // 本机会话控制面（带假 Claude 和可注入的会话存盘失败）
-function makeLocalCs(t, bodyJs, files = { 'a.txt': 'a0\n', 'b.txt': 'b0\n' }) {
+function makeLocalCs(t, bodyJs, files = { 'a.txt': 'a0\n', 'b.txt': 'b0\n' }, more = {}) {
   const root = mkTemp(t, 'vpsc-fix-');
   const home = path.join(root, 'home');
   const conf = path.join(root, 'conf');
@@ -1454,6 +1454,7 @@ function makeLocalCs(t, bodyJs, files = { 'a.txt': 'a0\n', 'b.txt': 'b0\n' }) {
       }
       return fsp.rename(src, dst);
     },
+    ...more,
   };
   const cs = createCodeSession(opts);
   t.after(() => cs.close());
@@ -2001,4 +2002,140 @@ test('修补 11：revertTurn 与基线逐字段真对照（同一批真实 git �
     assert.deepStrictEqual(readAll(repoCur), readAll(repoBase), name + '：撤销后磁盘内容一致');
     assert.deepStrictEqual(sc.session.turns.map((x) => x.revertedFiles), sb.session.turns.map((x) => x.revertedFiles), name + '：会话上记的已撤销文件一致');
   }
+});
+
+const VIDEO_BODY = `
+const at = (f) => path.join(process.cwd(), f);
+if (p.includes('第一轮')) { fs.writeFileSync(at('a.txt'), 'a1\\n'); fs.rmSync(at('原片.mp4')); fs.writeFileSync(at('t.tmp'), '剪辑过的'); fs.renameSync(at('t.tmp'), at('片头.mov')); }
+if (p.includes('只动原片')) fs.rmSync(at('原片.mp4'));
+if (p.includes('做个成片')) { fs.writeFileSync(at('a.txt'), 'a1\\n'); fs.writeFileSync(at('成片.mp4'), 'MADE'); }
+`;
+function videoCs(t) {
+  const L = makeLocalCs(t, VIDEO_BODY, undefined, { autoBase: true, ensureBase: async () => {} });
+  fs.writeFileSync(path.join(L.repo, '.git', require('../../local/node-hybrid.js').MARK), 'v1');
+  fs.writeFileSync(path.join(L.repo, '原片.mp4'), 'ORIGINAL');
+  fs.writeFileSync(path.join(L.repo, '片头.mov'), 'HEAD-ORIGINAL');
+  const has = (f) => fs.existsSync(path.join(L.repo, f)), text = (f) => fs.readFileSync(path.join(L.repo, f), 'utf8');
+  const run = async (q, n, id) => {
+    const [c, s] = await L.post('/flow/code/session', { action: 'send', executor: 'claude', text: q, ...(id ? { id } : { cwd: L.repo }) });
+    assert.equal(c, 200, s.error);
+    return waitIdle(L.get, s.id, n);
+  };
+  return { ...L, has, text, run };
+}
+
+test('R1222-F1：视频文件夹「回到这里」把删掉、换掉的原片一起退回；再聊一轮也不丢；能找回', async (t) => {
+  const L = videoCs(t);
+  const d = await L.run('第一轮', 1);
+  assert.equal(L.has('原片.mp4'), false);
+  const [pc, pv] = await L.get('/flow/code/rewind-preview', { id: d.id, turn: '1' });
+  assert.equal(pc, 200, pv.error);
+  assert.deepEqual(pv.files.map((f) => [f.st, f.path]).sort(), [['A', '原片.mp4'], ['M', 'a.txt'], ['M', '片头.mov']]);
+  assert.deepEqual(pv.conflicts, []);
+
+  // 会话没存上：原片和小文件都换回撤回前的样子
+  L.ctl.failSave = 99; // 上一轮迟到的后台存盘也会用掉次数，这段时间一律存不上
+  const [fc] = await L.post('/flow/code/revert', { action: 'rewind', id: d.id, turn: 1, revertFiles: true });
+  L.ctl.failSave = 0;
+  assert.equal(fc, 500);
+  assert.deepEqual([L.has('原片.mp4'), L.text('片头.mov'), L.text('a.txt')], [false, '剪辑过的', 'a1\n']);
+
+  const [rc, r] = await L.post('/flow/code/revert', { action: 'rewind', id: d.id, turn: 1, revertFiles: true });
+  assert.equal(rc, 200, r.error);
+  assert.deepEqual([L.text('原片.mp4'), L.text('片头.mov'), L.text('a.txt')], ['ORIGINAL', 'HEAD-ORIGINAL', 'a0\n']);
+  assert.deepEqual([r.kept, r.restoredFiles.length, r.undo.files], [[], 3, 3]);
+
+  await L.run('随便聊聊', 1, d.id); // 轮号重用，会清掉同号备份
+  assert.equal(L.text('原片.mp4'), 'ORIGINAL');
+  const [uc, u] = await L.post('/flow/code/revert', { action: 'rewind-undo', id: d.id });
+  assert.equal(uc, 200, u.error);
+  assert.deepEqual([L.text('原片.mp4'), L.text('片头.mov'), L.text('a.txt')], ['ORIGINAL', '剪辑过的', 'a1\n'], '原片不再删一次');
+  assert.deepEqual(u.kept.map((k) => k.path), ['原片.mp4']);
+  assert.ok(u.session.msgs.some((m) => m.role === 'sys' && /换下来的原片没有删/.test(m.text)));
+});
+
+test('R1222-F1：只动了原片、没动小文件也能退回和找回；后来又放了同名文件的默认不动，勾了强行退回才换', async (t) => {
+  const L = videoCs(t);
+  const d = await L.run('只动原片', 1);
+  fs.writeFileSync(path.join(L.repo, '原片.mp4'), '用户放的');
+  const [, pv] = await L.get('/flow/code/rewind-preview', { id: d.id, turn: '1' });
+  assert.deepEqual(pv.files, []);
+  assert.deepEqual(pv.conflicts.map((c) => [c.path, c.why, c.noOverwrite]), [['原片.mp4', '这一轮之后被别处改过', undefined]]);
+  const [rc, r] = await L.post('/flow/code/revert', { action: 'rewind', id: d.id, turn: 1, revertFiles: true, overwrite: ['原片.mp4'] });
+  assert.equal(rc, 200, r.error);
+  assert.equal(L.text('原片.mp4'), 'ORIGINAL');
+  assert.equal(r.undo.files, 1);
+  assert.equal(L.diskSession(d.id).undo.commit, '');
+  const [uc, u] = await L.post('/flow/code/revert', { action: 'rewind-undo', id: d.id });
+  assert.equal(uc, 200, u.error);
+  assert.equal(L.text('原片.mp4'), '用户放的');
+  assert.equal(u.session.undo, undefined);
+});
+
+test('R1222-F1：这几轮整体存底都没存上，只靠备份也能退回；没留原样的文件照实列出来、不动', async (t) => {
+  const L = videoCs(t);
+  const d = await L.run('第一轮', 1);
+  // 换一份配置目录再开：旧实例关掉后还会补存一次盘，会盖掉这里改的
+  const conf = path.join(L.root, 'conf2');
+  await L.cs.close();
+  fs.cpSync(L.conf, conf, { recursive: true });
+  const file = path.join(conf, 'flow', 'code-sessions', d.id + '.json'), raw = JSON.parse(fs.readFileSync(file, 'utf8'));
+  raw.baseCommit = null;
+  for (const x of raw.turns) { delete x.startCommit; delete x.endCommit; x.changedFiles = [{ path: 'a.txt', st: 'M' }]; }
+  fs.writeFileSync(file, JSON.stringify(raw));
+  const cs = createCodeSession({ ...L.opts, CONF_DIR: conf });
+  t.after(() => cs.close());
+  const call = (p, m, q, b) => cs.handle(p, m, new URLSearchParams(q), async () => b, 'console');
+  const [pc, pv] = await call('/flow/code/rewind-preview', 'GET', { id: d.id, turn: '1' });
+  assert.equal(pc, 200, pv.error);
+  assert.equal(pv.canRevert, true);
+  assert.deepEqual(pv.files.map((f) => f.path).sort(), ['原片.mp4', '片头.mov'].sort());
+  assert.deepEqual(pv.conflicts.map((c) => [c.path, c.noOverwrite]), [['a.txt', true]]);
+  const [rc, r] = await call('/flow/code/revert', 'POST', {}, { action: 'rewind', id: d.id, turn: 1, revertFiles: true });
+  assert.equal(rc, 200, r.error);
+  assert.deepEqual([L.text('原片.mp4'), L.text('片头.mov'), L.text('a.txt')], ['ORIGINAL', 'HEAD-ORIGINAL', 'a1\n']);
+  assert.deepEqual(r.kept.map((k) => k.path), ['a.txt']);
+  const [uc, u] = await call('/flow/code/revert', 'POST', {}, { action: 'rewind-undo', id: d.id });
+  assert.equal(uc, 200, u.error);
+  assert.equal(L.text('片头.mov'), '剪辑过的');
+});
+
+test('R1222-F4：新加的原片开跑前先排除，不进起始快照，也不报成这一轮删的', async (t) => {
+  const L = videoCs(t);
+  const git = (...a) => cp.execFileSync('git', ['-c', 'core.quotepath=false', ...a], { cwd: L.repo, encoding: 'utf8' });
+  const tree = (c) => git('ls-tree', '-r', '--name-only', c).split('\n').filter(Boolean);
+  const d = await L.run('做个成片', 1);
+  fs.writeFileSync(path.join(L.repo, '新素材.mp4'), 'NEW');
+  await L.run('随便聊聊', 2, d.id);
+  const [one, two] = L.diskSession(d.id).turns;
+  assert.deepEqual([tree(one.startCommit), tree(two.startCommit)], [['a.txt', 'b.txt'], ['a.txt', 'b.txt']], '原片不进起始快照');
+  assert.deepEqual(one.changedFiles.map((x) => [x.st, x.path]), [['M', 'a.txt'], ['A', '成片.mp4']], '没动过的原片不报成被删');
+  assert.deepEqual(two.changedFiles, []);
+  const [, pv] = await L.get('/flow/code/rewind-preview', { id: d.id, turn: '1' });
+  assert.deepEqual(pv.files.map((x) => x.path), ['a.txt']);
+  assert.deepEqual(pv.conflicts.map((x) => [x.path, x.noOverwrite]).sort(), [['成片.mp4', true], ['新素材.mp4', true]], '新出现的视频只列出来，不自动删');
+  const [rc, r] = await L.post('/flow/code/revert', { action: 'rewind', id: d.id, turn: 1, revertFiles: true });
+  assert.equal(rc, 200, r.error);
+  assert.deepEqual([L.text('a.txt'), L.text('原片.mp4'), L.text('成片.mp4'), L.text('新素材.mp4')], ['a0\n', 'ORIGINAL', 'MADE', 'NEW']);
+});
+
+test('R1222-F1 复审：找回时原片正被占用，小文件照常找回，没换成的留着入口，放开后再点一次就回来', async (t) => {
+  const L = videoCs(t);
+  const d = await L.run('第一轮', 1);
+  const [rc, r] = await L.post('/flow/code/revert', { action: 'rewind', id: d.id, turn: 1, revertFiles: true });
+  assert.equal(rc, 200, r.error);
+  const target = path.join(L.repo, '片头.mov'), real = fsp.rename;
+  fsp.rename = async (a, b) => { if (path.resolve(String(a)) === path.resolve(target)) throw Object.assign(new Error('EBUSY'), { code: 'EBUSY' }); return real(a, b); };
+  t.after(() => { fsp.rename = real; });
+  const [uc, u] = await L.post('/flow/code/revert', { action: 'rewind-undo', id: d.id });
+  fsp.rename = real;
+  assert.equal(uc, 200, u.error);
+  assert.deepEqual([L.text('a.txt'), L.text('片头.mov')], ['a1\n', 'HEAD-ORIGINAL']);
+  assert.match(u.kept.find((k) => k.path === '片头.mov').why, /正被别的程序占用/);
+  assert.equal(u.session.undo.files, 1);
+  assert.deepEqual(L.diskSession(d.id).undo.big.files.map((x) => x.rel), ['片头.mov']);
+  const [u2c, u2] = await L.post('/flow/code/revert', { action: 'rewind-undo', id: d.id });
+  assert.equal(u2c, 200, u2.error);
+  assert.equal(L.text('片头.mov'), '剪辑过的');
+  assert.equal(u2.session.undo, undefined);
 });

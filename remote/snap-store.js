@@ -209,6 +209,34 @@ function runner(store, { bin = 'git', signal, timeout = 120000 } = {}) {
   });
 }
 
+// ---------------------------------------------------------------- 整个文件夹加进索引
+// 有一个东西加不进去，git add -A 就整批失败，会话从此发不出消息（A4）。只有这两种跳过并告诉用户：
+//   还没提交过的子仓库（cargo new 之类顺手 git init 的）、Windows 保留名（命令写错留下的 nul）。
+// 别的（文件被占用、没权限）照旧报错：悄悄漏掉的话，撤销会拿旧内容盖掉它。
+const DEVICE_NAME = /^(?:nul|con|prn|aux|com\d|lpt\d)(?:\..*)?$/i;
+function unaddable(text, root) {
+  const names = [...String(text).matchAll(/^error: (?:unable to index file )?'(.+?)\/?'(?: does not have a commit checked out)?\s*$/gm)].map((m) => m[1]);
+  const list = [...new Set(names)];
+  const ok = (rel) => (process.platform === 'win32' && DEVICE_NAME.test(path.posix.basename(rel))) ||
+    fs.existsSync(path.join(root, ...rel.split('/'), '.git'));
+  return list.length && list.every(ok) ? list : null;
+}
+/** args：git add 的参数；failed：刚用同样参数跑过、已经失败的那个错误（不再白跑一遍）。返回跳过了哪些（通常是空的） */
+async function addAll(run, root, args = ['add', '-A'], failed = null) {
+  const textOf = (e) => [e?.detail, e?.stderr, e?.message].filter(Boolean).join('\n');
+  try { if (failed) throw failed; await run(args); return []; } catch (e) {
+    if (!unaddable(textOf(e), root)) throw e;
+    const i = args.indexOf('add') + 1;
+    try { await run([...args.slice(0, i), '--ignore-errors', ...args.slice(i)]); return []; }
+    catch (e2) {
+      const skipped = unaddable(textOf(e2), root); // 这一遍列全了：有一个不该跳的就按失败算
+      if (!skipped || /^fatal:/m.test(textOf(e2))) throw e;
+      return skipped;
+    }
+  }
+}
+const skippedNote = (list) => `这些没有存进存底，撤销和恢复管不到：${list.slice(0, 5).join('、')}${list.length > 5 ? ` 等 ${list.length} 个` : ''}（还没提交过的 Git 子项目，或系统保留的文件名）`;
+
 // ---------------------------------------------------------------- 空间（J1）
 // 那块盘剩余 ≥ 估算 × 2 + 10 GB，且存完后剩余不低于 10%。不够返回原因，够返回 ''
 async function checkSpace(store, estimate, { statfs = fsp.statfs } = {}) {
@@ -267,7 +295,7 @@ async function create(store, { run, bin, signal, files = 0, bytes = 0, big = [],
     signal?.throwIfAborted();
     if (build) { await build(g); writeMeta(store, { building: false }); } // 分批存底自己提交（snap-build.buildFirst）
     else {
-      await g(['add', '-A']);
+      await addAll(g, store.workTree);
       signal?.throwIfAborted();
       await g([...NO_GC, '-c', 'user.name=回环', '-c', 'user.email=loop@localhost', '-c', 'commit.gpgsign=false', 'commit', '-q', '--allow-empty', '--no-verify', '-m', '回环：第一次在这个文件夹里干活前的存底']);
     }
@@ -415,6 +443,19 @@ async function remove(id, { dataDir, bin } = {}) {
 function hasWorktrees(dir) {
   try { return fs.readdirSync(path.join(dir, 'git', 'worktrees')).length > 0; } catch { return false; }
 }
+/** 还在用这份存底的分叉 / 单跳副本有几个（副本文件夹已经没了的不算） */
+function liveWorktrees(id, { dataDir } = {}) {
+  const it = readRegistry(dataDir).stores[id], root = it?.dir && path.join(it.dir, 'git', 'worktrees');
+  try {
+    return fs.readdirSync(root).filter((n) => {
+      try { return fs.existsSync(fs.readFileSync(path.join(root, n, 'gitdir'), 'utf8').trim()); } catch { return false; }
+    }).length;
+  } catch { return 0; }
+}
+/** 存底真的删了（自动清理或手动删）：仓库不在、登记也没了。只是盘没接上的，登记还在，不算 */
+function isGone(store, { dataDir } = {}) {
+  return isExt(store) && !fs.existsSync(store.gitDir) && !readRegistry(dataDir).stores[store.id];
+}
 async function prune({ dataDir, now = Date.now(), keep = () => false, bin } = {}) {
   const removed = [];
   for (const [id, it] of Object.entries(readRegistry(dataDir).stores)) {
@@ -436,7 +477,7 @@ async function prune({ dataDir, now = Date.now(), keep = () => false, bin } = {}
 }
 
 module.exports = {
-  resolve, find, brief, gitOpts, isExt, idOf, create, adopt, note, touch, checkSpace, runner,
+  addAll, skippedNote, liveWorktrees, isGone, resolve, find, brief, gitOpts, isExt, idOf, create, adopt, note, touch, checkSpace, runner,
   fsmonitorOk, enableFsmonitor, used, stopDaemon, stopAllSync, list, remove, prune, getRoot, setRoot, readMeta,
   DIR_NAME, FSMON_MIN_FILES, FSMON_IDLE_MS, _daemons,
 };

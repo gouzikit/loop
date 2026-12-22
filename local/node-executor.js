@@ -11,8 +11,8 @@ const { parseLine, answer } = require('../remote/node-output.js');
 const actMod = require('../remote/exec-act.js');
 const { claudeSettings } = require('./node-claude-permission.js');
 const { cleanEnv, hasSlotProxy, executorProxy, boxUpstream, proxyEnv, proxyName } = require('./node-config.js');
-const { openExit, openOrBlock } = require('./exit-bridge.js');
-const { assertProxyReady } = require('./slot-proxy.js');
+const { openExit, openOrBlock, cliUrl } = require('./exit-bridge.js');
+const { assertProxyReady, assertNoSettingsProxy } = require('./slot-proxy.js');
 
 async function run(bin, args, opts = {}, { boxCommand, limits = platform, launch = spawnRun } = {}) {
   const { box } = opts;
@@ -341,10 +341,14 @@ async function execute({ spec, project, cwd, dir, config, prompt, state, emit, s
     box = { ...box, upstream };
   } else {
     const slotProxy = hasSlotProxy(config, spec.executor, spec.accountSlot);
-    if (slotProxy) await assertProxyReady(slotProxy, { slot: spec.accountSlot || 'default' });
+    if (slotProxy) {
+      // 派单带 --setting-sources user：只读账号目录的设置，不读项目里的
+      assertNoSettingsProxy(spec.executor, spec.accountSlot, slotProxy, { configDir: env.CLAUDE_CONFIG_DIR });
+      await assertProxyReady(slotProxy, { slot: spec.accountSlot || 'default' });
+    }
     if (box) box = { ...box, includeProxy: true };
     for (const k of Object.keys(env)) if (proxyName.test(k)) delete env[k];
-    Object.assign(env, proxyEnv(executorProxy(config, spec.executor, spec.accountSlot), proxySource, gateway));
+    Object.assign(env, proxyEnv(await cliUrl(executorProxy(config, spec.executor, spec.accountSlot)), proxySource, gateway));
   }
   let lastSign = now(), pid = 0, cpuPrev = null, busy = null, sampling = false, progress = null;
   const touch = () => { lastSign = now(); cpuPrev = null; busy = null; activity?.(); };

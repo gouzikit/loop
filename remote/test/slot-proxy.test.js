@@ -14,6 +14,7 @@ const nodeConsole = require('../../local/node-console.js');
 const nodeExecutor = require('../../local/node-executor.js');
 const accountCli = require('../platform/account-cli.js');
 const claudeQuota = require('../claude-quota.js');
+const { holdProfile } = require('./fixtures/browser-lock.js');
 
 function tmpDir(t) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'vpsc-slotproxy-'));
@@ -168,6 +169,14 @@ test('testProxyTcp and assertProxyReady enforce Fail-Closed reachability', async
   );
 });
 
+test('本机进程卡住超过探测时限，端口其实通着：不误报未就绪', async (t) => {
+  const { port } = await freePortServer(t);
+  const probe = slotProxy.testProxyTcp(`http://127.0.0.1:${port}`, 50);
+  await new Promise((r) => setImmediate(r)); // 连接已发出
+  Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 200);
+  assert.equal((await probe).ok, true);
+});
+
 test('ensureIsolatedBrowserProfile hardens DoH and WebRTC without clobbering existing prefs', (t) => {
   const dir = tmpDir(t);
   const preDir = path.join(dir, 'browser-profiles', 'claude-2', 'Default');
@@ -200,17 +209,13 @@ test('ensureIsolatedBrowserProfile hardens DoH and WebRTC without clobbering exi
   assert.throws(() => slotProxy.ensureIsolatedBrowserProfile(dir, 'claude', '../evil'), /名称无效/);
 });
 
-test('launchIsolatedBrowser binds proxy args, rejects auth URL, and enforces Fail-Closed', async (t) => {
+test('launchIsolatedBrowser binds proxy args and enforces Fail-Closed', async (t) => {
   const dir = tmpDir(t);
   const fakeChrome = path.join(dir, 'chrome.exe');
   fs.writeFileSync(fakeChrome, '');
   const { port: openPort } = await freePortServer(t);
   const closedPort = await unusedPort();
 
-  await assert.rejects(
-    () => slotProxy.launchIsolatedBrowser({ dataDir: dir, tool: 'claude', slot: '2', proxyUrl: 'http://u:p@1.2.3.4:8080', chromeExe: fakeChrome }),
-    /不支持直接带账密/
-  );
   await assert.rejects(
     () => slotProxy.launchIsolatedBrowser({ dataDir: dir, tool: 'claude', slot: '2', proxyUrl: `http://127.0.0.1:${closedPort}`, chromeExe: fakeChrome }),
     /未就绪/
@@ -235,6 +240,75 @@ test('launchIsolatedBrowser binds proxy args, rejects auth URL, and enforces Fai
   assert.ok(launched.args.includes(`--proxy-server=http://127.0.0.1:${openPort}`));
   assert.ok(launched.args.includes('--host-resolver-rules=MAP * ~NOTFOUND , EXCLUDE 127.0.0.1, EXCLUDE localhost'));
   assert.ok(launched.args.includes('https://claude.ai'));
+});
+
+test('向导：第 5 条起避开白名单专线的端口；https 代理带上 TLS', () => {
+  const text = ['https://u:p@203.0.113.1:443', ...[2, 3, 4, 5].map((n) => `http://u:p@203.0.113.${n}:80`)].join('\n');
+  assert.deepEqual(slotProxy.generateClashScript({ text }).mappings.map((m) => m.localPort), [7898, 7901, 7902, 7903, 7905]);
+  const custom = slotProxy.generateClashScript({ text, whitelist: { localPort: 7902, rawPort: 7905, hop1: { server: 'a' }, hop2: { server: 'b' } } });
+  assert.deepEqual(custom.mappings.slice(0, 5).map((m) => m.localPort), [7898, 7901, 7903, 7906, 7907]);
+  const sandbox = {};
+  vm.runInNewContext(custom.script + '\nthis.__main = main;', sandbox);
+  const nodes = sandbox.__main({ proxies: [{ name: '美国01', type: 'trojan' }], 'proxy-groups': [], rules: [] }).proxies.filter((p) => /^Static-ISP/.test(p.name));
+  assert.deepEqual([...nodes.map((p) => [p.type, p.tls])].map((x) => [...x]), [['http', true], ...Array(4).fill(['http', undefined])]);
+});
+
+test('隔离窗口还开着时：出口没变可以再开，出口变了要求先关窗；关掉后照常', async (t) => {
+  const dir = tmpDir(t), chromeExe = path.join(dir, 'chrome.exe');
+  fs.writeFileSync(chromeExe, '');
+  const [a, b] = [(await freePortServer(t)).port, (await freePortServer(t)).port];
+  let n = 0;
+  const open = (proxyUrl) => slotProxy.launchIsolatedBrowser({ dataDir: dir, tool: 'claude', slot: '2', proxyUrl, chromeExe, launch: () => { n++; return { unref() {} }; } });
+  const profile = path.join(dir, 'browser-profiles', 'claude-2');
+  await open(`http://127.0.0.1:${a}`);
+  assert.equal(slotProxy.isolatedBrowserOpen(profile), false);
+  const release = holdProfile(profile);
+  assert.equal(slotProxy.isolatedBrowserOpen(profile), true);
+  await open(`http://127.0.0.1:${a}`);
+  await assert.rejects(() => open(`http://127.0.0.1:${b}`), (e) => e.status === 409 && e.message.includes(`旧出口 127.0.0.1:${a}`));
+  await assert.rejects(() => open(''), /先把那个窗口全部关掉/);
+  fs.rmSync(path.join(profile, 'loop-exit.json'));
+  await assert.rejects(() => open(`http://127.0.0.1:${a}`), /以前的出口/);
+  assert.equal(n, 2);
+  release();
+  await open(`http://127.0.0.1:${b}`);
+  assert.equal(n, 3);
+});
+
+test('账号设置文件带 BOM 照样补上隐私开关；格式坏了一个字都不改并说明', (t) => {
+  const dir = tmpDir(t), file = path.join(dir, 'settings.json');
+  fs.writeFileSync(file, '\uFEFF' + JSON.stringify({ hooks: { Stop: [] }, permissions: { allow: ['Read'] }, env: { FOO: '1' } }));
+  assert.equal(slotProxy.hardenAccountSettings(dir, 'claude'), true);
+  const got = JSON.parse(fs.readFileSync(file, 'utf8'));
+  assert.deepEqual([got.hooks, got.permissions, got.env.FOO, got.env.DISABLE_TELEMETRY], [{ Stop: [] }, { allow: ['Read'] }, '1', '1']);
+  for (const bad of ['{ "hooks": { "Stop": [] }, // 我的备注\n "env": {} }', '[]', 'null']) {
+    fs.writeFileSync(file, bad);
+    assert.throws(() => slotProxy.hardenAccountSettings(dir, 'claude'), /格式有误，没有改动它/);
+    assert.equal(fs.readFileSync(file, 'utf8'), bad);
+  }
+});
+
+test('同一个出口换个写法不会分给两个号', () => {
+  const inspect = (_tool, slot) => ({ slot, label: '', score: slot === '3' ? 9 : 0, isHighTier: slot === '3' });
+  const plan = slotProxy.planTierWhitelistAllocation({
+    executor: 'claude', inspect, whitelistProxy: 'http://127.0.0.1:7904',
+    slots: ['default', '2', '3', '4'],
+    currentSlotProxies: { default: 'http://127.0.0.1:7901', '2': 'http://localhost:7901/', '3': 'http://LOCALHOST:7904', '4': 'socks5://127.0.0.1:7904' },
+    ispPool: ['http://localhost:7901', 'http://127.0.0.1:7902', 'socks5://localhost:7902', 'http://127.0.0.1:7903'],
+  });
+  const keys = Object.values(plan.nextSlotProxies).map(slotProxy.proxyKey);
+  assert.equal(new Set(keys).size, 4);
+  assert.equal(plan.whitelistSlot, '3');
+  assert.deepEqual(plan.changes.map((c) => c.slot), ['2', '4']);
+  // 同一台住宅网关靠用户名分线路：算两个出口
+  assert.notEqual(slotProxy.proxyKey('http://a:x@gw.example:8000'), slotProxy.proxyKey('http://b:x@gw.example:8000'));
+});
+
+test('代理行写错时只说第几行，不把账号密码带进报错', () => {
+  for (const bad of ['http://user1:topsecret@203.0.113.9:99999', '203.0.113.9:abc:user1:topsecret', 'user1 topsecret', 'http://user1:topsecret%@203.0.113.9:80']) {
+    assert.throws(() => slotProxy.generateClashScript({ text: '# 备注\n203.0.113.8:80:u:p\n' + bad }),
+      (e) => /^第 3 行：/.test(e.message) && !/topsecret|user1/.test(e.message));
+  }
 });
 
 test('node-console slot-proxy actions save, redact labels, and generate Clash script', async (t) => {
@@ -458,4 +532,59 @@ test('node-console slot-proxy-sync-tier persists whitelistProxy and aligns highe
   assert.equal(applied.config.executors.claude.whitelistProxyLabel, '127.0.0.1:7904');
   assert.equal(applied.config.executors.claude.slotProxiesLabels['2'], '127.0.0.1:7904');
   assert.equal(applied.config.executors.claude.slotProxiesLabels.default, '127.0.0.1:7898');
+});
+
+test('粘贴代理：代理商常给的写法都认，账密里的特殊字符不丢；认不出的说怎么写、不带原文', async () => {
+  const one = (x) => { const { urls } = slotProxy.pastedProxy(x); assert.equal(urls.length, 1); const u = new URL(urls[0]); return [u.protocol, u.hostname, u.port, decodeURIComponent(u.username), decodeURIComponent(u.password)]; };
+  const want = ['socks5:', '1.2.3.4', '1080', 'user', 'pa'];
+  for (const x of ['socks5://user:pa@1.2.3.4:1080', 'socks5://1.2.3.4:1080:user:pa', 'socks5:1.2.3.4:1080:user:pa', 'socks://user:pa@1.2.3.4:1080', 'socket5://user:pa@1.2.3.4:1080/', ' "SOCKS5://user:pa@1.2.3.4:1080" ']) assert.deepEqual(one(x), want, x);
+  assert.equal(one('socks5h://user:pa@1.2.3.4:1080')[0], 'socks5h:');
+  assert.equal(one('socks5://user:p#a/s@s@1.2.3.4:1080')[4], 'p#a/s@s');
+  assert.equal(one('socks5://user:p%40s@1.2.3.4:1080')[4], 'p@s', '网址写法里转义过的不再转一次');
+  assert.equal(one('socks5://user:50%off@1.2.3.4:1080')[4], '50%off');
+  assert.equal(one('socks5://1.2.3.4:1080:user:p%40:s')[4], 'p%40:s', '冒号写法照原样');
+  assert.equal(one('socks5://1.2.3.4:1080:user:p#a/s@s')[4], 'p#a/s@s');
+  assert.deepEqual(slotProxy.pastedProxy('http://127.0.0.1:7901').urls, ['http://127.0.0.1:7901']);
+  assert.deepEqual(slotProxy.pastedProxy('1.2.3.4:1080:user:pa').urls, ['socks5://user:pa@1.2.3.4:1080', 'http://user:pa@1.2.3.4:1080']);
+  assert.deepEqual(slotProxy.pastedProxy('user:pa@gate.example.com:1080').urls.length, 2);
+  for (const x of ['secretword', 'ftp://user:secretword@1.2.3.4:1', 'socks4://user:secretword@1.2.3.4:1080', 'socks5://1.2.3.4:99999:user:secretword', '1.2.3.4:1080 user secretword']) {
+    assert.throws(() => slotProxy.pastedProxy(x), (e) => !e.message.includes('secretword') && /代理/.test(e.message), x);
+  }
+  const tried = [], dial = async (u) => { tried.push(new URL(u).protocol); if (u.startsWith('http:')) return { destroy() {} }; throw Error('不通'); };
+  assert.equal(await slotProxy.resolvePastedProxy('1.2.3.4:8000:user:pa', { dial }), 'http://user:pa@1.2.3.4:8000');
+  assert.deepEqual(tried.sort(), ['http:', 'socks5:']);
+  await assert.rejects(slotProxy.resolvePastedProxy('1.2.3.4:8000:user:pa', { dial: async () => { throw Error('x'); } }), /都试了，连不上/);
+  assert.equal(await slotProxy.resolvePastedProxy('socks5://1.2.3.4:1:u:p', { dial: () => assert.fail('写明类型的不用试') }), 'socks5://u:p@1.2.3.4:1');
+});
+
+test('隔离窗口：带账密的 SOCKS5 经本机转接真连到上游，账密不进浏览器参数和记录；窗口开着可以再开', async (t) => {
+  const net = require('node:net'), http = require('node:http');
+  const seen = [], dir = tmpDir(t), chromeExe = path.join(dir, 'chrome.exe');
+  fs.writeFileSync(chromeExe, '');
+  const up = net.createServer((sock) => { let st = 0; sock.on('error', () => {}); sock.on('data', (d) => {
+    if (st === 0) { st = 1; sock.write(Buffer.from([5, 2])); }
+    else if (st === 1) { st = 2; const ok = d.slice(2, 2 + d[1]).toString() === 'user' && d.slice(3 + d[1]).toString() === 'pa-ss'; sock.write(Buffer.from([1, ok ? 0 : 1])); }
+    else if (st === 2) { st = 3; seen.push(d.slice(5, 5 + d[4]).toString()); sock.write(Buffer.from([5, 0, 0, 1, 0, 0, 0, 0, 0, 0])); }
+  }); });
+  await new Promise((r) => up.listen(0, '127.0.0.1', r));
+  t.after(() => up.close());
+  const proxyUrl = `socks5://user:pa-ss@127.0.0.1:${up.address().port}`;
+  let args;
+  const open = () => slotProxy.launchIsolatedBrowser({ dataDir: dir, tool: 'claude', slot: '2', proxyUrl, chromeExe, launch: (_e, a) => { args = a; return { unref() {} }; } });
+  const r = await open();
+  const server = args.find((a) => a.startsWith('--proxy-server=')).slice(15);
+  assert.match(server, /^http:\/\/127\.0\.0\.1:\d+$/);
+  assert.ok(args.some((a) => a.startsWith('--host-resolver-rules=MAP * ~NOTFOUND')), '域名不在本机解析');
+  const profile = path.join(dir, 'browser-profiles', 'claude-2'), record = path.join(profile, 'loop-exit.json');
+  assert.ok(!(JSON.stringify([args, r]) + fs.readFileSync(record, 'utf8')).includes('pa-ss'));
+  const sock = await new Promise((resolve, reject) => http.request({ host: '127.0.0.1', port: new URL(server).port, method: 'CONNECT', path: 'claude.ai:443' }).on('connect', (res, sk) => { assert.equal(res.statusCode, 200); resolve(sk); }).on('error', reject).end());
+  sock.destroy();
+  assert.deepEqual(seen, ['claude.ai']);
+  const release = holdProfile(profile);
+  t.after(release);
+  await open();
+  assert.ok(args.includes('--proxy-server=' + server), '同一个出口再开，还走原来的转接');
+  const old = JSON.parse(fs.readFileSync(record, 'utf8'));
+  fs.writeFileSync(record, JSON.stringify({ ...old, proxy: `http://127.0.0.1:${await unusedPort()}` }));
+  await assert.rejects(open(), (e) => e.status === 409 && /上次运行时开的/.test(e.message));
 });

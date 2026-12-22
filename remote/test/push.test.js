@@ -43,6 +43,24 @@ test('手机提醒写入失败返回错误，配置原样保留，重试能完�
   if (process.platform !== 'win32') assert.equal(fs.statSync(file).mode & 0o777, 0o600);
 });
 
+test('启动时手机提醒配置被占用：读到之前不许保存，地址和密钥不会被冲掉', async t => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'push-busy-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  t.mock.method(global, 'setInterval', () => ({ unref() {} }));
+  const file = path.join(dir, 'push.json'), saved = { on: false, url: 'https://open.feishu.cn/open-apis/bot/v2/hook/abcdefgh1234', secret: 's' };
+  fs.writeFileSync(file, JSON.stringify(saved));
+  const read = fs.readFileSync;
+  const mock = t.mock.method(fs, 'readFileSync', (p, ...a) => { if (p === file) throw Object.assign(Error('占用'), { code: 'EBUSY' }); return read(p, ...a); });
+  const push = makePush({ CONF_DIR: dir });
+  const save = () => push.handle('', 'POST', {}, async () => ({ action: 'set', kinds: { Stop: true } }));
+  const [status, body] = await save();
+  assert.equal(status, 400); assert.match(body.error, /读不出来/);
+  mock.mock.restore();
+  assert.equal((await save())[0], 200);
+  const now = JSON.parse(fs.readFileSync(file));
+  assert.deepEqual([now.url, now.secret, now.kinds.Stop], [saved.url, 's', true]);
+});
+
 test('旧 Chat 事件即使带有完整回复，同批群提醒也只发送状态', async t => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'push-private-'));
   t.after(() => fs.rmSync(dir, { force: true, recursive: true }));

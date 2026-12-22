@@ -707,18 +707,75 @@ async function writeSnapshotTree(ctx, opts, startedAt) {
   }
 }
 
-// 外置存底的快照（E）：索引是存底自己的，不复制临时索引、不从头列文件。add -A 只给变了的文件算哈希
+// 外置存底的快照（E）：以存底自己的索引为底，不从头列文件。add -A 只给变了的文件算哈希
 // （存底配置开了 untrackedCache，文件多的再开 fsmonitor），然后 write-tree。原样存字节靠存底的 info/attributes。
+// 写在各自的临时索引里（A3）：两个会话同时拍、停止时 Git 还没退干净、断电留下 index.lock，都不会挡住下一次拍。
+// 拍完存底的索引没被别人换过就把这份换上去，下次接着省；换不上只是下次多算几个文件。
+const STORE_TMP = 'index.loop-snap-';
 async function writeStoreTree(ctx, opts) {
   const { gitTop, prefix, head } = ctx;
-  const git = makeGit(gitTop, opts);
-  await git(['add', '-A']);
-  opts.signal?.throwIfAborted();
-  const tree = (await git(['write-tree'])).toString('utf8').trim();
-  if (!SHA_RE.test(tree)) throw fault(500, 'Git 写入快照树失败');
-  const store = storeOfEnv(opts.env);
-  try { snapStore.touch(store); snapStore.used(store, { bin: opts.bin }); } catch { /* 只是记使用时间 */ }
-  return { tree, head, gitTop, prefix };
+  const store = storeOfEnv(opts.env), index = path.join(store.gitDir, 'index');
+  const tmp = path.join(store.gitDir, STORE_TMP + crypto.randomUUID());
+  const git = makeGit(gitTop, { ...opts, indexFile: tmp });
+  const statIndex = () => fs.statSync(index, { throwIfNoEntry: false });
+  const before = statIndex();
+  try {
+    if (before) {
+      await fsp.copyFile(index, tmp);
+      await fsp.utimes(tmp, before.atime, before.mtime).catch(() => { /* 保留修改时间失败：只是多算几个文件 */ });
+    }
+    const skipped = await snapStore.addAll(git, gitTop);
+    opts.signal?.throwIfAborted();
+    const tree = (await git(['write-tree'])).toString('utf8').trim();
+    if (!SHA_RE.test(tree)) throw fault(500, 'Git 写入快照树失败');
+    // 核对和换上之间不会插进别的 JS。锁是一分钟以前的：上次断电或 Git 被杀留下的，顺手清掉
+    const lock = fs.statSync(index + '.lock', { throwIfNoEntry: false });
+    if (lock && Date.now() - lock.mtimeMs > 60e3) { try { fs.rmSync(index + '.lock', { force: true }); } catch { /* 还占着就不管 */ } }
+    const now = statIndex();
+    const same = before && now ? before.mtimeMs === now.mtimeMs && before.size === now.size && before.ino === now.ino : !before && !now;
+    if (same && !fs.existsSync(index + '.lock')) { try { fs.renameSync(tmp, index); } catch { /* 换不上不影响这次快照 */ } }
+    try { snapStore.touch(store); snapStore.used(store, { bin: opts.bin }); } catch { /* 只是记使用时间 */ }
+    return { tree, head, gitTop, prefix, skipped };
+  } finally {
+    await dropStoreTmp(store.gitDir, tmp);
+  }
+}
+// 自己的临时索引删掉；中止时 Git 可能还没退出、当时删不掉的，留给以后的快照清（一小时以前的）
+async function dropStoreTmp(gitDir, tmp) {
+  for (const f of [tmp, tmp + '.lock']) await fsp.rm(f, { force: true }).catch(() => {});
+  const names = await fsp.readdir(gitDir).catch(() => []);
+  for (const n of names) {
+    if (!n.startsWith(STORE_TMP)) continue;
+    const f = path.join(gitDir, n), st = await fsp.stat(f).catch(() => null);
+    if (st && Date.now() - st.mtimeMs > 3600e3) await fsp.rm(f, { force: true }).catch(() => {});
+  }
+}
+
+// 首次存底期间 AI 已经改了的文件：拍到的是改过的样子。用改之前备份的原文把快照树里的这些条目换回去，
+// 这样改动清单、撤销、「回到这里」都以真正的原样为准。被忽略的文件不在快照里，不放进去（会被当成「后来删了」）。
+async function withOriginals(ctx, tree, opts) {
+  const list = opts.originals().map((x) => ({ ...x, repoRel: toRepoRel(x.rel, ctx.prefix) }));
+  if (!list.length) return { tree, used: [] };
+  const names = Buffer.from(list.map((x) => x.repoRel).join('\0') + '\0');
+  const ignored = new Set((await makeGit(ctx.gitTop, opts)(['check-ignore', '-z', '--stdin'], names, { okCodes: [0, 1] })).toString('utf8').split('\0'));
+  const use = list.filter((x) => !ignored.has(x.repoRel));
+  if (!use.length) return { tree, used: [] };
+  const tmpIndex = path.join(os.tmpdir(), `vpsc-code-orig-${process.pid}-${crypto.randomUUID()}`);
+  const git = makeGit(ctx.gitTop, { ...opts, indexFile: tmpIndex });
+  try {
+    await git(['read-tree', tree]);
+    const zero = '0'.repeat(tree.length), lines = [];
+    for (const x of use) {
+      if (!x.file) { lines.push(`0 ${zero}\t${x.repoRel}`); continue; }
+      const old = (await git(['ls-files', '-s', '-z', '--', ':(top,literal)' + x.repoRel])).toString('utf8').slice(0, 6);
+      const oid = (await git(['hash-object', '--no-filters', '-w', '--', x.file])).toString('utf8').trim();
+      lines.push(`${/^100/.test(old) ? old : '100644'} ${oid}\t${x.repoRel}`);
+    }
+    await git(['update-index', '-z', '--index-info'], Buffer.from(lines.join('\0') + '\0'));
+    const next = (await git(['write-tree'])).toString('utf8').trim();
+    if (!SHA_RE.test(next)) throw fault(500, 'Git 写入快照树失败');
+    return { tree: next, used: use.map((x) => x.rel) };
+  } finally { await fsp.rm(tmpIndex, { force: true }).catch(() => { /* 临时索引已清理 */ }); }
 }
 
 // 电脑一时很忙（内存紧、杀毒在扫）时 git 会偶尔过 25 秒上限：超时就放宽到 90 秒再拍一次，不让用户的消息白白发不出去（12-16）
@@ -751,7 +808,8 @@ async function takeSnapshotOnce(root, sessionId, tag, opts) {
       if (pCheck.parentsExist) await lstatStrict(path.resolve(ctx.realRoot, valid));
     }
   }
-  const { tree, head } = await writeSnapshotTree(ctx, { ...opts, sessionId }, startedAt);
+  const shot = await writeSnapshotTree(ctx, { ...opts, sessionId }, startedAt), { head } = shot;
+  const { tree, used } = opts.originals ? await withOriginals(ctx, shot.tree, opts) : { tree: shot.tree, used: [] };
   const git = makeGit(ctx.gitTop, opts);
   const commitTree = async (parent, msg) => {
     const args = ['-c', 'user.name=vpsc-code', '-c', 'user.email=code@vpsc.local', 'commit-tree', tree];
@@ -768,7 +826,8 @@ async function takeSnapshotOnce(root, sessionId, tag, opts) {
     const baseRef = CODE_REF_PREFIX + sessionId + '/base';
     await git(['update-ref', '--no-deref', '--stdin'], Buffer.from(`update ${baseRef} ${baseCommit}\nupdate ${ref} ${commit}\n`));
   } else await git(['update-ref', '--no-deref', ref, commit]);
-  return { isGit: true, ref, commit, tree, ...(baseCommit && { baseCommit }) };
+  return { isGit: true, ref, commit, tree, ...(baseCommit && { baseCommit }), ...(used.length && { originals: used }),
+    ...(shot.skipped?.length && { skipped: shot.skipped, gitWarning: snapStore.skippedNote(shot.skipped) }) };
 }
 
 async function promoteUndoRef(root, sessionId, tempTag, commitSha, opts = {}) {

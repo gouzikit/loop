@@ -117,6 +117,8 @@ test('飞书仅在已配置且连续断开超过一小时时报，恢复后消�
   beat['feishu-ws'].at--;
   assert.ok(ids(beat, { feishuConfigured: true }).includes('feishu-ws'));
   assert.ok(!ids(beat, { feishuConfigured: false }).includes('feishu-ws'));
+  assert.ok(ids({ 'feishu-push': { ok: false, at: NOW } }).includes('feishu-push'));
+  assert.ok(!ids({ 'feishu-push': { ok: true, at: NOW } }).includes('feishu-push'));
   beat['feishu-ws'].ok = true;
   assert.ok(!ids(beat, { feishuConfigured: true }).includes('feishu-ws'));
 });

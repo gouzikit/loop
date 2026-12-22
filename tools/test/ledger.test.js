@@ -95,3 +95,16 @@ test('修在副本：挂超过 12 小时的报出来，最久的在前；没打�
   assert.deepStrictEqual(staleCopies(items, now).map((i) => i.number), [1, 3]);
   assert.deepStrictEqual(staleCopies(items, now, 48).map((i) => i.number), []);
 });
+
+test('后端、前端审查基点分开记：提交号、范围和没审到的部分都要写', privateDoc('docs/ledger/review-base.json'), () => {
+  const base = require(doc('ledger/review-base.json'));
+  for (const side of ['backend', 'frontend']) {
+    for (const b of [base[side], ...(base[side].partial || [])]) {
+      assert.match(b.commit, /^[a-f0-9]{40}$/, side);
+      assert.match(b.version, /^\d+\.\d+\.\d+$/, side);
+      assert.match(b.date, /^\d{4}-\d\d-\d\d$/, side);
+      assert.ok(b.scope.trim(), side);
+    }
+    assert.ok(base[side].paths.length > 0 && Array.isArray(base[side].notCovered), side);
+  }
+});

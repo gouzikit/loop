@@ -20,6 +20,7 @@ const { writeJson } = require('./jsonfile.js');
 const { category } = require('./flow-size.js');
 const picker = require('./flow-chat-pick.js');
 const codeFork = require('./code-fork.js');
+const slotExit = require('./slot-exit.js');
 const { CHAT_MODEL_RE, CHAT_QUOTA_RE } = require('./flow-classify.js');
 const { cacheStats, addModelCache } = require('./gateway-core.js');
 const { ymd, hms } = require('./time.js');
@@ -293,6 +294,7 @@ module.exports = function flowChat({ HOME, CONF_DIR, NAME_RE, accounts, usage, l
       if (r && !r.slot) throw new Error(r.reason);
       const slot = r?.slot || c?.slot || requested || 'default';
       checkSlot(slot);
+      if (slotExit.bound(CONF_DIR, 'claude', slot).addr) await exitReady({ slot, cwd }); // 放在建对话之前：被拦下时不留一条空对话
       const old = manualFrom || (c && c.slot !== slot ? c : null);
       if (!c || old) {
         c = { id: 'c' + require('crypto').randomUUID(), title: text.split('\n')[0].slice(0, 40), cwd, slot, createdAt: Date.now(), msgs: [], n: 0, pick: model, effort: b.effort !== undefined ? effort : (old?.effort || ''), fixed: b.fixed ?? old?.fixed };
@@ -357,12 +359,15 @@ module.exports = function flowChat({ HOME, CONF_DIR, NAME_RE, accounts, usage, l
       + '先读下面的节选和自动附上的工作流现状，用三五句话说清你理解的待办（哪些单在跑、哪些等审查 / 批准、下一步做什么）；已经派过的单不要重派，然后按待办接着做或等用户指示。\n\n'
       + '## 之前对话的最后几轮（节选）\n' + (tail.join('\n\n') || '（没有内容）');
   }
+  // 起进程前必须先过这一步：出口端口不通、账号设置里另写了代理都会拦下
+  const exitReady = (c) => slotExit.ready(CONF_DIR, c.master === AGY.ID ? AGY.ID : 'claude', c.slot || 'default', { home: HOME, cwd: c.cwd });
   function claudeOptions(c) {
-    const env = require('./executor-caps.js').dropClaudeSession({ ...process.env, NO_COLOR: '1',
+    let env = require('./executor-caps.js').dropClaudeSession({ ...process.env, NO_COLOR: '1',
       VPSC_FLOW_VIA: c.phone ? '飞书对话' : '工作流页对话', VPSC_FLOW_CHAT: c.id, VPSC_FLOW_CHAT_SLOT: c.slot || 'default' });
     delete env.CLAUDE_CONFIG_DIR;
     if (c.slot !== 'default') env.CLAUDE_CONFIG_DIR = path.join(HOME, '.claude-' + c.slot);
     require('./executor-caps.js').dropGatewayEnv(env, c.slot !== 'default'); // 订阅号不吃全局 key / 中转地址
+    env = slotExit.childEnv(env, CONF_DIR, 'claude', c.slot || 'default');
     const args = [];
     const bridge = { command: process.execPath, args: [path.join(__dirname, 'flow-mcp.js')] };
     // Claude Code 权限规则用 // 表示绝对路径，Windows 盘符 C: 写成 //c/。
@@ -811,6 +816,8 @@ module.exports = function flowChat({ HOME, CONF_DIR, NAME_RE, accounts, usage, l
           // 弹的是本机窗口：只认控制台窗口发来的（代理验过窗口会话才加 x-vpsc-window）
           if (source !== 'console') return [403, { error: '请在本机控制台窗口打开终端' }];
           if (terminals.has(c.id)) return [409, { error: terminalBusy }];
+          await exitReady(c);
+          if (terminals.has(c.id)) return [409, { error: terminalBusy }]; // 等预检时可能又点了一次
           if (c.master === AGY.ID) trackTerminal(c, agyMaster.terminal(c)); else terminal(c);
           return [200, brief(c)];
         }

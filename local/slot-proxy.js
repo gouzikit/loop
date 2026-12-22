@@ -6,6 +6,7 @@
 //   4. Clash Verge Rev / Mihomo 多端口独立 ISP 扩展脚本（Script.js）标准化生成器
 const fs = require('fs');
 const path = require('path');
+const crypto = require('crypto');
 const os = require('os');
 const net = require('net');
 const tls = require('tls');
@@ -21,12 +22,13 @@ const DEFAULT_LOGIN_URLS = Object.freeze({
   codex: 'https://chatgpt.com',
   agy: 'https://accounts.google.com',
 });
+const DEVICE_LOGIN_URLS = Object.freeze({ codex: 'https://auth.openai.com/codex/device' }); // 设备码登录填代码的页面
 const { capsOf } = require('../remote/executor-caps.js');
 const proto = require('../remote/node-proto.js');
 // 多账号防同设备遥测关联（由 executor-caps.js 声明隐私环境变量与配置文件名，避免执行者名称特判）
 const CLAUDE_PRIVACY_ENV = capsOf('claude').privacyEnv;
 const DEFAULT_DOH_TEMPLATE = 'https://chrome.cloudflare-dns.com/dns-query';
-const RESERVED_LOCAL_PORTS = new Set([7897, 7899, 7900]);
+const RESERVED_LOCAL_PORTS = new Set([7897, 7899, 7900, 7904, 17904]); // 7904 / 17904 留给白名单专线（下面生成脚本时的默认端口）
 const DEFAULT_ISP_PROXY_POOL = Object.freeze([
   'http://127.0.0.1:7898',
   'http://127.0.0.1:7901',
@@ -61,6 +63,16 @@ function proxyPortInfo(proxyUrl) {
   return { protocol: u.protocol, host, port, isLoopback, hasAuth, label, shortLabel };
 }
 
+// 是不是同一个出口：地址写法不同（localhost / 127.0.0.1、带不带斜杠、http / socks5 指着同一个端口）都算同一个；
+// 账号名不同的算两个（住宅代理常靠用户名区分线路）。认不出的返回空串。
+function proxyKey(proxyUrl) {
+  const info = proxyPortInfo(proxyUrl);
+  if (!info) return '';
+  let user = new URL(proxyUrl.trim()).username;
+  try { user = decodeURIComponent(user); } catch { /* 按原样比 */ }
+  return JSON.stringify([info.isLoopback ? '127.0.0.1' : info.host.toLowerCase(), info.port, user]);
+}
+
 function proxyLabel(proxyUrl) {
   return proxyPortInfo(proxyUrl)?.label || '';
 }
@@ -84,7 +96,8 @@ function testProxyTcp(proxyUrl, timeoutMs) {
       try { sock.destroy(); } catch { /* 清理探测连接失败忽略 */ }
       resolve({ ok, host: info.host, port: info.port, latencyMs: Date.now() - started, ...(error && { error }) });
     };
-    const timer = setTimeout(() => done(false, `连接超时（>${limit}ms）`), limit);
+    // 主进程自己卡住超过时限时，计时器会赶在「已连上」前面触发：先让积压的连接结果进来，再判超时
+    const timer = setTimeout(() => setImmediate(() => done(false, `连接超时（>${limit}ms）`)), limit);
     sock.once('connect', () => done(true));
     sock.once('error', (e) => done(false, e.code || e.message || '连接被拒绝'));
   });
@@ -98,6 +111,27 @@ async function assertProxyReady(proxyUrl, { slot = 'default', timeoutMs } = {}) 
     throw Error(`账号 ${slot} 专属代理 ${info.label} 未就绪（${r.error}），已拦截启动以防泄漏 IP。请先启动 Clash Verge 或检查该端口配置。`);
   }
   return r;
+}
+
+// Claude 会把设置文件里 env 的代理盖到进程环境上面：那里写了别的代理，绑定的专属出口就不起作用，而体检照样显示正常。
+// 账号目录的 settings.json 和项目里的 .claude/settings*.json 都查；写的就是绑定的这条则放行。
+function assertNoSettingsProxy(executor, slot, own, { configDir = '', cwd = '' } = {}) {
+  const name = capsOf(executor).settingsPrivacyFile;
+  if (!name) return;
+  const files = [configDir && path.join(configDir, name),
+    ...(cwd ? [path.join(cwd, '.claude', name), path.join(cwd, '.claude', name.replace(/\.json$/, '.local.json'))] : [])].filter(Boolean);
+  const same = (v) => { try { return !/^socks/i.test(own) && new URL(v).href === new URL(own).href; } catch { return false; } };
+  const official = /(?:^|[\s,.])(?:\*|anthropic\.com|claude\.(?:ai|com))(?=$|[\s,:])/i;
+  for (const file of new Set(files)) {
+    let text, env = null;
+    try { text = fs.readFileSync(file, 'utf8').replace(/^\uFEFF/, ''); } catch { continue; }
+    try { env = JSON.parse(text)?.env; }
+    catch { if (/"(?:https?|all)_proxy"/i.test(text)) env = { HTTPS_PROXY: '?' }; } // 格式坏了又写着代理：看不清就按有冲突算
+    if (!env || typeof env !== 'object') continue;
+    const bad = Object.entries(env).filter(([k, v]) => v && (/^(?:https?|all)_proxy$/i.test(k) ? !same(v)
+      : /^no_proxy$/i.test(k) && official.test(String(v)))).map(([k]) => k);
+    if (bad.length) throw Error(`账号 ${slot || 'default'} 绑了专属出口，但 ${file} 的 env 里写了 ${bad.join('、')}，会盖过它，已拦截启动。请删掉这几项，或取消这个号的绑定。`);
+  }
 }
 
 // ---------------------------------------------------------------- 经代理建立原始 TCP 隧道（支持 HTTP CONNECT 与 SOCKS5）
@@ -453,21 +487,25 @@ function planTierWhitelistAllocation({
 } = {}) {
   const wl = String(whitelistProxy || '').trim();
   if (!wl || !proxyPortInfo(wl)) throw Error('白名单代理地址无效');
+  const wlKey = proxyKey(wl);
+  const curOf = (s) => String(currentSlotProxies?.[s] || '').trim();
   const orderedSlots = sortSlotNames([
     ...slots,
     ...Object.keys(currentSlotProxies || {}),
   ].filter((s) => proto.safeSlot(s)));
   if (!orderedSlots.length) throw Error('未发现任何可分配的账号槽位');
 
-  const pool = [...new Set([
-    ...(Array.isArray(ispPool) && ispPool.length ? ispPool : DEFAULT_ISP_PROXY_POOL),
-    ...Object.values(currentSlotProxies || {}).filter((u) => typeof u === 'string' && u.trim() && u.trim() !== wl),
-  ].map((u) => String(u || '').trim()).filter((u) => u && u !== wl && proxyPortInfo(u)))];
+  // 一律按 proxyKey 比：同一个端口换个写法，不能当成两个独立出口分给两个号
+  const pool = [];
+  for (const raw of [...(Array.isArray(ispPool) && ispPool.length ? ispPool : DEFAULT_ISP_PROXY_POOL), ...Object.values(currentSlotProxies || {})]) {
+    const u = String(raw || '').trim(), key = proxyKey(u);
+    if (key && key !== wlKey && !pool.some((x) => proxyKey(x) === key)) pool.push(u);
+  }
 
   const tiers = {};
   for (const s of orderedSlots) tiers[s] = inspect(executor, s, home);
 
-  const currentHolders = orderedSlots.filter((s) => String(currentSlotProxies?.[s] || '').trim() === wl);
+  const currentHolders = orderedSlots.filter((s) => proxyKey(curOf(s)) === wlKey);
   const currentHolder = currentHolders.length === 1 ? currentHolders[0] : '';
   const warnings = [];
   if (currentHolders.length > 1) {
@@ -505,39 +543,39 @@ function planTierWhitelistAllocation({
   const used = new Set();
   if (winner) {
     nextSlotProxies[winner] = wl;
-    used.add(wl);
+    used.add(wlKey);
   }
   const remaining = [];
   for (const s of orderedSlots) {
     if (s === winner) continue;
-    const cur = String(currentSlotProxies?.[s] || '').trim();
-    if (cur && cur !== wl && proxyPortInfo(cur) && !used.has(cur)) {
+    const cur = curOf(s), key = proxyKey(cur);
+    if (key && key !== wlKey && !used.has(key)) {
       nextSlotProxies[s] = cur;
-      used.add(cur);
+      used.add(key);
     } else {
       remaining.push(s);
     }
   }
   for (const s of remaining) {
-    const free = pool.find((u) => !used.has(u));
+    const free = pool.find((u) => !used.has(proxyKey(u)));
     if (!free) throw Error(`独立静态住宅出口不足：槽位 ${s} 无法获得独立 IP，已中止以防多号共用 IP`);
     nextSlotProxies[s] = free;
-    used.add(free);
+    used.add(proxyKey(free));
   }
 
   // 硬校验：绝不允许任意两个槽位共用同一出口
   const seen = new Map();
   for (const s of orderedSlots) {
-    const u = nextSlotProxies[s];
+    const u = proxyKey(nextSlotProxies[s]);
     if (seen.has(u)) throw Error(`安全拦截：槽位 ${seen.get(u)} 与 ${s} 发生代理冲突`);
     seen.set(u, s);
   }
 
   const changes = [];
   for (const s of orderedSlots) {
-    const from = String(currentSlotProxies?.[s] || '').trim();
+    const from = curOf(s);
     const to = nextSlotProxies[s];
-    if (from !== to) {
+    if (proxyKey(from) !== proxyKey(to)) {
       changes.push({
         slot: s,
         tier: tiers[s].label,
@@ -547,7 +585,7 @@ function planTierWhitelistAllocation({
     }
   }
 
-  const spareProxies = pool.filter((u) => !used.has(u)).map((u) => proxyLabel(u));
+  const spareProxies = pool.filter((u) => !used.has(proxyKey(u))).map((u) => proxyLabel(u));
   return {
     executor,
     whitelistSlot: winner || null,
@@ -576,13 +614,20 @@ function safeSegment(value, kind) {
   return s;
 }
 
+// 给账号的设置文件补上隐私开关，其余内容原样留着。
+// 文件在、但读不出来或不是一份正常的设置：抛错，一个字都不改（以前会当成空的，整份写回去，用户的钩子和权限就没了）。
 function hardenAccountSettings(configDir, executor) {
   const caps = capsOf(executor);
   if (!caps.privacyEnv || !caps.settingsPrivacyFile) return false;
   if (!configDir || !fs.lstatSync(configDir, { throwIfNoEntry: false })?.isDirectory()) return false;
   const file = path.join(configDir, caps.settingsPrivacyFile);
-  const prev = readJson(file, {});
-  const base = prev && typeof prev === 'object' && !Array.isArray(prev) ? prev : {};
+  let text = '', base = {};
+  try { text = fs.readFileSync(file, 'utf8').replace(/^\uFEFF/, ''); }
+  catch (e) { if (e.code !== 'ENOENT') throw Error(`${file} 读不出来（${e.code || '未知错误'}），没有改动它，隐私开关没补上`); }
+  if (text.trim()) {
+    try { base = JSON.parse(text); } catch { base = null; }
+    if (!base || typeof base !== 'object' || Array.isArray(base)) throw Error(`${file} 的格式有误，没有改动它，隐私开关没补上。请修好格式后再保存一次出口`);
+  }
   const prevEnv = base.env && typeof base.env === 'object' && !Array.isArray(base.env) ? base.env : {};
   const nextEnv = { ...prevEnv };
   let changed = false;
@@ -590,18 +635,58 @@ function hardenAccountSettings(configDir, executor) {
     if (nextEnv[k] === undefined) { nextEnv[k] = v; changed = true; }
   }
   if (!changed) return true;
-  return writeJson(file, { ...base, env: nextEnv });
+  if (!writeJson(file, { ...base, env: nextEnv }, text ? 2 : undefined)) throw Error(`${file} 写不进去，隐私开关没补上`);
+  return true;
 }
 
 function hardenClaudeAccountSettings(configDir) {
   return hardenAccountSettings(configDir, 'claude');
 }
 
+const isolatedProfileDir = (dataDir, tool, slot) =>
+  path.join(dataDir, 'browser-profiles', `${safeSegment(tool, '工具')}-${safeSegment(slot || 'default', '账号')}`);
+
+// 这份资料目录有没有浏览器正开着。Windows：浏览器独占 lockfile，退出时系统自动删掉；其他系统：SingletonLock 链接写着「主机-进程号」。
+function isolatedBrowserOpen(userDataDir) {
+  try { fs.closeSync(fs.openSync(path.join(userDataDir, 'lockfile'), 'r+')); }
+  catch (e) { if (e.code !== 'ENOENT') return true; }
+  let pid = 0;
+  try { pid = Number(/-(\d+)$/.exec(fs.readlinkSync(path.join(userDataDir, 'SingletonLock')))?.[1]); } catch { /* 没有这个链接 */ }
+  if (!pid) return false;
+  try { process.kill(pid, 0); return true; } catch (e) { return e.code === 'EPERM'; }
+}
+
+const RETIRED_DIR = '.removed';
+/** 移除账号：把它的隔离浏览器资料挪进回收处，免得以后同名的新号接着用旧号的网页登录。返回 { undo, unbind } */
+function retireSlot(dataDir, tool, slot, { loop = false } = {}) {
+  const dir = isolatedProfileDir(dataDir, tool, slot), root = path.dirname(dir);
+  let moved = '';
+  if (fs.lstatSync(dir, { throwIfNoEntry: false })) {
+    const stop = (message) => Object.assign(Error(message), { status: 409 });
+    if (isolatedBrowserOpen(dir)) throw stop('这个号的隔离浏览器窗口还开着，先关掉再移除');
+    let at = Date.now();
+    do { moved = path.join(root, RETIRED_DIR, `${path.basename(dir)}-${at++}`); } while (fs.lstatSync(moved, { throwIfNoEntry: false }));
+    try {
+      fs.mkdirSync(path.dirname(moved), { recursive: true, mode: 0o700 });
+      fs.renameSync(dir, moved);
+    } catch (e) { throw stop(`这个号的隔离浏览器资料挪不走（${e.code || '未知错误'}），账号没有移除`); }
+  }
+  return {
+    undo() { if (moved) fs.renameSync(moved, dir); },
+    unbind() {
+      const nc = require('./node-config.js');
+      if (!nc.hasSlotProxy(nc.read(dataDir), tool, slot)) return;
+      nc.update(dataDir, (current) => {
+        const ex = { ...current.executors[tool] }, { [slot]: _gone, ...rest } = ex.slotProxies || {};
+        if (Object.keys(rest).length) ex.slotProxies = rest; else delete ex.slotProxies;
+        return { executors: { ...current.executors, [tool]: ex } };
+      }, loop);
+    },
+  };
+}
+
 function ensureIsolatedBrowserProfile(dataDir, tool, slot) {
-  const safeTool = safeSegment(tool, '工具');
-  const safeSlot = safeSegment(slot || 'default', '账号');
-  const rootDir = path.join(dataDir, 'browser-profiles');
-  const userDataDir = path.join(rootDir, `${safeTool}-${safeSlot}`);
+  const userDataDir = isolatedProfileDir(dataDir, tool, slot);
   const defaultDir = path.join(userDataDir, 'Default');
   fs.mkdirSync(defaultDir, { recursive: true, mode: 0o700 });
 
@@ -684,20 +769,34 @@ async function launchIsolatedBrowser({ dataDir, tool, slot = 'default', proxyUrl
   if (proxyUrl) {
     pInfo = proxyPortInfo(proxyUrl);
     if (!pInfo) throw Error(`账号 ${safeSlot} 专属代理地址无效`);
-    if (pInfo.hasAuth) {
-      throw Error('Chrome 隔离窗口不支持直接带账密的代理地址。请先用「多号独立 IP 向导」把代理映射到本地端口（如 http://127.0.0.1:7901）后再打开隔离窗口。');
-    }
     await checkProxy(proxyUrl, { slot: safeSlot });
   }
   const chrome = findChromeExecutable(chromeExe);
   if (!chrome) throw Error('未检测到 Chrome 浏览器，请先安装 Google Chrome 后再使用隔离窗口登录');
-  const { userDataDir } = ensureIsolatedBrowserProfile(dataDir, safeTool, safeSlot);
+  // 窗口还开着时再起一次，Chrome 只会在原窗口里开新标签，新的出口参数不生效：出口没变就让它开，变了必须先关窗
+  const userDataDir = isolatedProfileDir(dataDir, safeTool, safeSlot), exitFile = path.join(userDataDir, 'loop-exit.json');
+  // 带账密的代理经本机转接：记录里只写转接地址和指纹，不写账密
+  const via = pInfo?.hasAuth ? crypto.createHash('sha256').update(proxyUrl).digest('hex').slice(0, 16) : '';
+  let server = via ? await require('./exit-bridge.js').browserUrl(proxyUrl) : proxyUrl;
+  if (isolatedBrowserOpen(userDataDir)) {
+    const last = readJson(exitFile, null);
+    if (via && last?.via === via) {
+      if (!(await testProxyTcp(last.proxy)).ok) throw Object.assign(Error(`账号 ${safeSlot} 的隔离窗口是回环上次运行时开的，已经连不上网。请先把那个窗口全部关掉再点。`), { status: 409 });
+      server = last.proxy;
+    } else
+    if (last?.proxy !== proxyUrl) {
+      throw Object.assign(Error(`账号 ${safeSlot} 的隔离窗口还开着，走的是${typeof last?.proxy !== 'string' ? '以前的出口' : last.proxy ? '旧出口 ' + (last.label || proxyLabel(last.proxy)) : '本机网络'}，跟现在绑定的不一样。请先把那个窗口全部关掉再点。`), { status: 409 });
+    }
+  } else {
+    ensureIsolatedBrowserProfile(dataDir, safeTool, safeSlot);
+    if (!writeJson(exitFile, { proxy: server, ...(via && { via, label: pInfo.label }) })) throw Error('无法写入隔离浏览器的出口记录');
+  }
   const args = [
     `--user-data-dir=${userDataDir}`,
     ...(proxyUrl ? [
-      `--proxy-server=${proxyUrl}`,
+      `--proxy-server=${server}`,
       '--proxy-bypass-list=localhost;127.0.0.1;::1',
-      ...(pInfo?.isLoopback ? ['--host-resolver-rules=MAP * ~NOTFOUND , EXCLUDE 127.0.0.1, EXCLUDE localhost'] : []),
+      ...(pInfo?.isLoopback || via ? ['--host-resolver-rules=MAP * ~NOTFOUND , EXCLUDE 127.0.0.1, EXCLUDE localhost'] : []),
     ] : []),
     '--no-first-run',
     '--no-default-browser-check',
@@ -715,25 +814,74 @@ async function launchIsolatedBrowser({ dataDir, tool, slot = 'default', proxyUrl
   };
 }
 
+// ---------------------------------------------------------------- 用户粘贴的代理地址
+const PASTE_HELP = '代理地址看不懂。可以写 socks5://账号:密码@IP:端口、http://账号:密码@IP:端口，或直接粘贴 IP:端口:账号:密码';
+/**
+ * 把代理商给的各种写法整理成标准网址。报错不带原文（里面有账密）。
+ * @returns {{urls:string[]}} 写了类型的只有一条；没写的给 socks5 和 http 两条，由调用方试哪条通
+ */
+function pastedProxy(text) {
+  const raw = String(text || '').trim().replace(/^(["'`])(.*)\1$/, '$2').trim();
+  const bad = () => { throw Error(PASTE_HELP); };
+  if (!raw || raw.length > 2048 || /[\s\x00]/.test(raw)) bad();
+  const m = /^(https?|socks5h?|socks4a?|socks|socket5?):(?:\/\/)?/i.exec(raw);
+  if (!m && /^[a-z][a-z0-9+.-]*:\/\//i.test(raw)) bad(); // 别的协议
+  let type = m ? m[1].toLowerCase() : '';
+  if (type.startsWith('socks4')) throw Error('不支持 SOCKS4 代理，请换成 SOCKS5 或 HTTP');
+  if (/^(?:socks|socket5?)$/.test(type)) type = 'socks5';
+  const rest = (m ? raw.slice(m[0].length) : raw).replace(/\/$/, '');
+  const at = /^(\[[0-9a-f:.]+\]|[a-z0-9._-]+)(?::(\d{1,5}))?$/i; // 主机[:端口]
+  let host, port, user = '', pass = '', encoded = false;
+  const cut = rest.lastIndexOf('@'), four = /^(\[[0-9a-f:.]+\]|[a-z0-9._-]+):(\d{1,5}):([^:]*):(.*)$/i.exec(rest);
+  const tail = cut >= 0 && at.exec(rest.slice(cut + 1));
+  if (tail && (tail[2] || !four)) { // IP:端口:账号:密码 的密码里也可能有 @：@ 后面没有端口就按冒号写法拆
+    [, host, port] = tail;
+    const auth = rest.slice(0, cut), colon = auth.indexOf(':');
+    user = colon < 0 ? auth : auth.slice(0, colon); pass = colon < 0 ? '' : auth.slice(colon + 1);
+    encoded = Boolean(m); // 只有网址写法里的 %40 这类才是转义
+  } else if (four) [, host, port, user, pass] = four;
+  else if (at.test(rest)) [, host, port] = at.exec(rest);
+  else bad();
+  if (!port && !type) bad();
+  if (port && !(Number(port) >= 1 && Number(port) <= 65535)) throw Error('代理端口无效（1–65535）');
+  const enc = (v) => { let plain = v; if (encoded) try { plain = decodeURIComponent(v); } catch { /* 密码里本来就有 %：按原样 */ } return encodeURIComponent(plain); };
+  const url = (t) => `${t}://${user || pass ? `${enc(user)}:${enc(pass)}@` : ''}${host}${port ? ':' + port : ''}`;
+  const urls = (type ? [type] : ['socks5', 'http']).map(url);
+  if (!urls.every(proxyPortInfo)) bad();
+  return { urls };
+}
+/** 整理粘贴的地址；没写类型的两种都真连一次，哪种通用哪种，都不通就请用户写明 */
+async function resolvePastedProxy(text, { dial = connectThroughProxy, timeoutMs = 8000 } = {}) {
+  const { urls } = pastedProxy(text);
+  if (urls.length === 1) return urls[0];
+  const ok = await Promise.all(urls.map((u) => dial(u, 'ipinfo.io', 443, timeoutMs).then((sock) => { sock?.destroy?.(); return true; }, () => false)));
+  const hit = urls.find((_, i) => ok[i]);
+  if (!hit) throw Error('没写是哪种代理，按 SOCKS5 和 HTTP 都试了，连不上。请核对地址、账号密码和有没有过期；确定没错就在最前面加上 socks5:// 或 http:// 再存');
+  return hit;
+}
+
 // ---------------------------------------------------------------- Clash Verge / Mihomo 多端口独立 IP 脚本生成器
+// 报错里不带原文：这一行里有代理的账号密码，报错会进界面提示和日志
 function parseProxyLine(rawLine) {
   const line = String(rawLine || '').trim();
   if (!line || line.startsWith('#') || line.startsWith('//')) return null;
   // 形态 1：标准 URL（http://user:pass@ip:port 或 socks5://user:pass@ip:port）
   if (/^(?:https?|socks5h?):\/\//i.test(line)) {
     let u;
-    try { u = new URL(line); } catch { throw Error(`无法解析代理行：${line.slice(0, 60)}`); }
+    try { u = new URL(line); } catch { throw Error('地址解析不了，请检查写法'); }
     const port = Number(u.port) || defaultPortForProtocol(u.protocol);
     if (!u.hostname || !Number.isInteger(port) || port < 1 || port > 65535) {
-      throw Error(`代理端口无效：${line.slice(0, 60)}`);
+      throw Error('代理端口无效');
     }
+    const plain = (v) => { try { return decodeURIComponent(v || ''); } catch { throw Error('账号或密码里的 % 没有转义（要写成 %25）'); } };
     const type = u.protocol.toLowerCase().startsWith('socks') ? 'socks5' : 'http';
     return {
       type,
       server: u.hostname,
       port,
-      username: decodeURIComponent(u.username || ''),
-      password: decodeURIComponent(u.password || ''),
+      username: plain(u.username),
+      password: plain(u.password),
+      ...(u.protocol === 'https:' && { tls: true }),
     };
   }
   // 形态 2：ip:port:user:pass 或 socks5:ip:port:user:pass
@@ -746,23 +894,23 @@ function parseProxyLine(rawLine) {
     const server = parts[0].trim();
     const port = Number(parts[1].trim());
     if (!server || !Number.isInteger(port) || port < 1 || port > 65535) {
-      throw Error(`无法解析代理行：${line.slice(0, 60)}`);
+      throw Error('IP 或端口无效');
     }
     const username = parts.length >= 4 ? parts[2] : '';
     const password = parts.length >= 4 ? parts.slice(3).join(':') : '';
     return { type, server, port, username, password };
   }
-  throw Error(`不支持的代理格式（请用 http://账密@IP:端口、socks5://账密@IP:端口 或 IP:端口:账号:密码）：${line.slice(0, 60)}`);
+  throw Error('不支持的代理格式（请用 http://账密@IP:端口、socks5://账密@IP:端口 或 IP:端口:账号:密码）');
 }
 
-function allocateLocalPorts(count, startPort = 7898) {
+function allocateLocalPorts(count, startPort = 7898, taken = []) {
   const start = Number.isInteger(Number(startPort)) ? Number(startPort) : 7898;
   if (start < 1024 || start > 65000) throw Error('起始本地端口应在 1024–65000 之间');
   const ports = [];
   let p = start;
   while (ports.length < count) {
     if (p > 65535) throw Error('可用本地端口不足');
-    if (!RESERVED_LOCAL_PORTS.has(p)) ports.push(p);
+    if (!RESERVED_LOCAL_PORTS.has(p) && !taken.includes(p)) ports.push(p);
     p++;
   }
   return ports;
@@ -771,16 +919,18 @@ function allocateLocalPorts(count, startPort = 7898) {
 function generateClashScript({ text = '', lines = null, startPort = 7898, relayGroup = 'AI前置中转', whitelist = null } = {}) {
   const rawLines = Array.isArray(lines) ? lines : String(text || '').split(/\r?\n/);
   const parsed = [];
-  for (const raw of rawLines) {
-    const item = parseProxyLine(raw);
+  rawLines.forEach((raw, i) => {
+    let item;
+    try { item = parseProxyLine(raw); } catch (e) { throw Error(`第 ${i + 1} 行：${e.message}`); }
     if (item) parsed.push(item);
-  }
+  });
   if (!parsed.length) throw Error('请至少粘贴 1 条静态 ISP 代理（每行一条）');
   if (parsed.length > 32) throw Error('单次最多生成 32 个独立端口');
-  const localPorts = allocateLocalPorts(parsed.length, startPort);
+  const localPorts = allocateLocalPorts(parsed.length, startPort, [Number(whitelist?.localPort), Number(whitelist?.rawPort)]);
   const poolEntries = parsed.map((p, idx) => ({
     name: idx === 0 ? 'Static-ISP' : `Static-ISP-${idx + 1}`,
     type: p.type,
+    ...(p.tls && { tls: true }),
     server: p.server,
     port: p.port,
     username: p.username,
@@ -908,6 +1058,7 @@ function main(config) {
       udp: true,
       "dialer-proxy": RELAY_GROUP,
     };
+    if (item.tls) node.tls = true;
     if (item.username) node.username = item.username;
     if (item.password) node.password = item.password;
     config.proxies.push(node);
@@ -1137,6 +1288,7 @@ function main(config) {
 
 module.exports = {
   DEFAULT_LOGIN_URLS,
+  DEVICE_LOGIN_URLS,
   CLAUDE_PRIVACY_ENV,
   DEFAULT_DOH_TEMPLATE,
   RESTRICTED_COUNTRIES,
@@ -1145,6 +1297,7 @@ module.exports = {
   proxyShortLabel,
   testProxyTcp,
   assertProxyReady,
+  assertNoSettingsProxy,
   connectThroughProxy,
   probeExitIp,
   detectExitIpConflicts,
@@ -1153,6 +1306,12 @@ module.exports = {
   planTierWhitelistAllocation,
   hardenAccountSettings,
   hardenClaudeAccountSettings,
+  proxyKey,
+  RETIRED_DIR,
+  isolatedBrowserOpen,
+  pastedProxy,
+  resolvePastedProxy,
+  retireSlot,
   ensureIsolatedBrowserProfile,
   findChromeExecutable,
   launchIsolatedBrowser,

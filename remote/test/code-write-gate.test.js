@@ -334,11 +334,48 @@ test('按文件记原样（J4）：首次存底没完成时，看得到路径的
   const turn = done.turns.at(-1);
   assert.equal(turn.noSnap, undefined);
   assert.equal(turn.canRevert, true);
+  assert.deepEqual(turn.changedFiles.map((f) => f.path), ['out.txt'], '轮前快照用的是改之前的原文，清单里看得到');
   const [rc, rr] = await h.post('/flow/code/revert', { action: 'revert-turn', id: b.id, turn: turn.n });
   assert.equal(rc, 200, rr.error);
-  assert.deepEqual(rr.fromBackup, ['out.txt']);
-  assert.equal(fs.readFileSync(path.join(h.proj, 'out.txt'), 'utf8'), 'original\n', '靠单文件备份恢复到改之前');
+  assert.deepEqual(rr.files.map((f) => f.path), ['out.txt']);
+  assert.equal(fs.readFileSync(path.join(h.proj, 'out.txt'), 'utf8'), 'original\n', '恢复到改之前');
 });
+
+test('首次存底期间改的文件：「回到这里」也恢复到改之前（A2）', async (t) => {
+  const h = harness(t);
+  fs.writeFileSync(path.join(h.proj, 'out.txt'), 'original\n');
+  const [, b] = await h.post('/flow/code/session', { action: 'send', executor: 'claude', cwd: h.proj, permMode: 'auto-edit', text: '[WRITE] 改一下' });
+  await waitFor(() => fs.readFileSync(path.join(h.proj, 'out.txt'), 'utf8') === 'written\n', { timeout: 15000, message: '没放行' });
+  h.baseCalls[0].d.resolve();
+  const d = await h.idle(b.id);
+  const msgN = d.msgs.find((m) => m.role === 'user').n;
+  const [, pv] = await h.post('/flow/code/revert', { action: 'rewind-preview', id: b.id, msgN });
+  assert.deepEqual(pv.files.map((f) => f.path), ['out.txt']);
+  const [c, r] = await h.post('/flow/code/revert', { action: 'rewind', id: b.id, msgN });
+  assert.equal(c, 200, r.error);
+  assert.equal(fs.readFileSync(path.join(h.proj, 'out.txt'), 'utf8'), 'original\n');
+});
+
+for (const inTime of [true, false]) {
+  test(`撤销前用户又改过那个文件：报冲突、不盖掉（A1，存底${inTime ? '本轮内完成' : '本轮没完成'}）`, async (t) => {
+    const h = harness(t), out = path.join(h.proj, 'out.txt');
+    fs.writeFileSync(out, 'original\n');
+    const [, b] = await h.post('/flow/code/session', { action: 'send', executor: 'claude', cwd: h.proj, permMode: 'auto-edit', text: '[WRITE] 改一下' });
+    await waitFor(() => fs.readFileSync(out, 'utf8') === 'written\n', { timeout: 15000, message: '没放行' });
+    if (inTime) h.baseCalls[0].d.resolve();
+    const turn = (await h.idle(b.id)).turns.at(-1);
+    fs.writeFileSync(out, 'written\n用户后来写的\n');
+    const undo = () => h.post('/flow/code/revert', { action: 'revert-turn', id: b.id, turn: turn.n }).catch((e) => [e.status, { conflicts: e.conflicts || e.data?.conflicts }]);
+    const [c, r] = await undo();
+    assert.equal(c, 409);
+    assert.deepEqual(r.conflicts, ['out.txt']);
+    assert.equal(fs.readFileSync(out, 'utf8'), 'written\n用户后来写的\n');
+    fs.writeFileSync(out, 'written\n'); // 改回这一轮留下的样子：又能撤销了
+    assert.equal((await undo())[0], 200);
+    assert.equal(fs.readFileSync(out, 'utf8'), 'original\n');
+    if (!inTime) h.baseCalls[0].d.resolve();
+  });
+}
 
 test('按文件记原样（J4）：这一轮结束时存底还没完成，靠单文件备份也能撤销（新建的文件删掉）', async (t) => {
   const h = harness(t);
@@ -523,4 +560,10 @@ test('闸门等待记录：第一次写记一次（等了 / 没等 / 按文件�
   assert.equal(gateMod.recordWait(file, g), true);
   assert.ok(fs.existsSync(file + '.1'));
   assert.equal(fs.readFileSync(file, 'utf8').trim().split('\n').length, 1);
+});
+
+test('写闸门：git 选项的值不能冒充只读子命令（A9）', () => {
+  const { isReadOnlyCommand } = require('../code-write-gate.js');
+  for (const c of ['git --namespace log checkout -- a.txt', 'git --work-tree status clean -fd', 'git --git-dir log reset --hard', 'git --attr-source show rm a', 'git']) assert.equal(isReadOnlyCommand(c), false, c);
+  for (const c of ['git status', 'git --no-pager log -3', 'git diff HEAD~1', 'git show HEAD | head -5']) assert.equal(isReadOnlyCommand(c), true, c);
 });

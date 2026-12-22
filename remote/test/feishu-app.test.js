@@ -635,7 +635,114 @@ test('私聊消费保留的事件，积压超过窗口的 50 条时也能送达�
   await app.tick(); await app.tick();
   assert.deepEqual(sent, events.map(e => e.title));
 });
-test('私聊同一条提醒连败 5 次就跳过，后面同毫秒的两条照常各送一次（#22）', async t => {
+// 只管发消息的假飞书：down 断网，reject(标题) 返回错误码就拒收这条
+function sender(t, cfg = {}, opts = {}) {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'vpsc-send-')), file = path.join(dir, 'feishu-app.json');
+  t.after(() => { f.app.stop(); fs.rmSync(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 }); });
+  const events = require('../notify.js')({ CONF_DIR: dir, HOME: dir }).events;
+  fs.mkdirSync(path.join(dir, 'flow'));
+  fs.writeFileSync(path.join(dir, 'events.jsonl'), '');
+  fs.writeFileSync(file, JSON.stringify({ ...creds, owner: 'me', binding: 'b', p2pHash: 'h', cursor: events.end(), ...cfg }));
+  const f = { dir, file, events, sent: [], tokens: 0, down: false, reject: () => 0, time: Date.now(),
+    put: (...titles) => fs.appendFileSync(path.join(dir, 'events.jsonl'), titles.map(title => JSON.stringify({ t: 1, ev: 'Notify', title, msg: '待处理' }) + '\n').join('')),
+    state: () => JSON.parse(fs.readFileSync(file, 'utf8')) };
+  const ok = data => ({ ok: true, json: async () => ({ code: 0, ...data }) });
+  f.app = make({ CONF_DIR: dir, events, now: () => f.time, board: opts.board, chat: opts.chat,
+    flow: { handle: async () => [200, { needs: [], items: [] }] },
+    fetch: async (url, req) => {
+      if (f.down) throw Error('断网');
+      if (url.includes('/auth/')) { f.tokens++; return ok({ expire: 7200, tenant_access_token: 'fake' }); }
+      const content = JSON.parse(JSON.parse(req.body).content), title = content.header?.title.content ?? content.text;
+      const code = f.reject(title);
+      if (code) return { ok: false, status: 400, json: async () => ({ code }) };
+      f.sent.push(title); return ok({ data: { message_id: 'om_' + f.sent.length } });
+    } });
+  // 和真的一样每 5 秒一轮；返回最后一次报错
+  f.run = async n => { let last = ''; for (let i = 0; i < n; i++) { await f.app.tick().catch(e => { last = e.message; }); f.time += 5000; } return last; };
+  return f;
+}
+const NOTICE = /飞书没收下，请到电脑控制台查看/;
+test('断网半小时一条提醒都不丢：重试逐渐变慢，恢复后按顺序补齐，停太久记进心跳', async t => {
+  const f = sender(t), titles = Array.from({ length: 12 }, (_, i) => '提醒 ' + i);
+  f.put(...titles); f.down = true;
+  await f.run(400);
+  const beat = () => JSON.parse(fs.readFileSync(path.join(f.dir, 'flow/beats.json')))['feishu-push'];
+  assert.equal(beat().ok, false); assert.match(beat().note, /提醒发不出去/);
+  f.down = false;
+  await f.run(14); // 最多再等一分钟
+  assert.deepEqual(f.sent, titles);
+  assert.equal(beat().ok, true);
+});
+test('令牌失效、限流、缺权限都不算这条的错：不跳过，令牌重新取，恢复后照发', async t => {
+  for (const code of [99991663, 99991400, 99991672, 230020, 230013]) {
+    const f = sender(t); f.put('一', '二'); f.reject = () => code;
+    await f.run(200);
+    assert.ok(f.tokens > 1, '重试前重新取令牌');
+    f.reject = () => 0; await f.run(14);
+    assert.deepEqual(f.sent, ['一', '二'], String(code));
+  }
+});
+test('网是通的、只有这一条老是发不出去：放宽到 20 次再跳过，不永远堵住后面', async t => {
+  const f = sender(t); f.put('怪的', '好的'); f.reject = title => title === '怪的' ? 1500 : 0;
+  await f.run(12); assert.deepEqual(f.sent, []);
+  await f.run(600);
+  assert.match(f.sent[0], NOTICE); assert.deepEqual(f.sent.slice(1), ['好的']);
+});
+test('主控回复被飞书拒收：提醒照发，连败 5 次换成一句话；那句话也被拒收就算了', async t => {
+  const chat = { handle: async () => [200, { id: 'c1', msgs: [{ n: 1, text: '回复一' }, { n: 2, text: '回复二' }] }] };
+  const cfg = { chatId: 'c1', replies: [{ id: 'c1', n: 1, slot: 'a' }] };
+  const f = sender(t, cfg, { chat }); f.put('等你批准'); f.reject = title => /主控/.test(title) && !NOTICE.test(title) ? 230028 : 0;
+  await f.run(1); assert.deepEqual(f.sent, ['等你批准']);
+  await f.run(6);
+  assert.equal(f.sent.length, 2); assert.match(f.sent[1], NOTICE); assert.deepEqual(f.state().replies, []);
+  const g = sender(t, cfg, { chat }); g.reject = title => /主控/.test(title) ? 230028 : 0;
+  await g.run(12); assert.deepEqual([g.sent, g.state().replies], [[], []]);
+});
+test('看板卡被飞书拒收：连败 5 次跳过并留一句话，后面的卡照发；内容变了这张再发', async t => {
+  const rows = [1, 2, 3].map(i => ({ kind: 'signal-cap', id: 'n' + i, title: '卡' + i, why: '原因' }));
+  const f = sender(t, {}, { board: { handle: async () => [200, { active: true, needs: rows }] } });
+  f.reject = title => title === '卡1' ? 230099 : 0;
+  await f.run(12);
+  assert.deepEqual(f.sent.filter(x => !NOTICE.test(x)), ['卡2', '卡3']); assert.equal(f.sent.filter(x => NOTICE.test(x)).length, 1);
+  await f.run(130); assert.equal(f.sent.length, 3);
+  f.reject = () => 0; rows[0].why = '新原因'; await f.run(1);
+  assert.equal(f.sent.at(-1), '卡1');
+});
+test('旧卡补发一直被拒收：到次数放弃，不挡新卡；读单出错的卡歇一会儿，不挡后面的', async t => {
+  const rows = [{ kind: 'board', id: 'BD-1', status: 'todo', title: '坏单', why: 'w' }, { kind: 'signal-cap', id: 'n', title: '好卡', why: 'w' }];
+  const ticket = { id: 'BD-0', title: '旧单', version: 1, status: 'todo', assignee: {}, candidates: [] };
+  const f = sender(t, { board: { refresh: { tok: { id: 'BD-0' } } } }, { board: { handle: async (p, m, q) => p === '/board/needs' ? [200, { active: true, needs: rows }] :
+    q.get('id') === 'BD-0' ? [200, ticket] : [500, { error: '读单失败' }] } });
+  f.reject = title => /旧单/.test(title) ? 230099 : 0;
+  await f.run(14);
+  assert.deepEqual(f.state().board.refresh, {});
+  assert.equal(f.sent.filter(x => x === '好卡').length, 1);
+});
+test('关掉飞书私聊期间攒下的提醒，重新打开后不补推；之后的照常推', async t => {
+  const f = sender(t);
+  f.app.configure({ id: 'off' }); f.put('旧一', '旧二'); f.app.configure({ id: 'on' });
+  await f.run(2); f.put('新的'); await f.run(2);
+  assert.deepEqual(f.sent, ['新的']);
+});
+test('启动时配置文件被占用：读到之前不许保存，读到后绑定和密钥都在、自动连上', async t => {
+  const f = sender(t), before = fs.readFileSync(f.file, 'utf8'), read = fs.readFileSync;
+  let busy = true;
+  t.mock.method(fs, 'readFileSync', (p, ...a) => { if (busy && p === f.file) throw Object.assign(Error('占用'), { code: 'EBUSY' }); return read(p, ...a); });
+  t.mock.timers.enable({ apis: ['setInterval'] });
+  let dials = 0;
+  const app = make({ CONF_DIR: f.dir, flow: {}, connect: () => ({ close() {}, send() {} }), later: () => ({}),
+    fetch: async () => { dials++; return { ok: true, json: async () => ({ code: 0, data: { URL: 'wss://fixture.invalid/ws?service_id=1' } }) }; } });
+  t.after(() => app.stop());
+  app.start();
+  for (const id of ['board-off', 'fallback-off', 'unbind']) assert.throws(() => app.configure({ id }), /读不出来/);
+  assert.throws(() => app.configure({ id: 'save', appId: 'cli_other', secret: 'x' }), /读不出来/);
+  busy = false; assert.equal(fs.readFileSync(f.file, 'utf8'), before); assert.equal(dials, 0);
+  t.mock.timers.tick(5000);
+  assert.equal(app.status().bound, true); assert.equal(dials, 1);
+  app.configure({ id: 'board-off' });
+  assert.deepEqual([f.state().owner, f.state().secret, f.state().boardCards], ['me', SECRET, false]);
+});
+test('私聊同一条提醒被飞书拒收 5 次就跳过并留一句话，后面同毫秒的两条照常各送一次（#22）', async t => {
   const f = fixture(t); await bound(f);
   const t0 = Date.now() + 1000;
   const events = ['坏的', '好的一', '好的二'].map(title => ({ t: t0, ev: 'Notify', title, msg: '待处理' }));
@@ -645,15 +752,16 @@ test('私聊同一条提醒连败 5 次就跳过，后面同毫秒的两条照�
   let tries = 0;
   const app = make({ CONF_DIR: f.dir, events: read, fetch: async (url, opts) => {
     if (url.includes('/auth/')) return { ok: true, json: async () => ({ code: 0, expire: 7200, tenant_access_token: 'fake' }) };
-    const title = JSON.parse(JSON.parse(opts.body).content).header.title.content;
-    if (title === '坏的') { tries++; throw Error(); }
+    const content = JSON.parse(JSON.parse(opts.body).content), title = content.header?.title.content ?? content.text;
+    if (title === '坏的') { tries++; return { ok: false, status: 400, json: async () => ({ code: 230028 }) }; }
     sent.push(title);
     return { ok: true, json: async () => ({ code: 0 }) };
   } });
   for (let i = 0; i < 4; i++) await assert.rejects(app.tick(), /飞书请求失败/);
-  await assert.rejects(app.tick(), /连续 5 次没发出去，已跳过/);
+  await assert.rejects(app.tick(), /一直没发出去，已跳过/);
   await app.tick(); await app.tick();
   assert.equal(tries, 5);
+  assert.match(sent.shift(), NOTICE);
   assert.deepEqual(sent, ['好的一', '好的二']);
 });
 test('手机工作流桥不接受文本工具代点批准、放行流程或改配置', t => {

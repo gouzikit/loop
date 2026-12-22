@@ -9,6 +9,7 @@ const { decide, projectAccess, flowTool } = require('./acp-policy.js');
 const { redactStyle } = require('./flow-private-output.js');
 const { agyEnv } = require('./platform/account-cli.js');
 const { storeDir } = require('./opencode-auth.js');
+const slotExit = require('./slot-exit.js');
 const ID = 'agy', HOST = capsOf(ID).name;
 const AGY_EFFORTS = ['low', 'medium', 'high', 'xhigh', 'max'];
 function validateEffort(e) {
@@ -62,7 +63,7 @@ function master({ HOME, CONF_DIR, getCfg, local, accounts, recordChat, ledger, s
   const scrubEnv = (slot) => {
     const env = agyEnv({ ...process.env }, accountHome(HOME, ID, slot), { windows: true });
     for (const k of Object.keys(env)) if (/API_KEY$|TOKEN$|SECRET$|PASSWORD$|^VPSC_/i.test(k)) delete env[k];
-    return env;
+    return slotExit.childEnv(env, CONF_DIR, ID, slot);
   };
   // 在终端接着聊（12-07 Windows 实测 agy --conversation <ACP 会话号> 能接上）：本机弹一个命令行窗口，
   // 用同一槽位环境、同一对话目录跑反重力自己的交互界面。那边改文件 / 跑命令由反重力当面问用户，不经白名单，也没有工作流工具。
@@ -182,6 +183,7 @@ function master({ HOME, CONF_DIR, getCfg, local, accounts, recordChat, ledger, s
       else if (pick) c.pick = pick;
       if (wantEffort !== undefined) c.effort = wantEffort;
       else if (effort) c.effort = effort;
+      await slotExit.ready(CONF_DIR, ID, slot, { home: HOME }); // 出口不通就不开跑
       const dir = chatDir(CONF_DIR, c.id);
       const env = scrubEnv(slot);
       run.marker = require('node:crypto').randomUUID();
@@ -203,10 +205,11 @@ function master({ HOME, CONF_DIR, getCfg, local, accounts, recordChat, ledger, s
       c.running = true; job.id = c.id; save();
       void round(c, job, text, dir, run);
       return brief(c);
-    } catch {
+    } catch (e) {
       if (lock) { runs.delete(lock.id); lock.running = false; }
       if (run.client) { runs.delete(c.id); await run.client.close(); }
       try { await accounts?.finish?.(job, false); } catch { /* 启动失败仅返回固定提示。 */ }
+      if (e?.slotExit) throw e; // 出口的问题照原话说，用户才知道去哪改
       throw Error('反重力主控未能启动，请检查账号与对话目录');
     }
   }

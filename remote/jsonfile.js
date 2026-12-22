@@ -50,6 +50,13 @@ function readJson(file, def) {
   try { return JSON.parse(fs.readFileSync(file, 'utf8')); } catch { return def; }
 }
 
+// 同上，但文件明明在、这会儿却读不出来（被占用、没权限）时照抛：拿默认值顶上再存回去，会把原来的内容冲掉
+function readJsonStrict(file, def) {
+  let text;
+  try { text = fs.readFileSync(file, 'utf8'); } catch (e) { if (e.code === 'ENOENT') return def; throw e; }
+  try { return JSON.parse(text); } catch { return def; }
+}
+
 // 限定本次打开时的长度，避免追着追加的记录一直读。超长坏行返回 null，后续行仍可读取。
 async function* logLines(file) {
   let fd;
@@ -110,4 +117,4 @@ async function readResponseJson(response, maxBytes) {
   try { return JSON.parse(buf.toString('utf8', 0, length).replace(/^\uFEFF/, '')); }
   catch { throw Object.assign(Error('返回的 JSON 格式不对'), { status: 502 }); }
 }
-module.exports = { writeJson, writeText, readJson, readResponseJson, logLines };
+module.exports = { writeJson, writeText, readJson, readJsonStrict, readResponseJson, logLines };

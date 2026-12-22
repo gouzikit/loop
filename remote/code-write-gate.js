@@ -46,7 +46,8 @@ function isReadOnlyCommand(cmd) {
     // 这三个有会写盘、会跑程序的参数，带变量就看不出最后是什么
     if (['git', 'find', 'rg'].includes(head) && part.includes('$')) return false;
     if (head === 'git') {
-      const sub = rest.find((w) => !w.startsWith('-'));
+      // 子命令前面只认不带值的这几个：--git-dir、--work-tree、--namespace 的值会被当成子命令看，后面真跑的却是别的（A9）
+      const sub = rest.find((w) => !/^(?:--no-pager|-p|--paginate|--no-optional-locks|--literal-pathspecs)$/.test(w));
       if (!READ_GIT.has(sub) || rest.some((w) => /^--(ou|exec|config-env)/.test(w) || w === '-c')) return false;
       return true;
     }

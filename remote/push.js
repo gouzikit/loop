@@ -6,7 +6,7 @@ const fs = require('fs');
 const fsp = fs.promises;
 const path = require('path');
 const crypto = require('crypto');
-const { writeJson } = require('./jsonfile.js');
+const { writeJson, readJsonStrict } = require('./jsonfile.js');
 
 const KINDS = {
   Flow: ['AI 工作流', '派单等批准 / 失败 / 完成 / 冲突、定时任务停用', true],
@@ -21,7 +21,11 @@ const TICK = 5e3, PER_MIN = 10, PAGE = 200, TRIES = 5;
 module.exports = function push({ CONF_DIR, events }) {
   const FILE = path.join(CONF_DIR, 'push.json');
   let cfg = { on: false, url: '', secret: '', kinds: {} };
-  try { cfg = { ...cfg, ...JSON.parse(fs.readFileSync(FILE, 'utf8')) }; } catch { /* 没配过 */ }
+  let unread = false; // 配置文件在、这会儿却读不出来：每轮再试，读到之前不许保存，免得把地址和密钥冲掉
+  function load() {
+    try { cfg = { ...cfg, ...readJsonStrict(FILE, {}) }; unread = false; } catch { unread = true; }
+  }
+  load();
   const kindOn = (k) => (cfg.kinds[k] === undefined ? KINDS[k] && KINDS[k][2] : Boolean(cfg.kinds[k]));
   const last = { at: 0, ok: null, err: '' };
   let sent = [], busy = false, fails = 0, retryAt = 0;
@@ -73,6 +77,7 @@ module.exports = function push({ CONF_DIR, events }) {
     try { await saveCfg(); } catch { /* 内存里已前移；存不上只是重启后可能重推这一批 */ }
   }
   async function tick() {
+    if (unread) load();
     if (!cfg.on || !cfg.url || busy) return;
     busy = true;
     try {
@@ -104,8 +109,10 @@ module.exports = function push({ CONF_DIR, events }) {
   }
   async function handle(p, M, q, body) {
     try {
+      if (unread) load();
       if (M === 'GET') return [200, state()];
       const b = await body();
+      if (unread) throw new Error('手机提醒设置这会儿读不出来，没有改动，请稍后再试');
       if (b.action === 'set') {
         if (b.url !== undefined) {
           const u = String(b.url || '').trim();

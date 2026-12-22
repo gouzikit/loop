@@ -41,9 +41,22 @@ function agyEnv(env, dir, { windows }) {
   }
   return env;
 }
+// 绑了出口的号登录时，不让 CLI 自己去开默认浏览器：那边不走这个号的出口，还带着别的号的网页登录。
+// - Claude、反重力按 PATH 找 rundll32 来开网页（12-22 用假程序实测）：PATH 里去掉系统目录就找不到，它们改为显示网址、等人贴回代码。
+// - Codex 直接问系统要默认浏览器的路径，拦不住，改用设备码登录（只显示网址和一次性代码，从不开浏览器）。
+const NO_BROWSER_ARGS = { codex: ['login', '--device-auth'] };
+function hideBrowser(env, win) {
+  if (!win) return Object.assign(env, { BROWSER: 'true' });
+  const root = path.win32.resolve(env.SystemRoot || env.SYSTEMROOT || 'C:\\Windows').toLowerCase();
+  for (const k of Object.keys(env)) if (k.toLowerCase() === 'path') env[k] = String(env[k]).split(';').filter(p => {
+    const dir = path.win32.resolve(p.replace(/"/g, '').replace(/%(?:SystemRoot|windir)%/ig, root) || '.').toLowerCase();
+    return p.trim() && dir !== root && !dir.startsWith(root + '\\');
+  }).join(';');
+  return env;
+}
 function login(tool, dir, bin, win, start = spawn, opts = {}) {
   if (!bin) throw Error('本机找不到官方 CLI，请在节点设置中选择程序');
-  const args = { codex: ['login'], claude: ['auth','login'], opencode: ['auth','login'], agy: [] }[tool];
+  const args = opts?.proxy && NO_BROWSER_ARGS[tool] || { codex: ['login'], claude: ['auth','login'], opencode: ['auth','login'], agy: [] }[tool];
   const [file, argv] = command(bin, args);
   const env = { ...process.env };
   for (const k of Object.keys(env)) if (/^(?:VPSC_|ANTHROPIC_|OPENAI_|CODEX_API_KEY$|CLAUDE_CODE_OAUTH_TOKEN$|GEMINI_API_KEY$|GOOGLE_API_KEY$|CLAUDECODE$|CODEX_HOME$|CLAUDE_CONFIG_DIR$)/i.test(k)) delete env[k];
@@ -52,6 +65,7 @@ function login(tool, dir, bin, win, start = spawn, opts = {}) {
     for (const k of ['HTTP_PROXY', 'HTTPS_PROXY', 'ALL_PROXY']) env[k] = env[k.toLowerCase()] = opts.proxy;
     const bypass = Object.entries(env).filter(([k]) => k.toLowerCase() === 'no_proxy').flatMap(([, v]) => String(v || '').split(','));
     env.NO_PROXY = env.no_proxy = [...new Set([...bypass, 'localhost', '127.0.0.1', '::1'].filter(Boolean))].join(',');
+    hideBrowser(env, win);
   }
   const caps = capsOf(tool);
   const { homeEnv } = caps.accounts;

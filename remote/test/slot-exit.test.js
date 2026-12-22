@@ -1,0 +1,233 @@
+'use strict';
+// 一号一出口：回环主进程起 CLI、查额度、登录、主控对话都走这个号绑定的出口；说不清就拦下，不退回直连
+const test = require('node:test');
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const net = require('node:net');
+const os = require('node:os');
+const path = require('node:path');
+const { EventEmitter } = require('node:events');
+const nc = require('../../local/node-config.js');
+const bridge = require('../../local/exit-bridge.js');
+const slotProxy = require('../../local/slot-proxy.js');
+const slotExit = require('../slot-exit.js');
+
+const NAME_RE = /^[\w-]{1,40}$/;
+function setup(t, executors = {}) {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'slot-exit-'));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true, maxRetries: 5 }));
+  const home = path.join(root, 'home'), conf = path.join(root, 'conf'), bin = path.join(root, 'fake.exe');
+  for (const d of [home, path.join(conf, 'flow'), path.join(home, '.claude-2'), path.join(home, '.codex-2')]) fs.mkdirSync(d, { recursive: true });
+  fs.writeFileSync(bin, '');
+  const d = nc.defaults(conf);
+  for (const id of ['claude', 'codex', 'agy', 'opencode']) d.executors[id] = { bin: '', ...(executors[id] && { bin, ...executors[id] }) };
+  nc.save(conf, { ...d, name: 'local-pc', enabled: false });
+  return { root, home, conf, bin, breakConfig() { fs.writeFileSync(path.join(conf, 'node.json'), '{"executors":'); } };
+}
+async function listener(t, onConn = () => {}) {
+  const socks = new Set();
+  const s = net.createServer(k => { socks.add(k); k.on('error', () => {}); k.on('close', () => socks.delete(k)); onConn(k); });
+  await new Promise(r => s.listen(0, '127.0.0.1', r));
+  t.after(() => new Promise(r => { for (const k of socks) k.destroy(); s.close(r); }));
+  return s.address().port;
+}
+const proxiesOf = env => Object.fromEntries(Object.entries(env || {}).filter(([k]) => /^(https?|all)_proxy$/i.test(k)));
+const fakeProc = () => { const p = new EventEmitter(); p.stdout = new EventEmitter(); p.stderr = new EventEmitter(); p.stdin = { on() {}, write() {}, end() {} }; p.kill = () => {}; p.pid = 0; setTimeout(() => p.emit('exit', 0), 30); return p; };
+
+test('node.json 读坏：取出口、写环境、预检都抛错；没有 node.json 照旧放行', async (t) => {
+  const h = setup(t, { claude: { slotProxies: { 2: 'http://127.0.0.1:9' } } });
+  assert.equal(slotExit.bound(h.conf, 'claude', '2').own, 'http://127.0.0.1:9');
+  assert.deepEqual(slotExit.childEnv({ A: '1', https_proxy: 'http://old' }, h.conf, 'claude', '3'), { A: '1', https_proxy: 'http://old' });
+  h.breakConfig();
+  const bad = /读不到账号的出口设置.*已拦截启动/;
+  assert.throws(() => slotExit.bound(h.conf, 'claude', '2'), bad);
+  assert.throws(() => slotExit.childEnv({}, h.conf, 'claude', '2'), bad);
+  await assert.rejects(slotExit.ready(h.conf, 'claude', '2'), e => bad.test(e.message) && e.status === 503);
+  fs.rmSync(path.join(h.conf, 'node.json'));
+  assert.equal((await slotExit.ready(h.conf, 'claude', '2')).addr, '');
+});
+
+test('账号或项目设置里写了别的代理：绑了出口的号拦下；写的就是这条、没绑出口的放行', async (t) => {
+  const port = await listener(t), own = 'http://127.0.0.1:' + port;
+  const h = setup(t, { claude: { slotProxies: { 2: own } } });
+  const proj = path.join(h.root, 'proj'), acct = path.join(h.home, '.claude-2', 'settings.json');
+  fs.mkdirSync(path.join(proj, '.claude'), { recursive: true });
+  const go = () => slotExit.ready(h.conf, 'claude', '2', { home: h.home, cwd: proj });
+  await go();
+  fs.writeFileSync(acct, JSON.stringify({ env: { HTTPS_PROXY: own + '/', NO_PROXY: 'localhost' } }));
+  await go();
+  fs.writeFileSync(acct, '\ufeff' + JSON.stringify({ env: { HTTPS_PROXY: 'http://127.0.0.1:7897' } }));
+  await assert.rejects(go(), /HTTPS_PROXY，会盖过它，已拦截启动/);
+  fs.writeFileSync(acct, '{"env":{"HTTPS_PROXY":"http://127.0.0.1:7897",}}');
+  await assert.rejects(go(), /已拦截启动/, '格式坏了又写着代理：按有冲突算');
+  fs.writeFileSync(acct, JSON.stringify({ env: { NO_PROXY: 'localhost,.anthropic.com' } }));
+  await assert.rejects(go(), /NO_PROXY/);
+  fs.rmSync(acct);
+  fs.writeFileSync(path.join(proj, '.claude', 'settings.local.json'), JSON.stringify({ env: { all_proxy: 'http://127.0.0.1:7897' } }));
+  await assert.rejects(go(), /settings\.local\.json 的 env 里写了 all_proxy/);
+  await slotExit.ready(h.conf, 'claude', '3', { home: h.home, cwd: proj });
+});
+
+test('socks5 出口：CLI 拿到的是本机 HTTP 转接，连接真的经上游出去；转接没开好时给没人听的地址', async (t) => {
+  const seen = [];
+  const port = await listener(t, k => {
+    let step = 0;
+    k.on('data', d => {
+      if (step++ === 0) return k.write(Buffer.from([5, 0]));
+      if (step === 2) { seen.push(d.subarray(5, 5 + d[4]).toString() + ':' + d.readUInt16BE(5 + d[4])); return k.write(Buffer.from([5, 0, 0, 1, 0, 0, 0, 0, 0, 0])); }
+      k.write('回:' + d);
+    });
+  });
+  const up = 'socks5://127.0.0.1:' + port, h = setup(t, { claude: { slotProxies: { 2: up } } });
+  assert.equal(bridge.cliUrlNow('socks5://127.0.0.1:1'), 'http://127.0.0.1:9');
+  assert.equal(await bridge.cliUrl('http://a:1'), 'http://a:1');
+  const { url } = await slotExit.ready(h.conf, 'claude', '2', { home: h.home });
+  assert.match(url, /^http:\/\/127\.0\.0\.1:\d+$/);
+  assert.equal(await bridge.cliUrl(up), url, '同一条上游只开一个');
+  assert.equal(slotExit.childEnv({}, h.conf, 'claude', '2').HTTPS_PROXY, url);
+  const got = await new Promise((resolve, reject) => {
+    const k = net.connect(Number(new URL(url).port), '127.0.0.1', () => k.write('CONNECT api.example.com:443 HTTP/1.1\r\nHost: api.example.com:443\r\n\r\n'));
+    let text = '';
+    k.on('error', reject).on('data', d => { text += d; if (/^HTTP\/1\.1 200/.test(text) && !/回:/.test(text)) k.write('hi'); if (/回:hi/.test(text)) { k.destroy(); resolve(text); } });
+  });
+  assert.match(got, /回:hi/);
+  assert.deepEqual(seen, ['api.example.com:443']);
+});
+
+test('回环主进程查 Codex 额度：走该号出口；设置读坏时不起进程', async (t) => {
+  const h = setup(t, { codex: { slotProxies: { 2: 'http://127.0.0.1:9' } } });
+  const id = Buffer.from(JSON.stringify({ email: 'x@example.invalid' })).toString('base64url');
+  fs.writeFileSync(path.join(h.home, '.codex-2', 'auth.json'), JSON.stringify({ tokens: { access_token: 'fake', refresh_token: 'fake', id_token: 'a.' + id + '.b' } }));
+  const envs = [];
+  const make = () => require('../ai.js')({ HOME: h.home, CONF_DIR: h.conf, NAME_RE, listSlotNames: () => ['default'], slotPaths: s => ({ dir: path.join(h.home, '.claude-' + s) }), loop: true,
+    spawn: (_b, _a, o) => { envs.push(o.env); return fakeProc(); } });
+  await make().quota('codex', '2', true);
+  assert.equal(envs.length, 1);
+  assert.match(envs[0].HTTPS_PROXY, /^http:\/\/127\.0\.0\.1:\d+$/);
+  assert.equal(Object.keys(proxiesOf(envs[0])).length >= 3, true);
+  h.breakConfig();
+  const q = await make().quota('codex', '2', true);
+  assert.equal(q.error, 'query_failed');
+  assert.match(q.detail, /读不到账号的出口设置/);
+  assert.equal(envs.length, 1);
+});
+
+test('官方登录：设置读坏时回 503、不开窗口', async (t) => {
+  const h = setup(t, { claude: { slotProxies: { 2: 'http://127.0.0.1:9' } } });
+  h.breakConfig();
+  let opened = 0;
+  const ai = require('../ai.js')({ HOME: h.home, CONF_DIR: h.conf, NAME_RE, listSlotNames: () => ['default', '2'], slotPaths: s => ({ dir: path.join(h.home, '.claude-' + s) }), loop: true,
+    loginConsole: async () => { opened++; } });
+  const [code, body] = await ai.handle('/ai/login', 'POST', null, async () => ({ tool: 'claude', slot: '2' }));
+  assert.equal(code, 503);
+  assert.match(body.error, /读不到账号的出口设置/);
+  assert.equal(opened, 0);
+});
+
+test('官方登录：绑了出口的号配套开隔离窗口；旧窗口没关就不登，窗口打不开带话回去；没绑的照旧', async (t) => {
+  const port = await listener(t);
+  const h = setup(t, { claude: { slotProxies: { 2: 'http://127.0.0.1:' + port } } });
+  fs.mkdirSync(path.join(h.home, '.claude-3'));
+  const logins = [], windows = [];
+  let fail = null;
+  const make = () => require('../ai.js')({ HOME: h.home, CONF_DIR: h.conf, NAME_RE, listSlotNames: () => ['default', '2', '3'], slotPaths: s => ({ dir: path.join(h.home, '.claude-' + s) }), loop: true,
+    openLoginWindow: async (_c, tool, slot) => { windows.push(tool + ':' + slot); if (fail) throw fail; },
+    loginConsole: async (_t, _d, _b, _s, opts) => { logins.push(opts?.proxy || ''); } });
+  const login = slot => make().handle('/ai/login', 'POST', null, async () => ({ tool: 'claude', slot }));
+  assert.deepEqual(await login('2'), [200, { ok: true }]);
+  assert.deepEqual([logins, windows], [['http://127.0.0.1:' + port], ['claude:2']]);
+  fail = Object.assign(Error('隔离窗口还开着，走的是旧出口'), { status: 409 });
+  const again = await login('2');
+  assert.equal(again[0], 409, JSON.stringify(again));
+  assert.equal(logins.length, 1);
+  fail = Error('未检测到 Chrome');
+  const [code, body] = await login('2');
+  assert.equal(code, 200);
+  assert.match(body.hint, /未检测到 Chrome.*先别用平时的浏览器打开/);
+  fail = null; windows.length = 0;
+  assert.deepEqual(await login('3'), [200, { ok: true }]);
+  assert.deepEqual([windows, logins.at(-1)], [[], '']);
+
+  // 真的那个函数：走绑定的出口，Codex 直接开填设备码的页面
+  const chromeExe = path.join(h.root, 'chrome.exe'), runs = [];
+  fs.writeFileSync(chromeExe, '');
+  const opts = { chromeExe, launch: (_e, a) => { runs.push(a); return { unref() {} }; } };
+  nc.update(h.conf, c => ({ executors: { ...c.executors, codex: { ...c.executors.codex, slotProxies: { 2: 'http://127.0.0.1:' + port } } } }));
+  await slotExit.openWindow(h.conf, 'claude', '2', opts);
+  await slotExit.openWindow(h.conf, 'codex', '2', opts);
+  assert.equal(await slotExit.openWindow(h.conf, 'claude', '3', opts), null);
+  assert.deepEqual(runs.map(a => a.at(-1)), ['https://claude.ai', 'https://auth.openai.com/codex/device']);
+  assert.ok(runs.every(a => a.includes('--proxy-server=http://127.0.0.1:' + port)));
+});
+
+test('官方登录：绑了出口就不让 CLI 开默认浏览器（PATH 去掉系统目录，Codex 用设备码）；没绑的不变', async () => {
+  const { login } = require('../platform/account-cli.js');
+  const run = async (tool, win, proxy) => {
+    let got;
+    await login(tool, os.tmpdir(), win ? 'C:\\cli\\' + tool + '.exe' : '/cli/' + tool, win, (_f, argv, o) => { got = { argv, env: o.env }; const p = new EventEmitter(); queueMicrotask(() => p.emit('exit', 0)); return p; }, proxy ? { proxy } : undefined);
+    return got;
+  };
+  const keep = { ...process.env };
+  try {
+    for (const k of Object.keys(process.env)) if (/^(path|systemroot)$/i.test(k)) delete process.env[k];
+    process.env.SystemRoot = 'C:\\Windows';
+    process.env.PATH = ['C:\\Windows\\system32', 'c:\\WINDOWS', '"C:\\Windows\\System32\\OpenSSH\\"', '%SystemRoot%\\System32\\Wbem', 'C:\\WindowsTools', 'D:\\node'].join(';');
+    assert.equal((await run('claude', true, 'http://127.0.0.1:1')).env.PATH, 'C:\\WindowsTools;D:\\node');
+    assert.equal((await run('claude', true)).env.PATH, process.env.PATH);
+    assert.equal((await run('codex', true, 'http://127.0.0.1:1')).env.VPSC_LOGIN_ARGS, '"login" "--device-auth"');
+    assert.equal((await run('codex', true)).env.VPSC_LOGIN_ARGS, '"login"');
+    const linux = await run('claude', false, 'http://127.0.0.1:1');
+    assert.deepEqual([linux.env.BROWSER, linux.env.PATH], ['true', process.env.PATH]);
+  } finally {
+    for (const k of Object.keys(process.env)) if (!(k in keep)) delete process.env[k];
+    Object.assign(process.env, keep);
+  }
+});
+
+test('主控对话：带上该号出口；出口断了不起进程，也不留空对话', async (t) => {
+  let port = await listener(t);
+  const h = setup(t, { claude: { slotProxies: { 2: 'http://127.0.0.1:' + port, 3: 'http://127.0.0.1:9' } } });
+  fs.mkdirSync(path.join(h.home, '.claude-3'));
+  const envs = [];
+  const chat = require('../flow-chat.js')({ HOME: h.home, CONF_DIR: h.conf, NAME_RE, bin: 'claude-bin', getCfg: () => ({ chatAuto: false }),
+    spawn: (_b, _a, o) => { envs.push(o.env); return fakeProc(); },
+    local: { env: { VPSC_EDITION: 'loop', VPSC_LOCAL_CONTROL: '1', VPSC_CONF_DIR: h.conf, VPSC_AGENT_PORT: '37690' }, dirs: () => [h.home] } });
+  const send = slot => chat.handle('/flow/chat', 'POST', new URLSearchParams(), async () => ({ action: 'send', text: '你好', slot }));
+  const bad = await send('3');
+  assert.equal(bad[0], 503);
+  assert.match(bad[1].error, /账号 3 专属代理 .*未就绪/);
+  assert.equal(envs.length, 0);
+  const list = await chat.handle('/flow/chat', 'GET', new URLSearchParams(), async () => ({}));
+  assert.equal((list[1].chats || []).length, 0);
+  assert.equal((await send('2'))[0], 200);
+  assert.equal(envs[0].HTTPS_PROXY, 'http://127.0.0.1:' + port);
+  chat.flush?.();
+});
+
+test('派单：具名账号的设置里另写了代理就不启动', async (t) => {
+  const port = await listener(t), h = setup(t, {});
+  const acct = path.join(h.home, '.claude-2');
+  fs.writeFileSync(path.join(acct, 'settings.json'), JSON.stringify({ env: { HTTPS_PROXY: 'http://127.0.0.1:7897' } }));
+  assert.throws(() => slotProxy.assertNoSettingsProxy('claude', '2', 'http://127.0.0.1:' + port, { configDir: acct }), /会盖过它/);
+  assert.doesNotThrow(() => slotProxy.assertNoSettingsProxy('codex', '2', 'http://127.0.0.1:' + port, { configDir: acct }));
+});
+
+test('节点会话「终端接着聊」：要走专属出口的号不给裸命令，没绑的照给', async (t) => {
+  const { createNodeCodeSessions } = require('../../local/node-code-session.js');
+  const h = setup(t), proj = path.join(h.root, 'proj');
+  fs.mkdirSync(proj);
+  t.mock.method(nc, 'projectInfo', async p => ({ root: fs.realpathSync.native(p) })); // 临时目录过不了项目目录检查，这里只绕过它
+  const ask = async (extra, claude) => {
+    const cfg = { enabled: true, isolation: 'off', ...extra, executors: { claude: { bin: h.bin, ...claude }, codex: { bin: '' }, agy: { bin: '' }, opencode: { bin: '' } },
+      projects: [{ id: 'p', label: 'p', path: proj, verify: [], executors: ['claude'] }] };
+    const n = createNodeCodeSessions({ dir: h.conf, owner: h.home, hostPlatform: 'linux', post: async () => ({}), getConfig: () => cfg, codeCliCaps: { claude: {} }, codeSpawn() { throw Error('不该起进程'); } });
+    try { return await n.handleRead({ kind: 'term-open', project: 'p', executor: 'claude', slot: '2', sessionId: 'cs12345678', sid: 'sid-1', permMode: 'ask', window: false }, cfg); }
+    finally { await n.stop(); }
+  };
+  for (const r of [await ask({}, { slotProxies: { 2: 'http://127.0.0.1:9' } }), await ask({ requireSlotProxy: true }, {})]) {
+    assert.equal(r.ok, false);
+    assert.equal(r.status, 409);
+    assert.match(r.error, /要走专属出口/);
+  }
+  assert.match((await ask({}, {})).data.cmd, /claude --resume sid-1/);
+});

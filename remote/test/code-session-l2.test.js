@@ -223,11 +223,11 @@ test('L2-05：bring-back 在终端忙时拒绝，并发回退 / 带回按目录�
   await new Promise(r => setImmediate(r));
   assert.deepEqual(order, ['start:1'], '第一次未完成前第二次绝不能开始');
   gates[0].resolve();
-  await p1;
+  await Promise.race([p1, p2]); // 两个同时抢锁，谁先都对；只认定 p1 先会互相等死
   await started[1].promise;
   assert.deepEqual(order, ['start:1', 'end:1', 'start:2']);
   gates[1].resolve();
-  await p2;
+  await Promise.all([p1, p2]);
   assert.deepEqual(order, ['start:1', 'end:1', 'start:2', 'end:2']);
   mockRevert.mock.restore();
 
@@ -250,11 +250,11 @@ test('L2-05：bring-back 在终端忙时拒绝，并发回退 / 带回按目录�
   await new Promise(r => setImmediate(r));
   assert.deepEqual(bbOrder, ['start:1']);
   bbGates[0].resolve();
-  await bp1;
+  await Promise.race([bp1, bp2]);
   await bbStarted[1].promise;
   assert.deepEqual(bbOrder, ['start:1', 'end:1', 'start:2']);
   bbGates[1].resolve();
-  await bp2;
+  await Promise.all([bp1, bp2]);
   assert.deepEqual(bbOrder, ['start:1', 'end:1', 'start:2', 'end:2']);
   mockBB.mock.restore();
   delete s.forkOf;

@@ -1,7 +1,7 @@
 'use strict';
 const crypto = require('crypto');
 const path = require('path');
-const { readJson, writeJson } = require('./jsonfile.js');
+const { readJson, readJsonStrict, writeJson } = require('./jsonfile.js');
 const { encode, decode, assemble } = require('./feishu-frame.js');
 const { hintText } = require('./flow-verify.js');
 const { DECIDE } = require('./flow-chat-pick.js');
@@ -10,7 +10,16 @@ const wsConnect = require('./ws-client.js');
 const { ymd } = require('./time.js');
 const BOARD_LIMIT = '今天的看板卡片已到上限，其余请到电脑看';
 const BOARD_STATUS = { triage: '待分拣', todo: '待办', doing: '进行中', review: '待审', blocked: '卡住', done: '完成', cancelled: '已取消' };
-const DAY = 86400e3, DESKTOP = '请到电脑控制台操作', EVENT_TRIES = 5;
+const DAY = 86400e3, DESKTOP = '请到电脑控制台操作';
+// 发不出去分三种（错误码见飞书「发送消息」和「通用错误码」两页）：
+//   这条不行：参数、敏感词、超长、防泄漏审查、卡片内容。连败 EVENT_TRIES 次就跳过这一条。
+//   路不通（road）：断网、令牌、限流、权限、应用停用，跟哪条都没关系。不计次数，隔久一点再试，通了接着发。
+//   分不清（unsure）：刚取到新令牌，这条却还是发不出去。放宽到 UNSURE_TRIES 次（约 20 分钟）才跳过，免得一条永远堵住后面。
+const EVENT_TRIES = 5, UNSURE_TRIES = 20, HOLD_MAX = 60e3;
+const BAD_CONTENT = new Set([230001, 230022, 230025, 230028, 230099]);
+const ROAD_CODES = new Set([230006, 230013, 230020, 230027, 230035, 230049, 230053]);
+const roadCode = code => code >= 99991000 && code < 99992000 || ROAD_CODES.has(code);
+const lostText = what => `有一${what}飞书没收下，请到电脑控制台查看`;
 // 权限和订阅在飞书开放平台设置。两版窗口从这里取向导内容，收信也按这里的名称分发。
 const SETUP = {
   permissions: ['im:message', 'im:message:send_as_bot', 'im:message.p2p_msg:readonly'],
@@ -30,8 +39,18 @@ module.exports = function feishuApp({ CONF_DIR, flow, board, chat, events, fetch
   now = Date.now, random = Math.random, later = setTimeout }) {
   const file = path.join(CONF_DIR, 'feishu-app.json');
   const beats = require('./flow-beat.js')({ CONF_DIR });
-  let cfg = readJson(file, {}) || {}, started = false, online = false, generation = 0, socket, retry, ping, poll;
-  let credentials = 0, attempt = 0, settings = {}, cached, loading, polling = false, eventFails = {}, chatQueue = Promise.resolve();
+  let cfg = {}, unread = false, started = false, online = false, generation = 0, socket, retry, ping, poll;
+  let credentials = 0, attempt = 0, settings = {}, cached, loading, polling = false, chatQueue = Promise.resolve();
+  // 配置文件在、这会儿却读不出来（被占用）：不能当成没配过，否则下一次保存会把绑定和密钥冲掉
+  function load() {
+    try { cfg = readJsonStrict(file, {}) || {}; unread = false; } catch { unread = true; }
+  }
+  load();
+  function reload() {
+    if (!unread) return;
+    load();
+    if (!unread && started) resetConnection();
+  }
   const configured = () => validCredentials(cfg.appId, cfg.secret);
   const enabled = () => configured() && cfg.enabled !== false; // 兼容已在收信的 VPS 旧配置
   // 关闭再开启时仍绑定同一个人，但旧的异步操作不能接着派单或记投递进度。
@@ -48,6 +67,7 @@ module.exports = function feishuApp({ CONF_DIR, flow, board, chat, events, fetch
     return safe.replace(/\bou_[a-zA-Z0-9_-]+|\bt-[a-zA-Z0-9_-]{20,}/g, '***');
   }
   function save(changes) {
+    if (unread) throw Error('飞书配置这会儿读不出来，没有改动，请稍后再试');
     const next = { ...cfg, ...changes };
     if (!writeJson(file, next)) throw Error('飞书状态保存失败');
     cfg = next;
@@ -57,6 +77,8 @@ module.exports = function feishuApp({ CONF_DIR, flow, board, chat, events, fetch
     if (!cfg.p2pHash && id) save({ p2pHash: chatHash(id) });
   }
   function configure(b) {
+    reload();
+    if (unread) throw Error('飞书配置这会儿读不出来，没有改动，请稍后再试');
     if (b.id === 'save' || b.id === 'test') {
       const appId = b.appId, changed = appId !== cfg.appId;
       const secret = b.id === 'test' && !changed && !b.secret ? cfg.secret : b.secret;
@@ -72,28 +94,58 @@ module.exports = function feishuApp({ CONF_DIR, flow, board, chat, events, fetch
     } else if (!configured()) throw Error('请先设置飞书应用');
     else if (b.id === 'on' || b.id === 'off') {
       if (enabled() === (b.id === 'on')) return status();
-      save({ enabled: b.id === 'on', ...(b.id === 'off' && { challenge: null }) });
+      // 关着的时候攒下的旧提醒不补推；没发完的回复照旧接着发
+      save({ enabled: b.id === 'on', ...(b.id === 'off' ? { challenge: null } : cfg.owner && { cursor: eventsEnd() }) });
       resetConnection();
-      if (!enabled()) beats.beat('feishu-ws', true, '已在窗口关闭飞书私聊');
+      if (!enabled()) { beats.beat('feishu-ws', true, '已在窗口关闭飞书私聊'); roadOpen('已在窗口关闭飞书私聊'); }
     } else if (b.id === 'bind' && !cfg.owner) {
       if (!enabled()) throw Error('请先开启飞书私聊');
       const code = String(crypto.randomInt(1000000)).padStart(6, '0');
       save({ challenge: { hash: digest(code), until: now() + 600e3, tries: 10 } });
       return { ...status(), code };
-    } else if (b.id === 'unbind') save(unbound());
+    } else if (b.id === 'unbind') { save(unbound()); roadOpen('已解绑'); }
     else throw Error('请先解绑或重新选择操作');
     return status();
   }
   async function post(route, body, token) {
-    let code = '';
+    let code = '', feishu = 0;
     try {
       const r = await fetch('https://open.feishu.cn' + route, { method: 'POST', redirect: 'error', signal: AbortSignal.timeout(10000),
         headers: { 'content-type': 'application/json', ...(token ? { authorization: 'Bearer ' + token } : {}) }, body: JSON.stringify(body) });
       const j = await r.json().catch(() => null);
       // 只带数字错误码（缺权限、机器人没启用等），不带响应原文：供应商响应 / URL 可能包含凭证。
-      if (!r.ok || j?.code !== 0) { code = Number.isSafeInteger(j?.code) ? String(j.code) : 'HTTP ' + r.status; throw Error(); }
+      if (!r.ok || j?.code !== 0) {
+        if (Number.isSafeInteger(j?.code)) feishu = j.code;
+        code = feishu ? String(feishu) : 'HTTP ' + r.status; throw Error();
+      }
       return j;
-    } catch { throw Error('飞书请求失败' + (code ? '（错误码 ' + code + '）' : '')); }
+    } catch { throw Object.assign(Error('飞书请求失败' + (code ? '（错误码 ' + code + '）' : '')), { feishu }); }
+  }
+  // 路不通时大家一起歇：头两次照常 5 秒一轮，之后 10 秒、20 秒……最多隔 1 分钟；发成一条或长连接重新连上就恢复
+  let hold = { n: 0, until: 0, since: 0 };
+  function roadBlocked(err) {
+    const n = hold.n + 1, since = hold.since || now();
+    hold = { n, since, until: n < 3 ? 0 : now() + Math.min(HOLD_MAX, 5e3 * 2 ** (n - 2)) };
+    if (now() - since > 1800e3 && beats.state()['feishu-push']?.ok !== false) beats.beat('feishu-push', false, '提醒发不出去，会一直重试：' + redact(err.message));
+  }
+  function roadOpen(note = '恢复发送') {
+    hold = { n: 0, until: 0, since: 0 };
+    if (beats.state()['feishu-push']?.ok === false) beats.beat('feishu-push', true, note);
+  }
+  // 记这一条的失败次数，返回 true = 到次数了，该跳过
+  const strikes = new Map();
+  function strikeOut(key, err) {
+    if (err.road) return false;
+    const n = (strikes.get(key) || 0) + 1;
+    strikes.set(key, n);
+    if (n < (err.unsure ? UNSURE_TRIES : EVENT_TRIES)) return false;
+    strikes.delete(key);
+    return true;
+  }
+  // 跳过了要让人知道：排一句纯文字，和主控回复一起发；已经排着一句就不重复
+  function withNotice(replies, what, key) {
+    if (replies.some(r => r.lost)) return replies;
+    return [...replies, { receipt: lostText(what), uuid: digest([cfg.binding, 'lost', key].join(':')).slice(0, 48), lost: true }];
   }
   async function endpoint(appId, secret) {
     const { data } = await post('/callback/ws/endpoint', { AppID: appId, AppSecret: secret });
@@ -117,17 +169,27 @@ module.exports = function feishuApp({ CONF_DIR, flow, board, chat, events, fetch
   async function send(to, content, kind = 'text', binding = currentBinding(), uuid) {
     if (!active(binding) || !to || to !== cfg.owner) return;
     const version = credentials;
+    let fresh = false;
     if (!cached || cached.until <= now()) {
       if (!loading) loading = post('/open-apis/auth/v3/tenant_access_token/internal', { app_id: cfg.appId, app_secret: cfg.secret })
         .then(j => {
           if (version !== credentials || !j.tenant_access_token) throw Error('飞书凭证不可用');
           cached = { token: j.tenant_access_token, until: now() + (j.expire - 300) * 1000 };
         }).finally(() => { if (version === credentials) loading = null; });
-      await loading;
+      try { await loading; } catch (e) { throw Object.assign(e, { road: true }); }
+      fresh = true;
     }
     if (!active(binding)) return;
     const safe = JSON.stringify(kind === 'text' ? { text: content } : content, (_, value) => typeof value === 'string' ? redact(value) : value);
-    const res = await post('/open-apis/im/v1/messages?receive_id_type=open_id', { receive_id: to, msg_type: kind, content: safe, uuid }, cached.token);
+    let res;
+    try {
+      res = await post('/open-apis/im/v1/messages?receive_id_type=open_id', { receive_id: to, msg_type: kind, content: safe, uuid }, cached.token);
+    } catch (e) {
+      if (BAD_CONTENT.has(e.feishu)) throw e;
+      if (version === credentials) cached = null; // 令牌可能已失效；重试时先取令牌，取得到就说明网是通的
+      throw Object.assign(e, !fresh || roadCode(e.feishu) ? { road: true } : { unsure: true });
+    }
+    if (version === credentials) roadOpen();
     if (active(binding)) rememberPrivateChat(res.data?.chat_id);
     return res.data?.message_id;
   }
@@ -287,13 +349,35 @@ module.exports = function feishuApp({ CONF_DIR, flow, board, chat, events, fetch
     if (!result) return '卡片已失效';
     return result === BOARD_LIMIT ? '单已变化，' + result : '单已变化，已发新卡片';
   }
+  const rowIndex = n => n.kind === 'board' ? n.id : n.kind + ':' + n.id;
+  // 一张卡发不出去不能一直挡住后面的：到次数就跳过，留一句话
+  async function boardStep(key, binding, run, skip) {
+    try { await run(); strikes.delete(key); }
+    catch (err) {
+      if (!active(binding) || !strikeOut(key, err)) throw err;
+      skip();
+      throw Error('这张看板卡一直没发出去，已跳过：' + err.message);
+    }
+  }
+  const resting = new Map(); // 还没做成卡就失败的（读单出错）：十分钟后再试
+  function skipCard(index) {
+    const d = cfg.board?.retry?.index === index ? cfg.board.retry : null;
+    if (!d) { resting.set(index, now() + 600e3); return; }
+    // 按「这一版发过了」记账，状态或原因变了再发
+    save({ board: { ...cfg.board, retry: undefined, sent: { ...cfg.board.sent, [index]: { key: d.key, status: d.status, at: now() } } },
+      replies: withNotice(cfg.replies || [], '张看板卡', d.uuid) });
+  }
   async function boardTick(binding) {
     if (!board) return;
     if (Object.values(cfg.board?.messages || {}).some(m => now() - m.at >= 7 * DAY)) saveBoard({ messages: keptMessages() });
     if (cfg.boardCards === false) return;
     for (const [token, { id }] of Object.entries(cfg.board?.refresh || {})) {
       if (!active(binding) || cfg.boardCards === false) return;
-      await refreshBoard(id, token, binding);
+      await boardStep('refresh:' + token, binding, () => refreshBoard(id, token, binding), () => {
+        const refresh = { ...cfg.board.refresh };
+        delete refresh[token];
+        save({ board: { ...cfg.board, refresh }, replies: withNotice(cfg.replies || [], '张看板卡', token) });
+      });
     }
     if (!active(binding) || cfg.boardCards === false) return;
     const { needs } = await boardNeeds();
@@ -302,15 +386,17 @@ module.exports = function feishuApp({ CONF_DIR, flow, board, chat, events, fetch
       await deliverBoard(null, binding);
       return;
     }
+    const deliver = row => boardStep('board:' + rowIndex(row), binding, () => deliverBoard(row, binding), () => skipCard(rowIndex(row)));
     const retry = cfg.board?.retry;
     if (retry) {
-      const row = needs.find(n => (n.kind === 'board' ? n.id : n.kind + ':' + n.id) === retry.index);
-      if (row && now() - retry.at < DAY) await deliverBoard(row, binding);
+      const row = needs.find(n => rowIndex(n) === retry.index);
+      if (row && now() - retry.at < DAY) await deliver(row);
       else if (active(binding)) saveBoard({ retry: undefined });
     }
     for (const row of needs) {
       if (!active(binding) || cfg.boardCards === false) return;
-      await deliverBoard(row, binding);
+      if (resting.get(rowIndex(row)) > now()) continue;
+      await deliver(row);
       if (todayCount(ymd(now())) >= 40) break;
     }
   }
@@ -569,67 +655,83 @@ module.exports = function feishuApp({ CONF_DIR, flow, board, chat, events, fetch
   let boardPolling;
   async function tick() {
     if (!enabled() || !cfg.owner) return;
+    const rest = hold.until - now();
+    if (rest > 0 && rest <= HOLD_MAX) return; // 超过上限是系统时间被往回拨了，不等
     // 流程事件积压时仍按时读看板；两边各自保留进度，失败各自重试。
     boardPolling ??= boardTick(currentBinding()).finally(() => { boardPolling = null; });
     const results = await Promise.allSettled([boardPolling, tickEvents()]);
-    const failed = results.find(r => r.status === 'rejected');
-    if (failed) throw failed.reason;
+    const failed = results.filter(r => r.status === 'rejected').map(r => r.reason);
+    const blocked = failed.find(e => e?.road || e?.unsure);
+    if (blocked) roadBlocked(blocked);
+    if (failed.length) throw failed[0];
   }
   // 绑定时记下当前末尾，之前的旧事件不推；同步取，校验和保存之间不让出。取不到就退回旧版的时间位置
   function eventsEnd() {
     try { return events?.end?.() || now(); } catch { return now(); }
+  }
+  // 普通回复按位置读取；回退后的回执单独保存，发送失败只重试回执。
+  async function deliverReply(r, owner, binding) {
+    if (r.receipt || (r.fallback && cfg.agyFallback?.enabled !== false)) {
+      if (!r.receipt) {
+        if (!claim('fallback:' + r.fallback.key)) r.receipt = '这条消息的回退已处理，请在控制台核对单号';
+        else if (quotaState().empty) r.receipt = 'Claude 本轮额度不足，反重力也没额度';
+        else r.receipt = await agyJob(r.fallback.text, 'Claude 额度紧（' + r.slot + ' 本轮额度报错）');
+        if (!active(binding)) return;
+        save({ replies: cfg.replies });
+      }
+      await send(owner, r.receipt, 'text', binding, r.uuid || digest([binding.id, r.id, r.n, 'fallback'].join(':')).slice(0, 48));
+    } else {
+      const [code, c] = await chat.handle('/flow/chat', 'GET', new URLSearchParams({ id: r.id, after: r.n - 1 }));
+      if (!active(binding)) return;
+      const m = code === 200 && c.msgs.find(m => m.n === r.n);
+      const parts = Array.from(m?.text || '回复记录已过期，请在控制台查看');
+      for (let offset = 0; offset < parts.length; offset += 3500) {
+        const text = parts.slice(offset, offset + 3500).join('');
+        const msg = offset + 3500 < parts.length ? card('主控 Claude 回复', [text]) : chatCard('主控 Claude 回复', text, r.id, r.slot);
+        await send(owner, msg, 'interactive', binding, digest([binding.id, r.id, r.n, offset].join(':')).slice(0, 48));
+      }
+    }
+    if (active(binding)) save({ replies: cfg.replies.filter(item => item !== r) });
   }
   async function tickEvents() {
     if (polling || !cfg.owner) return;
     const { owner } = cfg, binding = currentBinding();
     polling = true;
     try {
-      // 普通回复按位置读取；回退后的回执单独保存，发送失败只重试回执。
+      let failed; // 一条回复发不出去不挡后面的回复和提醒，最后再报
       for (const r of cfg.replies || []) {
         if (!active(binding)) return;
-        if (r.receipt || (r.fallback && cfg.agyFallback?.enabled !== false)) {
-          if (!r.receipt) {
-            if (!claim('fallback:' + r.fallback.key)) r.receipt = '这条消息的回退已处理，请在控制台核对单号';
-            else if (quotaState().empty) r.receipt = 'Claude 本轮额度不足，反重力也没额度';
-            else r.receipt = await agyJob(r.fallback.text, 'Claude 额度紧（' + r.slot + ' 本轮额度报错）');
-            if (!active(binding)) return;
-            save({ replies: cfg.replies });
-          }
-          await send(owner, r.receipt, 'text', binding, r.uuid || digest([binding.id, r.id, r.n, 'fallback'].join(':')).slice(0, 48));
-          if (active(binding)) save({ replies: cfg.replies.filter(item => item !== r) });
-          continue;
+        const key = 'reply:' + (r.uuid || r.id + ':' + r.n);
+        try { await deliverReply(r, owner, binding); strikes.delete(key); }
+        catch (err) {
+          if (err.road || !active(binding)) throw err;
+          failed ??= err;
+          if (!strikeOut(key, err)) continue;
+          const others = cfg.replies.filter(item => item !== r);
+          save({ replies: r.lost ? others : withNotice(others, '条主控回复', key) });
         }
-        const [code, c] = await chat.handle('/flow/chat', 'GET', new URLSearchParams({ id: r.id, after: r.n - 1 }));
-        if (!active(binding)) return;
-        const m = code === 200 && c.msgs.find(m => m.n === r.n);
-        const parts = Array.from(m?.text || '回复记录已过期，请在控制台查看');
-        for (let offset = 0; offset < parts.length; offset += 3500) {
-          const text = parts.slice(offset, offset + 3500).join('');
-          const msg = offset + 3500 < parts.length ? card('主控 Claude 回复', [text]) : chatCard('主控 Claude 回复', text, r.id, r.slot);
-          await send(owner, msg, 'interactive', binding, digest([binding.id, r.id, r.n, offset].join(':')).slice(0, 48));
-        }
-        if (!active(binding)) return;
-        save({ replies: cfg.replies.filter(item => item !== r) });
       }
-      if (!events) return;
-      // 按事件位置逐条投递（#22），送达一条前移一条；失败用相同 uuid 重试，同一条连败 EVENT_TRIES 次就跳过。
-      // 旧版存的是毫秒时间，读一次后换成位置。
-      const { list, next } = await events(cfg.cursor, { limit: 50 });
-      for (const e of list) {
-        if (!active(binding)) return;
-        try {
-          await notification(e);
-        } catch (err) {
-          const n = eventFails.pos === e.pos ? eventFails.n + 1 : 1;
-          eventFails = { pos: e.pos, n };
-          if (n < EVENT_TRIES) throw err;
-          if (active(binding)) save({ cursor: e.pos });
-          throw Error(`这条提醒连续 ${n} 次没发出去，已跳过：${err.message}`);
-        }
-        if (active(binding)) save({ cursor: e.pos });
-      }
-      if (!list.length && next && next !== cfg.cursor && active(binding)) save({ cursor: next }); // 换了机器 / 旧版时间位置
+      await deliverEvents(binding);
+      if (failed) throw failed;
     } finally { polling = false; }
+  }
+  // 按事件位置逐条投递（#22），送达一条前移一条；失败用相同 uuid 重试，这条一直不行才跳过。
+  // 旧版存的是毫秒时间，读一次后换成位置。
+  async function deliverEvents(binding) {
+    if (!events || !active(binding)) return;
+    const { list, next } = await events(cfg.cursor, { limit: 50 });
+    for (const e of list) {
+      if (!active(binding)) return;
+      const key = 'event:' + e.pos;
+      try { await notification(e); strikes.delete(key); }
+      catch (err) {
+        if (!active(binding) || !strikeOut(key, err)) throw err;
+        save({ cursor: e.pos, replies: withNotice(cfg.replies || [], '条提醒', key) });
+        throw Error('这条提醒一直没发出去，已跳过：' + err.message);
+      }
+      if (active(binding)) save({ cursor: e.pos });
+    }
+    if (!list.length && next && next !== cfg.cursor && active(binding)) save({ cursor: next }); // 换了机器 / 旧版时间位置
   }
 
   function disconnect() {
@@ -703,14 +805,15 @@ module.exports = function feishuApp({ CONF_DIR, flow, board, chat, events, fetch
         } catch (e) { beats.beat('feishu-msg', false, redact(String(e?.message || '处理失败')).slice(0, 120)); ack(500); } finally { clearTimeout(deadline); }
       }
       socket = connect(data.URL, {
-        open() { if (gen === generation) { online = true; lastPong = now(); beats.beat('feishu-ws', true, '长连接已建立'); heartbeat(); } },
+        open() { if (gen === generation) { online = true; hold = { ...hold, n: 0, until: 0 }; lastPong = now(); beats.beat('feishu-ws', true, '长连接已建立'); heartbeat(); } },
         message: bytes => message(bytes).catch(lost), close: lost,
       });
     } catch { lost(); }
   }
   function resetConnection() {
     disconnect(); clearInterval(poll);
-    credentials++; cached = loading = null; settings = {}; attempt = 0;
+    credentials++; cached = loading = null; settings = {}; attempt = 0; hold = { n: 0, until: 0, since: 0 };
+    if (started && unread) { poll = setInterval(reload, 5000); poll.unref(); return; }
     if (!started || !enabled()) return;
     startConnection();
     poll = setInterval(() => tick().catch(() => { /* 保留游标，下轮重试 */ }), 5000); poll.unref();
