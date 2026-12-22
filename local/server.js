@@ -1020,7 +1020,11 @@ async function handle(req, res, u, uploadTimer) {
       saveConfig(patch);
       return json(res, 200, { ok: true });
     }
-    if (p === '/api/quit' && req.method === 'POST') { json(res, 200, { ok: true }); return setTimeout(shutdown, 200); }
+    if (p === '/api/quit' && req.method === 'POST') {
+      json(res, 200, { ok: true });
+      if (auth.cli(req)) closeWindow(); // 不是从窗口里点的退出（更新小助手）：窗口一起关，别留下连不上的空窗口
+      return setTimeout(shutdown, 200);
+    }
     if (opsHandle && await opsHandle(p, req, res, { json, readBody })) return;
     if (setupHandle && await setupHandle(p, req, res, u)) return;
     if (updater && await updater.handle(p, req, res)) return;

@@ -46,9 +46,9 @@ async function localAccountPage(tool = AI.localTool || 'codex') {
     if (AI.localTool === tool && S.features.usageLocal && ['codex','claude'].includes(tool)) await loadAiStats(tool);
   } catch (e) { box.textContent = friendlyErr(e); }
 }
-async function localLogin(slot) {
+async function localLogin(slot, extra) {
   const tool = AI.localTool;
-  const opened = await vps('/ai/login', { method: 'POST', body: { tool, slot } });
+  const opened = await vps('/ai/login', { method: 'POST', body: { tool, slot, ...extra } });
   if (opened?.hint) toast(opened.hint, 'warn');
   let state;
   do {

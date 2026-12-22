@@ -286,7 +286,7 @@ test('程序包解到一半失败，报告原因并清理 app.new，运行目录
 });
 
 // 执行真正传给 node -e 的脚本。目录换名用临时文件，Windows 注册表、启动器和时钟用替身。
-async function swap(t, { regError, logError, failSwap, busyRestores = 0, portable } = {}) {
+async function swap(t, { regError, logError, failSwap, busyRestores = 0, portable, hello = () => '2.0.1', busy = () => false, quit = () => {} } = {}) {
   const inst = fs.mkdtempSync(path.join(os.tmpdir(), 'vpsc-swap-'));
   t.after(() => fs.rmSync(inst, { recursive: true, force: true }));
   const state = path.join(inst, 'state'), app = path.join(inst, 'app'), next = app + '.new', old = app + '.old';
@@ -316,15 +316,34 @@ async function swap(t, { regError, logError, failSwap, busyRestores = 0, portabl
     },
     spawn() { const v = path.join(app, 'VERSION'); launches.push(fs.existsSync(v) ? fs.readFileSync(v, 'utf8') : '无运行目录'); return { unref() {} }; },
   };
-  const auth = { readToken() {}, existingInstance: async () => ({ version: '2.0.1' }) };
+  let asks = 0;
+  const auth = { readToken: () => 'k', existingInstance: async () => { const version = hello(++asks); if (!version) throw Error('没人答'); return { version }; },
+    portBusy: async () => busy(asks), quitInstance: async (...a) => { launches.push('退出 ' + a.join()); return quit(); } };
   const modules = { fs: io, path, child_process: child, [path.join(app, 'local', 'caller-auth.js')]: auth };
   await require('node:vm').runInNewContext(update.SWAP, {
     process: proc, require: id => modules[id], setTimeout: queueMicrotask,
     console: { error(...parts) { errors.push(parts.join(' ')); } },
   });
   const log = logError === 'both' ? '' : fs.readFileSync(path.join(logError ? state : inst, 'update.log'), 'utf8');
-  return { log, reg, launches, proc, inst, old, errors, restores };
+  return { log, reg, launches, proc, inst, old, errors, restores, asks };
 }
+
+test('换文件时旧版又被打开占着端口：让它退出再启动新版，不误判成新版坏了；怎么都起不来才换回', async t => {
+  const race = await swap(t, { hello: n => n < 3 ? '2.0.0' : '2.0.1' });
+  assert.deepEqual(race.launches, ['2.0.1', '退出 3900,k', '2.0.1', '退出 3900,k', '2.0.1']);
+  assert.match(race.log, /占着端口的还是 2\.0\.0/); assert.match(race.log, /新版本已运行 2\.0\.1/);
+  assert.equal(fs.existsSync(path.join(race.inst, 'update-failed.json')), false);
+  const stuck = await swap(t, { hello: () => '2.0.0', quit() { throw Error('HTTP 403'); } });
+  assert.match(stuck.log, /处理旧实例失败：HTTP 403/); assert.match(stuck.log, /没起来（端口上是 2\.0\.0），换回 2\.0\.0/);
+  assert.equal(stuck.launches.at(-1), '2.0.0');
+  // 没人听端口：40 次（约 20 秒）就换回；有程序在听、只是还没答话：多等
+  const dead = await swap(t, { hello: () => null });
+  assert.equal(dead.asks, 40); assert.equal(JSON.parse(fs.readFileSync(path.join(dead.inst, 'update-failed.json'))).why, 'start');
+  const slow = await swap(t, { hello: n => n > 90 ? '2.0.1' : null, busy: () => true });
+  assert.match(slow.log, /新版本已运行/); assert.deepEqual(slow.launches, ['2.0.1']);
+  const hung = await swap(t, { hello: () => null, busy: () => true });
+  assert.equal(hung.asks, 120); assert.match(hung.log, /换回 2\.0\.0/);
+});
 
 test('换版成功才记启动确认，免安装版不改注册表，日志和注册表失败能追查', async t => {
   const ok = await swap(t);

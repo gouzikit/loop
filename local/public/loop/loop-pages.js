@@ -159,7 +159,7 @@
     const k = tool + ':' + a.slot, cool = A.cool.get(k), out = [];
     if (a.loggedIn) out.push(['relogin', '重新登录']);
     if (ownKeys()) {
-      out.push(['browser-login', '隔离窗口登录', '独立 Chrome 配置目录 + 安全 DoH / 防 WebRTC 泄露 + 绑定专属代理，防网页串号']);
+      out.push(['browser-login', '隔离窗口登录', '在这个号专用的 Chrome 里重新登录，不用平时的浏览器，防网页串号']);
       out.push(['slot-proxy', slotProxyLabel(tool, a.slot) ? '修改专属代理…' : '绑定专属代理…', '为该账号指定独立出口，端口离线时自动拦截（Fail-Closed）']);
       out.push(['probe-ip', '核验出口 IP', '经该账号专属代理实测出口 IP 与地区']);
     }
@@ -553,19 +553,26 @@
 
   // ---- 动作 ----
   const acc = (k) => { const i = k.indexOf(':'); const tool = k.slice(0, i), slot = k.slice(i + 1); return { tool, slot, a: (A.lists[tool]?.accounts || []).find((x) => x.slot === slot) || { slot } }; };
-  async function login(tool, slot) {
+  // isolated：没绑出口的号也在隔离窗口里登录（绑了出口的本来就是）
+  async function login(tool, slot, isolated) {
     const key = tool + ':' + slot;
     if (A.logins.has(key)) return toast('登录窗口已经打开了，先在那边登完', 'warn');
     const exit = SUBS.some((p) => p.tool === tool) && (slotProxyLabel(tool, slot) || defaultProxyLabel(tool));
-    if (exit && !await ask(`登录 ${slot}（出口 ${exit}）`, {
-      text: '会打开两个窗口：官方登录终端，和这个号专用的隔离浏览器。网页那一步只在隔离浏览器里做，平时的浏览器不走这个号的出口。\n'
+    if ((exit || isolated) && !await ask(`登录 ${slot}（${exit ? '出口 ' + exit : '没绑专属出口'}）`, {
+      text: '会打开两个窗口：官方登录终端，和这个号专用的隔离浏览器。网页那一步只在隔离浏览器里做' + (exit ? '，平时的浏览器不走这个号的出口。\n' : '。\n')
         + (tool === 'codex' ? '1. 在隔离浏览器里登录这个号\n2. 把终端里显示的一次性代码填进去\nTeam / 企业工作区要管理员先开「设备码授权」。'
           : '1. 隔离浏览器会先打开官网：就算已经登录着，也还没完成\n2. 复制终端里显示的整条网址，贴到隔离浏览器里打开，登录并授权\n3. 网页给出代码后，贴回终端按回车'), ok: '开始登录' })) return;
     if (A.logins.has(key)) return;
     A.logins.add(key); paint();
     AI.localTool = tool;
     toast('正在打开官方登录窗口。登录结束后会重新检测，请留意这里的登录状态。');
-    try { await localLogin(slot); }
+    try {
+      if (isolated && !exit) {
+        const r = await nodeApi({ action: 'slot-browser-login', executor: tool, slot, ...(tool === 'codex' && { url: 'https://auth.openai.com/codex/device' }) });
+        if (r?.settingsWarning) toast(r.settingsWarning, 'warn');
+        await localLogin(slot, { noBrowser: true });
+      } else await localLogin(slot);
+    }
     catch (e) { toast(err(e), 'err'); }
     finally {
       A.logins.delete(key); paint();
@@ -657,11 +664,6 @@
         else toast(`体检完成：${okN}/${list.length} 个出口在线${warnN ? `（${warnN} 个地区受限）` : ''}，请查看各账号标签`, 'warn');
       }
     } finally { A.ipBusy.delete(busyKey); paint(); }
-  }
-  async function browserLogin(tool, slot) {
-    const r = await nodeApi({ action: 'slot-browser-login', executor: tool, slot });
-    if (r?.settingsWarning) toast(r.settingsWarning, 'warn');
-    toast(`已打开 ${slot} 隔离 Chrome 窗口${r?.proxyLabel ? '（出口 ' + r.proxyLabel + '）' : '（未绑定专属代理）'}，请在该窗口完成网页登录`, 'ok');
   }
   // ---- 多号独立 IP 向导（Clash Verge 脚本生成 + 一键绑定端口） ----
   const WIZ = { tool: 'claude', script: '', mappings: [], slots: [] };
@@ -816,7 +818,7 @@
     'payg-login': () => login('opencode', 'default'),
     menu: (b) => { A.menu = A.menu === b.dataset.k ? '' : b.dataset.k; paint(); document.querySelector('#page-claude .lpa-pop button')?.focus(); },
     relogin: (b) => { const { tool, slot } = acc(b.dataset.k); return login(tool, slot); },
-    'browser-login': (b) => { const { tool, slot } = acc(b.dataset.k); return browserLogin(tool, slot); },
+    'browser-login': (b) => { const { tool, slot } = acc(b.dataset.k); return login(tool, slot, true); },
     'slot-proxy': (b) => { const { tool, slot } = acc(b.dataset.k); return slotProxyEdit(tool, slot); },
     'probe-ip': (b) => { const { tool, slot } = acc(b.dataset.k); return probeSlots(tool, [slot]); },
     'probe-all': (b) => probeSlots(b.dataset.tool),

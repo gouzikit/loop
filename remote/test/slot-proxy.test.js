@@ -587,4 +587,5 @@ test('隔离窗口：带账密的 SOCKS5 经本机转接真连到上游，账密
   const old = JSON.parse(fs.readFileSync(record, 'utf8'));
   fs.writeFileSync(record, JSON.stringify({ ...old, proxy: `http://127.0.0.1:${await unusedPort()}` }));
   await assert.rejects(open(), (e) => e.status === 409 && /上次运行时开的/.test(e.message));
+  await release(); // Windows：先放开占着的文件，临时目录才删得掉
 });

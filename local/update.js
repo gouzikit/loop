@@ -113,8 +113,26 @@ const hello = async () => { try { const auth = require(path.join(A, 'local', 'ca
   regVer(ver);
   log('已换成 ' + ver + '，启动');
   launch();
-  for (let i = 0; i < 40; i++) { await sleep(500); if (await hello() === ver) { log('新版本已运行 ' + ver); return; } }
-  log('新版本 20 秒没起来，换回 ' + oldVer);
+  // 一般等 20 秒。端口上有程序在听、只是还答不了话（电脑正忙）就多等，最多约 60 秒。
+  // 换文件那一两秒里旧版又被打开时，它会占着端口，新版起不来（12-22 真机遇到，误判成新版坏了）：让旧版退出再启动，最多两次
+  let kicked = 0, seen = '';
+  for (let i = 0; i < 120; i++) {
+    await sleep(500);
+    const v = await hello();
+    if (v === ver) { log('新版本已运行 ' + ver); return; }
+    seen = v || seen;
+    try {
+      const auth = require(path.join(A, 'local', 'caller-auth.js'));
+      if (v && kicked < 2) {
+        kicked++; i = 0;
+        log('占着端口的还是 ' + v + '（换文件时又被打开了），让它退出后重新启动');
+        await auth.quitInstance(port, auth.readToken(stateDir));
+        for (let n = 0; n < 40 && await auth.portBusy(port); n++) await sleep(500);
+        launch();
+      } else if (i >= 39 && !await auth.portBusy(port)) break;
+    } catch (e) { log('处理旧实例失败：' + e.message); if (i >= 39) break; }
+  }
+  log('新版本没起来' + (seen ? '（端口上是 ' + seen + '）' : '') + '，换回 ' + oldVer);
   try { fs.rmSync(B, { recursive: true, force: true }); await mv(A, B); await mv(O, A); regVer(oldVer); markFailed('start'); } catch (e) { log('回滚失败 ' + e.message); }
   launch();
 })();

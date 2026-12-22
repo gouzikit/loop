@@ -62,4 +62,9 @@ function cliUrlNow(upstream) {
   if (!url) cliUrl(upstream).catch(() => { /* 开不了：仍旧给没人听的地址 */ });
   return url || NOWHERE;
 }
-module.exports = { openExit, openOrBlock, cliUrl, cliUrlNow, browserUrl };
+// 给登录这类开出去就不管的终端窗口用：走这个号的出口，转接跟着本进程走。没配代理就原样返回；要求专属代理而没配的抛错
+async function windowEnv(config, id, slot, source, dial) {
+  const upstream = boxUpstream(config, id, slot);
+  return upstream ? exitEnv(source, await cliUrl(upstream, dial), id) : source;
+}
+module.exports = { openExit, openOrBlock, windowEnv, cliUrl, cliUrlNow, browserUrl };

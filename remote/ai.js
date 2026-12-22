@@ -534,7 +534,7 @@ function ai({ HOME, CONF_DIR, NAME_RE, listSlotNames, slotPaths, flow, busyChat,
   }
   async function handle(p, M, q, body) {
     if (loop && p === '/ai/login' && M === 'POST') {
-      const { tool, slot = 'default' } = await body();
+      const { tool, slot = 'default', noBrowser } = await body();
       const caps = capsOf(tool);
       if (!caps.nodeAdapter || !okSlot(slot) ||
           (!caps.accounts.multiSlot && slot !== 'default')) return [400, { error: '登录参数无效' }];
@@ -564,7 +564,9 @@ function ai({ HOME, CONF_DIR, NAME_RE, listSlotNames, slotPaths, flow, busyChat,
       if (logins.get(key)?.running) return [409, { error: '该账号的登录窗口已打开' }]; // 等预检时可能又点了一次
       const state = { running: true };
       logins.set(key, state);
-      Promise.resolve().then(() => (loginProxy ? loginConsole(tool, dir, cli(tool), undefined, { proxy: loginProxy }) : loginConsole(tool, dir, cli(tool)))).then(async () => {
+      const version = require('./jsonfile.js').readJson(path.join(CONF_DIR, 'node-status.json'), {})?.checks?.[tool]?.version; // 节点体检记下的；没有就按新版
+      const opts = { ...(loginProxy && { proxy: loginProxy }), ...(noBrowser === true && { noBrowser: true }), ...(version && { version }) };
+      Promise.resolve().then(() => loginConsole(tool, dir, cli(tool), undefined, opts)).then(async () => {
         if (fileProfiles && caps.accounts.homeEnv === 'profile-dir') {
           qCache.delete(key); quotaGeneration.set(key, Symbol());
           agyProj.delete(slot); agyProj.delete(slot + ':tier');

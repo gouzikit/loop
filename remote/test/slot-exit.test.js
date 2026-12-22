@@ -162,9 +162,9 @@ test('官方登录：绑了出口的号配套开隔离窗口；旧窗口没关�
 
 test('官方登录：绑了出口就不让 CLI 开默认浏览器（PATH 去掉系统目录，Codex 用设备码）；没绑的不变', async () => {
   const { login } = require('../platform/account-cli.js');
-  const run = async (tool, win, proxy) => {
+  const run = async (tool, win, proxy, extra) => {
     let got;
-    await login(tool, os.tmpdir(), win ? 'C:\\cli\\' + tool + '.exe' : '/cli/' + tool, win, (_f, argv, o) => { got = { argv, env: o.env }; const p = new EventEmitter(); queueMicrotask(() => p.emit('exit', 0)); return p; }, proxy ? { proxy } : undefined);
+    await login(tool, os.tmpdir(), win ? 'C:\\cli\\' + tool + '.exe' : '/cli/' + tool, win, (_f, argv, o) => { got = { argv, env: o.env }; const p = new EventEmitter(); queueMicrotask(() => p.emit('exit', 0)); return p; }, proxy ? { proxy } : extra);
     return got;
   };
   const keep = { ...process.env };
@@ -176,6 +176,16 @@ test('官方登录：绑了出口就不让 CLI 开默认浏览器（PATH 去掉�
     assert.equal((await run('claude', true)).env.PATH, process.env.PATH);
     assert.equal((await run('codex', true, 'http://127.0.0.1:1')).env.VPSC_LOGIN_ARGS, '"login" "--device-auth"');
     assert.equal((await run('codex', true)).env.VPSC_LOGIN_ARGS, '"login"');
+    // 反重力：不带参数的 agy 已登录时直接进聊天，必须用 agy login；1.5.28 以前没有这个子命令
+    assert.equal((await run('agy', true)).env.VPSC_LOGIN_ARGS, '"login"');
+    assert.equal((await run('agy', true, 'http://127.0.0.1:1')).env.VPSC_LOGIN_ARGS, '"login" "--no-browser"');
+    for (const [version, args] of [['1.5.27', ''], ['1.5.28', '"login"'], ['1.6.1', '"login"'], ['2.0.0', '"login"']]) assert.equal((await run('agy', true, '', { version })).env.VPSC_LOGIN_ARGS, args, version);
+    assert.equal((await run('claude', true, '', { version: '1.0.0' })).env.VPSC_LOGIN_ARGS, '"auth" "login"');
+    // 没绑出口、但选了在隔离窗口里登录：同样不弹默认浏览器，也不凭空带上代理
+    const iso = await run('claude', true, '', { noBrowser: true });
+    assert.equal(iso.env.PATH, 'C:\\WindowsTools;D:\\node');
+    assert.equal(iso.env.HTTPS_PROXY, process.env.HTTPS_PROXY);
+    assert.equal((await run('codex', true, '', { noBrowser: true })).env.VPSC_LOGIN_ARGS, '"login" "--device-auth"');
     const linux = await run('claude', false, 'http://127.0.0.1:1');
     assert.deepEqual([linux.env.BROWSER, linux.env.PATH], ['true', process.env.PATH]);
   } finally {
@@ -230,4 +240,21 @@ test('节点会话「终端接着聊」：要走专属出口的号不给裸命�
     assert.match(r.error, /要走专属出口/);
   }
   assert.match((await ask({}, {})).data.cmd, /claude --resume sid-1/);
+});
+
+test('官方登录接口：noBrowser 只认布尔真；带上体检记下的版本，没体检过就不带', async (t) => {
+  const h = setup(t, {}), seen = [];
+  fs.mkdirSync(path.join(h.home, '.claude-3'));
+  const ai = require('../ai.js')({ HOME: h.home, CONF_DIR: h.conf, NAME_RE, listSlotNames: () => ['default', '3'], slotPaths: s => ({ dir: path.join(h.home, '.claude-' + s) }), loop: true,
+    loginConsole: async (tool, _d, _b, _s, opts) => { seen.push([tool, opts]); } });
+  const login = async b => { const [code] = await ai.handle('/ai/login', 'POST', null, async () => b); await new Promise(setImmediate); return code; };
+  assert.equal(await login({ tool: 'claude', slot: '3', noBrowser: true }), 200);
+  assert.equal(await login({ tool: 'claude', slot: '3', noBrowser: 'x' }), 200);
+  assert.deepEqual(seen, [['claude', { noBrowser: true }], ['claude', {}]]);
+  for (const version of ['1.5.27', '']) {
+    fs.writeFileSync(path.join(h.conf, 'node-status.json'), JSON.stringify({ checks: { agy: { version } } }));
+    seen.length = 0;
+    assert.equal(await login({ tool: 'agy', slot: 'default' }), 200);
+    assert.deepEqual(seen, [['agy', version ? { version } : {}]]);
+  }
 });

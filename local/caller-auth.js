@@ -109,4 +109,19 @@ function callerAuth(dir, edition, port) {
   return { hostname, browserCookie, renew, diagnosticHeaders: { 'x-vpsc-caller': key }, authorized, cli, hello, issue, consume, url, cookie: cookieValue,
     existing: (open) => existingInstance(port, edition, key, open) };
 }
-module.exports = { callerAuth, existingInstance, readToken, readSecret, privateTempDir };
+// 更新小助手用（local/update.js SWAP）：先用 existingInstance 验过是自己的实例，才把令牌发过去
+async function quitInstance(port, key) {
+  const r = await fetch('http://127.0.0.1:' + port + '/api/quit', { method: 'POST', redirect: 'error', signal: AbortSignal.timeout(3000),
+    headers: { 'x-vpsc-caller': key, 'content-type': 'application/json' }, body: '{}' });
+  if (!r.ok) throw new Error('旧实例没答应退出（HTTP ' + r.status + '）');
+}
+// 端口上有没有程序在听（刚启动、还答不了话的也算）
+function portBusy(port) {
+  return new Promise((resolve) => {
+    const s = require('net').connect(Number(port), '127.0.0.1');
+    const done = (v) => { s.destroy(); resolve(v); };
+    s.setTimeout(1000, () => done(false)); s.once('connect', () => done(true)); s.once('error', () => done(false));
+  });
+}
+
+module.exports = { callerAuth, existingInstance, quitInstance, portBusy, readToken, readSecret, privateTempDir };

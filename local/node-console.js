@@ -322,7 +322,7 @@ function controller(dir, getPort, signedPost, direct, { schedule = platform.wind
       }
       if (direct?.loop) throw Error('请在 AI 账号页选择账号后登录');
       if (capsOf(b.executor).accounts.homeEnv !== 'CLAUDE_CONFIG_DIR' || !bin || process.platform !== 'win32') throw Error('请在 Windows 本机选择 Claude 程序后登录');
-      const env = executorEnv(b.executor, dir);
+      const env = await require('./exit-bridge.js').windowEnv(cfg, b.executor, 'default', executorEnv(b.executor, dir));
       fs.mkdirSync(env.CLAUDE_CONFIG_DIR, { recursive: true, mode: 0o700 });
       // 让 Windows 创建有输入输出句柄的新终端。程序路径经环境变量传入。
       await new Promise((resolve, reject) => {

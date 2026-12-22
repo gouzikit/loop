@@ -183,3 +183,34 @@ test('回环的登录按钮（--own-exit）：节点允许直连、或只有执�
   assert.equal(runs.length, 1);
   assert.deepEqual(require('../../local/node-cli.js').parse(['login', 'claude', '2', '--own-exit']), { pos: ['login', 'claude', '2'], opt: { verify: [], ignored: [], ownExit: true } });
 });
+
+test('非回环版「登录 Claude」的终端带上已配置的代理；没配照旧，要求专属代理而没配就不开窗口', async t => {
+  const up = await upstream(t), dir = temp(t), opened = [];
+  t.mock.method(require('node:child_process'), 'spawn', (_exe, _args, opts) => {
+    opened.push(opts.env);
+    const p = new (require('node:events'))();
+    setImmediate(() => p.emit('close', 0));
+    return p;
+  });
+  const file = require.resolve('../../local/node-console.js'), old = require.cache[file];
+  delete require.cache[file]; // 它加载时就取走了 spawn，要在换掉之后重新加载
+  t.after(() => { if (old) require.cache[file] = old; else delete require.cache[file]; });
+  const login = async cfg => {
+    require('../platform/index.js').privateWrite(path.join(dir, 'node.json'), JSON.stringify(cfg));
+    const ui = require(file).controller(dir, () => 19101, async () => ({}));
+    const real = Object.getOwnPropertyDescriptor(process, 'platform');
+    Object.defineProperty(process, 'platform', { ...real, value: 'win32' });
+    try { return await ui.action({ action: 'login', executor: 'claude', bin: process.execPath }); }
+    finally { Object.defineProperty(process, 'platform', real); }
+  };
+  const ex = proxy => ({ executors: { claude: { bin: process.execPath, ...(proxy && { proxy }) } } });
+  await login(ex(up.url));
+  assert.match(opened[0].HTTPS_PROXY, /^http:\/\/127\.0\.0\.1:\d+$/, 'Claude 不认 socks，要给它本机转接');
+  assert.equal(opened[0].NO_PROXY, 'localhost,127.0.0.1,::1');
+  assert.doesNotMatch(JSON.stringify(opened[0]), new RegExp(PASS));
+  assert.ok(opened[0].CLAUDE_CONFIG_DIR && opened[0].CLAUDE_NODE_BIN);
+  await login(ex(''));
+  assert.equal(opened[1].HTTPS_PROXY, process.env.HTTPS_PROXY);
+  await assert.rejects(login({ ...ex(up.url), requireSlotProxy: true }), /没配专属代理/);
+  assert.equal(opened.length, 2);
+});

@@ -44,7 +44,14 @@ function agyEnv(env, dir, { windows }) {
 // 绑了出口的号登录时，不让 CLI 自己去开默认浏览器：那边不走这个号的出口，还带着别的号的网页登录。
 // - Claude、反重力按 PATH 找 rundll32 来开网页（12-22 用假程序实测）：PATH 里去掉系统目录就找不到，它们改为显示网址、等人贴回代码。
 // - Codex 直接问系统要默认浏览器的路径，拦不住，改用设备码登录（只显示网址和一次性代码，从不开浏览器）。
-const NO_BROWSER_ARGS = { codex: ['login', '--device-auth'] };
+// - 反重力 1.5.28 起有 agy login（12-22 实测 1.6.1）：不带参数的 agy 已登录时直接进聊天，不会重新登录；更老的版本仍用不带参数的（LOGIN_SINCE）。
+const LOGIN_ARGS = { codex: ['login'], claude: ['auth','login'], opencode: ['auth','login'], agy: ['login'] };
+const LOGIN_SINCE = { agy: [1, 5, 28] };
+function hasLogin(tool, version) {
+  const since = LOGIN_SINCE[tool], v = /^(\d+)\.(\d+)\.(\d+)/.exec(version || '');
+  return !since || !v || (v[1] - since[0] || v[2] - since[1] || v[3] - since[2]) >= 0;
+}
+const NO_BROWSER_ARGS = { codex: ['login', '--device-auth'], agy: ['login', '--no-browser'] };
 function hideBrowser(env, win) {
   if (!win) return Object.assign(env, { BROWSER: 'true' });
   const root = path.win32.resolve(env.SystemRoot || env.SYSTEMROOT || 'C:\\Windows').toLowerCase();
@@ -54,9 +61,11 @@ function hideBrowser(env, win) {
   }).join(';');
   return env;
 }
+// opts：proxy 走这个号的出口；noBrowser 不弹默认浏览器（在隔离窗口里登录），有出口时一定不弹；version 装着的 CLI 版本，不知道就按新版
 function login(tool, dir, bin, win, start = spawn, opts = {}) {
   if (!bin) throw Error('本机找不到官方 CLI，请在节点设置中选择程序');
-  const args = opts?.proxy && NO_BROWSER_ARGS[tool] || { codex: ['login'], claude: ['auth','login'], opencode: ['auth','login'], agy: [] }[tool];
+  const quiet = Boolean(opts?.proxy || opts?.noBrowser);
+  const args = !hasLogin(tool, opts?.version) ? [] : quiet && NO_BROWSER_ARGS[tool] || LOGIN_ARGS[tool];
   const [file, argv] = command(bin, args);
   const env = { ...process.env };
   for (const k of Object.keys(env)) if (/^(?:VPSC_|ANTHROPIC_|OPENAI_|CODEX_API_KEY$|CLAUDE_CODE_OAUTH_TOKEN$|GEMINI_API_KEY$|GOOGLE_API_KEY$|CLAUDECODE$|CODEX_HOME$|CLAUDE_CONFIG_DIR$)/i.test(k)) delete env[k];
@@ -65,8 +74,8 @@ function login(tool, dir, bin, win, start = spawn, opts = {}) {
     for (const k of ['HTTP_PROXY', 'HTTPS_PROXY', 'ALL_PROXY']) env[k] = env[k.toLowerCase()] = opts.proxy;
     const bypass = Object.entries(env).filter(([k]) => k.toLowerCase() === 'no_proxy').flatMap(([, v]) => String(v || '').split(','));
     env.NO_PROXY = env.no_proxy = [...new Set([...bypass, 'localhost', '127.0.0.1', '::1'].filter(Boolean))].join(',');
-    hideBrowser(env, win);
   }
+  if (quiet) hideBrowser(env, win);
   const caps = capsOf(tool);
   const { homeEnv } = caps.accounts;
   if (caps.privacyEnv) {

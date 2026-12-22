@@ -780,3 +780,21 @@ test('任务服务这次没读到：冷却状态留着上次的并说明；登�
   wait.resolve(); await p; await tick();
   assert.doesNotMatch(h.pane.innerHTML, /登录中…/);
 });
+
+test('隔离窗口登录：没绑出口时先开隔离窗口再开不弹浏览器的官方登录，取消就都不开；普通登录不变', async () => {
+  const calls = [];
+  let yes = true;
+  const h = page({ ask: async (title, o) => { calls.push(['问', title, o.text]); return yes; },
+    nodeApi: async b => { calls.push(['窗口', b.executor, b.slot, b.url]); return {}; },
+    localLogin: async (slot, extra) => { calls.push(['登录', slot, extra]); } });
+  const click = k => h.ACT['browser-login']({ dataset: { k } });
+  await click('agy:default');
+  assert.match(calls[0][1], /没绑专属出口/); assert.match(calls[0][2], /复制终端里显示的整条网址/);
+  assert.equal(JSON.stringify(calls.slice(1)), JSON.stringify([['窗口', 'agy', 'default', undefined], ['登录', 'default', { noBrowser: true }]]));
+  calls.length = 0; await click('codex:default');
+  assert.equal(calls[1][3], 'https://auth.openai.com/codex/device');
+  calls.length = 0; yes = false; await click('agy:default');
+  assert.equal(calls.length, 1);
+  calls.length = 0; await h.login('agy', 'default');
+  assert.equal(JSON.stringify(calls), JSON.stringify([['登录', 'default', undefined]]));
+});
