@@ -170,6 +170,21 @@ test('执行机终端登录：写进会话读的账号目录，先报出口 IP�
   assert.equal(runs.length, 1);
 });
 
+test('执行机上登录：Codex 用设备码，反重力重开授权、网址显示在终端里；1.5.28 以前的反重力没有 login 命令', async t => {
+  const home = temp(t), dir = temp(t);
+  t.mock.method(os, 'homedir', () => home);
+  const go = async id => {
+    let got;
+    await slotLogin(dir, { ...config(id, {}), requireSlotProxy: false }, id, 'default', () => {}, { launch: async (_bin, args) => { got = args; } });
+    return got;
+  };
+  const seen = version => fs.writeFileSync(path.join(dir, 'node-status.json'), JSON.stringify({ checks: { agy: { version } } }));
+  assert.deepEqual(await go('codex'), ['login', '--device-auth']);
+  assert.deepEqual(await go('agy'), ['login', '--no-browser'], '没体检过按新版');
+  seen('1.6.1'); assert.deepEqual(await go('agy'), ['login', '--no-browser']);
+  seen('1.5.27'); assert.deepEqual(await go('agy'), []);
+});
+
 test('回环的登录按钮（--own-exit）：节点允许直连、或只有执行者公共代理，没配专属出口照样不登', async t => {
   const up = await upstream(t), home = temp(t), dir = temp(t);
   t.mock.method(os, 'homedir', () => home);
@@ -213,4 +228,20 @@ test('非回环版「登录 Claude」的终端带上已配置的代理；没配�
   assert.equal(opened[1].HTTPS_PROXY, process.env.HTTPS_PROXY);
   await assert.rejects(login({ ...ex(up.url), requireSlotProxy: true }), /没配专属代理/);
   assert.equal(opened.length, 2);
+});
+
+test('带账密的 http 上游经 cliUrl / cliUrlNow 也走本机转接：密码不进子进程环境，无账密 http 原样返回', async () => {
+  const { cliUrl, cliUrlNow } = require('../../local/exit-bridge.js');
+  const plain = 'http://127.0.0.1:7898';
+  assert.equal(await cliUrl(plain), plain);
+  assert.equal(cliUrlNow(plain), plain);
+
+  const authUp = `http://user:${PASS}@198.51.100.10:27841`;
+  // 转接尚未就绪时同步取应先返回死端口（绝不回落直连，也不回传原带密地址）
+  const before = cliUrlNow(authUp);
+  assert.equal(before, 'http://127.0.0.1:9');
+  const bridged = await cliUrl(authUp);
+  assert.match(bridged, /^http:\/\/127\.0\.0\.1:\d+$/);
+  assert.doesNotMatch(bridged, new RegExp(PASS + '|user:'));
+  assert.equal(cliUrlNow(authUp), bridged);
 });

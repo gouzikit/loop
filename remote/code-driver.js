@@ -2731,9 +2731,9 @@ function createCodeDriver({
       });
       run.turnId = startRes?.turn?.id || startRes?.turnId || '';
       // 中途补充：Codex 收下就回成功；旧版没有这个接口、或这一轮刚好结束会报错，那句就留在待发里
-      if (run.turnId) run.addInput = (text, ack) => {
+      if (run.turnId) run.addInput = (text, ack, fail) => {
         if (run.stopped) return false;
-        client.request('turn/steer', { threadId: tid, expectedTurnId: run.turnId, input: [{ type: 'text', text }] }).then(() => ack?.(), () => { /* 留在待发，下一轮发 */ });
+        client.request('turn/steer', { threadId: tid, expectedTurnId: run.turnId, input: [{ type: 'text', text }] }).then(() => ack?.(), () => fail?.()); // 没收下的留在待发，下一轮发
         return true;
       };
       if (run.stopped) return { ok: false, failed: false, cost: 0, tok: null, errText: '', ...(contextLost && { contextLost }) };

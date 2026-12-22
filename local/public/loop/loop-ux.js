@@ -1326,7 +1326,7 @@ const LPUX = (() => {
       const att = Array.isArray(it.attachments) ? it.attachments.length : 0;
       const img = Array.isArray(it.images) ? it.images.length : 0;
       const imgBytes = img ? it.images.reduce((n, r) => n + (Number(r && r.size) > 0 ? Number(r.size) : 0), 0) : 0;
-      return { i, text: String(it.text || ''), ...(key !== undefined && { key }), att, img, imgBytes, model: it.model || '', effort: it.effort || '' };
+      return { i, text: String(it.text || ''), ...(key !== undefined && { key }), att, img, imgBytes, model: it.model || '', effort: it.effort || '', ...(it.into && { into: true }) };
     });
   }
   // 本地先挪一下（等后端回包前不跳），和后端 queue-move 同样的语义：先取出 from，再插到 to

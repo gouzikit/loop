@@ -154,6 +154,7 @@
   function peeker(show) {
     const p = { busy: false, at: 0, off: false, gen: 0 };
     p.clear = () => { p.gen++; show(''); };
+    p.reset = () => { p.off = false; p.clear(); };
     p.go = async (path, pcm) => {
       if (p.busy || p.off || Date.now() - p.at < PEEK_MS) return;
       p.busy = true; p.at = Date.now();
@@ -319,8 +320,9 @@
     const voice = vs.find((v) => v.name === s.systemVoice) || vs.find((v) => /^zh/i.test(v.lang) && v.localService) || vs.find((v) => /^zh/i.test(v.lang)) || null;
     // 一口气念太长的会中途没声音：切成小段排着念
     const parts = String(t).match(/[\s\S]{1,80}(?:[。！？!?；;，,]|$)|[\s\S]{1,80}/g) || [''];
-    let cur = 0, us = [];
+    let cur = 0, us = [], finish;
     const done = new Promise((res) => {
+      finish = res;
       us = parts.map((x, i) => {
         const u = new SpeechSynthesisUtterance(x);
         u.voice = voice; u.lang = 'zh-CN'; u.rate = s.speed || 1;
@@ -331,7 +333,7 @@
     });
     ss.cancel(); for (const u of us) ss.speak(u);
     // near：正在念的这一小段和前后各一段，认回声时只跟它们比
-    return { done, near: () => parts.slice(Math.max(0, cur - 1), cur + 2).join(''), stop() { for (const u of us) u.onend = u.onerror = null; ss.cancel(); } };
+    return { done, near: () => parts.slice(Math.max(0, cur - 1), cur + 2).join(''), stop() { for (const u of us) u.onend = u.onerror = null; ss.cancel(); finish(); } }; // 停了也要让 done 结束，等它的（批准卡念完才听「批准」）才接得下去
   }
   V.speak = speak;
   V.speakSystem = speakSystem;
@@ -486,7 +488,8 @@
   V.notEcho = notEcho;
   const ECHO_MS = 1500; // 念完这么久以内听到的、和刚念的一样的话，当成喇叭的回声
   // 口头批准：说了「批准」先等 2 秒，这时能撤回；到点时还在说话就再等，等太久当撤回（宁可不批）
-  const UNDO_MS = 2000, UNDO_MAX = 7000, AFTER_READ = 300;
+  // 看的是录音听到了哪一刻，不是现在几点：识别卡住时喊的「停一下」还排在录音里，要先听完；LAG：刚开口到判出有人说话的时间
+  const UNDO_MS = 2000, UNDO_MAX = 7000, UNDO_LAG = 300, AFTER_READ = 300;
   // 只认明确的说法。「好」「可以」「行」太容易随口说出来，不算
   function approvalWord(text) {
     const c = String(text || '').replace(/[\s\p{P}\p{S}]/gu, '').replace(/^(?:嗯|呃|额|啊|那个|好的?)+/, '');
@@ -518,7 +521,7 @@
       said: '', qid: '', pend: '', pendAt: 0, holdTo: 0, holdEnd: 0, lastSend: 0, lastResp: 0, talking: false, peak: 0, voicedMs: 0, drops: 0, dropLog: [],
       canWork: false, local: false, tip: '', addTo: 0, added: [], addN: 0, idleAt: 0, stopping: false, lastStop: 0, live: '',
       runAt: 0, seenN: 0, saidAt: 0, saidOne: '', saidN: 0, echo: '', echoTo: 0,
-      aid: '', apReady: 0, voiceAt: 0, confirm: null, spoke: '', playEnd: 0, novel: 0, broke: false, hush: false, last: null, log: [] };
+      aid: '', apReady: 0, voiceAt: 0, heardTo: 0, confirm: null, spoke: '', playEnd: 0, novel: 0, broke: false, hush: false, last: null, log: [] };
     V.trace = m.log; // 朗读为什么停、什么被当成回声：只放在内存里，查问题用
     const note = (k, x) => { m.log.push([Date.now(), k, String(x || '').slice(0, 80)]); if (m.log.length > 200) m.log.shift(); };
     const spoken = () => (m.last && m.last.near ? m.last.near() : m.spoke);
@@ -548,6 +551,7 @@
       if (!st.ready.listen) return V.openSettings({ need: 'listen' });
       call('warm', { what: 'dictation' }).catch(() => {});
       if (st.ready.melo && st.settings.tts !== 'system') call('warm', { what: 'melo' }).catch(() => {});
+      peek.reset(); // 上次出过错就停了的临时文字，重新开语音模式时再试
       m.sid = 'vm' + Math.random().toString(36).slice(2, 12);
       m.canWork = Boolean(st.ready.local && host.stop); // 干活时只用本机识别：没下载本机识别就不听
       Object.assign(m, { local: false, addTo: 0, added: [], stopping: false, lastStop: 0, q: [], pend: '', qid: '', said: '', spoke: '', playEnd: 0, novel: 0, drops: 0, peak: 0, voicedMs: 0, talking: false, lastSend: 0, lastResp: Date.now() });
@@ -630,8 +634,8 @@
     async function confirmDue() {
       const c = m.confirm, a = (host.sess() || {}).pendingApproval;
       if (m.state !== 'blocked' || !a || a.aid !== c.aid || m.aid !== c.aid || a.voiceOk !== true) { m.confirm = null; return; }
-      if (Date.now() >= c.end) return undo();
-      if (Date.now() >= c.at && !m.talking) await decideNow(c.aid, 'allow');
+      if (m.heardTo >= c.end || (Date.now() >= c.end && queued() < FAST)) return undo();
+      if (m.heardTo >= c.at + UNDO_LAG && !m.talking) await decideNow(c.aid, 'allow');
     }
     // 新的批准卡：念清楚是什么，念完才开始听「批准」「拒绝」
     async function askApprove(a) {
@@ -664,13 +668,13 @@
         if (host.active && !host.active()) { exit(); break; } // 离开 Code 页或输入框被重建：关麦克风
         if (m.confirm) await confirmDue();
         const n = queued();
-        if (!hears() || n < (m.pend || m.talking || m.state === 'speaking' || m.state === 'asking' ? FAST : CHUNK)) {
+        if (!hears() || n < (m.pend || m.talking || m.confirm || m.state === 'speaking' || m.state === 'asking' ? FAST : CHUNK)) {
           if (ready()) await flush(); else await new Promise((r) => setTimeout(r, 80));
           continue;
         }
         let take = 0; // 识别卡了一阵（刚加载模型）会攒下很多：分几次送，一次太长会被拒收
         for (let k = 0; take < m.q.length && k + m.q[take].length <= SEND_MAX; take++) k += m.q[take].length;
-        const pcm = joinPcm(m.q.splice(0, Math.max(1, take))), t0 = Date.now();
+        const pcm = joinPcm(m.q.splice(0, Math.max(1, take))), t0 = Date.now(), upTo = t0 - queued() / 16; // upTo：这一块录到了什么时候
         const pk = pcmPeak(pcm);
         m.peak = Math.max(m.peak, pk);
         if (working()) m.local = true; // 从干活时开始的声音，直到安静下来为止都只在本机识别
@@ -685,7 +689,7 @@
         if (!m.on) return;
         if (r.note && r.note !== m.cloudNote) say(r.note, 'warn'); // 云端识别失败、这段改用本机：同一条提示只说一次（m.note 是状态条文字，别占）
         m.cloudNote = r.note || '';
-        m.lastResp = Date.now();
+        m.lastResp = Date.now(); m.heardTo = upTo;
         if (!m.talking) m.voiceAt = t0 - pcm.length / 16; // 这句最早从什么时候开始说的
         m.talking = Boolean(r.speech);
         if (r.speech) m.voicedMs += pcm.length / 16;

@@ -1809,7 +1809,7 @@
       setH(qb, qb.hidden ? '' : `<div class="cm-queue-h">待发 ${Q.length} 条 <span class="muted">${when}</span>${toggle}</div>` + Q.map((r) => {
         const attrs = `data-id="${esc(s.id)}" data-i="${r.i}" data-v="${esc(r.key || '')}"`;
         const rt = splitTables(r.text, r.img > 0).shown;
-        return `<div class="cm-queue-r"><span class="t" title="${esc(rt)}">${r.img ? `<span class="muted">附 ${r.img} 张图 · </span>` : ''}${esc(rt)}</span>${canQSend ? `<button type="button" class="btn sm ghost" data-cm="q-send" ${attrs}>${run ? '停止本轮并发送' : '立即发送'}</button>` : ''}${canQTake ? `<button type="button" class="btn sm ghost" data-cm="unq" ${attrs}>取回编辑</button>` : ''}</div>`;
+        return `<div class="cm-queue-r"><span class="t" title="${esc(rt)}">${r.img ? `<span class="muted">附 ${r.img} 张图 · </span>` : ''}${esc(rt)}</span>${r.into ? '<span class="muted" title="执行者忙完手上这一步就会看到，取回也收不回来">已送进这一轮</span>' : ''}${canQSend ? `<button type="button" class="btn sm ghost" data-cm="q-send" ${attrs}>${run ? '停止本轮并发送' : '立即发送'}</button>` : ''}${canQTake ? `<button type="button" class="btn sm ghost" data-cm="unq" ${attrs}>取回编辑</button>` : ''}</div>`;
       }).join(''));
     }
   }
@@ -1854,7 +1854,8 @@
       UX.draftPut(key, text);
       restoreImgs(taken.images || [], key, split.blocks);
       if (t) { t.value = text; t.focus(); paintSend(); }
-      toast(t ? '已取回，原来写的内容也保留了。' : '已取回到原会话的输入框。', 'ok');
+      if (taken.into) toast('取回了文字，但这句已经送进当前这一轮，执行者可能照做。改完再发是新的一条。', 'warn');
+      else toast(t ? '已取回，原来写的内容也保留了。' : '已取回到原会话的输入框。', 'ok');
     } finally { queueBusy.delete(id); }
   }
 

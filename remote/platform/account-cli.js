@@ -52,6 +52,8 @@ function hasLogin(tool, version) {
   return !since || !v || (v[1] - since[0] || v[2] - since[1] || v[3] - since[2]) >= 0;
 }
 const NO_BROWSER_ARGS = { codex: ['login', '--device-auth'], agy: ['login', '--no-browser'] };
+// 登录用的参数：本机窗口和执行机终端都从这里取。quiet：不弹浏览器，把网址或代码显示在终端里
+const loginArgs = (tool, version, quiet) => !hasLogin(tool, version) ? [] : quiet && NO_BROWSER_ARGS[tool] || LOGIN_ARGS[tool];
 function hideBrowser(env, win) {
   if (!win) return Object.assign(env, { BROWSER: 'true' });
   const root = path.win32.resolve(env.SystemRoot || env.SYSTEMROOT || 'C:\\Windows').toLowerCase();
@@ -65,7 +67,7 @@ function hideBrowser(env, win) {
 function login(tool, dir, bin, win, start = spawn, opts = {}) {
   if (!bin) throw Error('本机找不到官方 CLI，请在节点设置中选择程序');
   const quiet = Boolean(opts?.proxy || opts?.noBrowser);
-  const args = !hasLogin(tool, opts?.version) ? [] : quiet && NO_BROWSER_ARGS[tool] || LOGIN_ARGS[tool];
+  const args = loginArgs(tool, opts?.version, quiet);
   const [file, argv] = command(bin, args);
   const env = { ...process.env };
   for (const k of Object.keys(env)) if (/^(?:VPSC_|ANTHROPIC_|OPENAI_|CODEX_API_KEY$|CLAUDE_CODE_OAUTH_TOKEN$|GEMINI_API_KEY$|GOOGLE_API_KEY$|CLAUDECODE$|CODEX_HOME$|CLAUDE_CONFIG_DIR$)/i.test(k)) delete env[k];
@@ -102,4 +104,4 @@ function login(tool, dir, bin, win, start = spawn, opts = {}) {
     child.once('exit', code => code === 0 ? resolve() : reject(Error('官方 CLI 登录未完成')));
   });
 }
-module.exports = { executable, command, login, agyEnv, AGY_NO_UPDATE };
+module.exports = { executable, command, login, loginArgs, agyEnv, AGY_NO_UPDATE };

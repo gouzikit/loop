@@ -1045,6 +1045,7 @@ module.exports = function codeSession({
   // 窗口先核准请求。只有验过的请求能签随后生成的完整轮次或决定。
   // 队列中的授权只在内存里跟着该条消息走，重启后可从草稿箱重新点发送。
   const queuedGrants = new WeakMap();
+  const offered = new WeakMap(); // 待发里已经送进哪一轮、还没收到回执的补充：item -> run
   function windowGrant(route, b, phone) {
     if (!codeWindow) return;
     if (phone) {
@@ -1465,6 +1466,7 @@ module.exports = function codeSession({
         ...(q.model && { model: q.model }),
         ...(q.effort && { effort: q.effort }),
         ...(q.permMode && { permMode: q.permMode }),
+        ...(isOffered(s, q) && { into: true }),
         ...(Array.isArray(q.attachments) && q.attachments.length && { attachments: q.attachments }),
         ...(Array.isArray(q.images) && q.images.length && { images: q.images.map((r) => ({ aid: r.aid, name: r.name, mime: r.mime, size: r.size })) }),
       })),
@@ -2440,13 +2442,16 @@ module.exports = function codeSession({
     if (isNodeSession(s) || run?.stopped || typeof run?.addInput !== 'function') return;
     if (item.images || item.attachments || item.model !== undefined || item.effort !== undefined || item.permMode !== undefined) return;
     if (/^\s*\/|@/.test(item.text)) return; // 命令和引用要按发消息的路子处理
-    run.addInput(item.text, () => {
+    // 送出去就收不回来了：待发里标出来，取回时也说明。没送进去的去掉标记
+    const sent = run.addInput(item.text, () => {
       const i = s.queue?.indexOf(item) ?? -1;
       if (i >= 0) { s.queue.splice(i, 1); s._queueDirty = true; }
       pushMsg(s, 'sys', '补充：' + item.text, { into: true, ...(run.turn && { turnN: run.turn.n }) });
       void saveSessionAsync(s, ['queue', 'msgs', 'n', 'upd']).catch(() => { /* 内存里已经是对的，下次保存会带上 */ });
-    });
+    }, () => { offered.delete(item); s.upd = now(); });
+    if (sent) offered.set(item, run);
   }
+  function isOffered(s, item) { const run = offered.get(item); return Boolean(run) && runs.get(s.id) === run; }
 
   async function dequeueNextMessage(s, run) {
     // 手机点「立即发送」到上一轮真正退出有间隔，期间可能调序、取回或收紧了权限。
@@ -6876,7 +6881,7 @@ module.exports = function codeSession({
           if (!Number.isInteger(i) || i < 0) throw fault(400, '队列下标无效');
           if (i >= s.queue.length) throw fault(b.expect !== undefined ? 409 : 400, b.expect !== undefined ? '队列已变化，请刷新后重试' : '队列下标越界');
           if (b.expect !== undefined && !matchesQueueExpect(s.queue[i], b.expect)) throw fault(409, '队列已变化，请刷新后重试');
-          const item = s.queue[i];
+          const item = s.queue[i], into = isOffered(s, item);
           const images = await takeQueued(s, i);
           const taken = {
             qid: item.qid,
@@ -6886,6 +6891,7 @@ module.exports = function codeSession({
             model: item.model ?? '',
             effort: item.effort ?? '',
             ...(item.permMode !== undefined && { permMode: item.permMode }),
+            ...(into && { into }),
             t: item.t,
             ...(item.messageKey && { messageKey: item.messageKey }),
           };

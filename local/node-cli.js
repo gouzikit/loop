@@ -53,10 +53,14 @@ async function officialLogin(dir, id, launch = terminalLogin) {
     if (confirmed.id !== id || !settings.ids.includes(confirmed.executor)) throw Error('登录请求已变化');
     const { executor, slot } = confirmed, cfg = settings.read(dir);
     if (!cfg.enabled || !cfg.executors[executor].bin) throw Error('节点或执行者未启用');
-    await login(dir, cfg, executor, slot, slot === 'default' ? undefined : slot, LOGIN[executor], launch);
+    // 有回调端口转发的（Codex）照常走网页回调，别的把网址显示在终端里
+    const quiet = !require('../remote/executor-caps.js').capsOf(executor).loginForwardPort;
+    await login(dir, cfg, executor, slot, slot === 'default' ? undefined : slot, argsOf(dir, executor, quiet), launch);
   } finally { fs.unlinkSync(claimed); }
 }
-const LOGIN = { claude: ['auth','login'], opencode: ['auth','login'], agy: [], codex: ['login'] };
+// 登录参数按装着的版本定；版本取节点体检记下的，没体检过就按新版
+const argsOf = (dir, executor, quiet) => require('../remote/platform/account-cli.js')
+  .loginArgs(executor, readJson(path.join(dir, 'node-status.json'), {}).checks?.[executor]?.version, quiet);
 // home：登录写进哪个账号目录；不给就是节点自己的默认目录
 async function login(dir, cfg, executor, slot, home, args, launch, ready = () => {}) {
   const exit = await require('./exit-bridge.js').openExit(cfg, executor, slot);
@@ -80,9 +84,8 @@ async function slotLogin(dir, cfg, executor, slot, out, { ownExit = false, launc
   const { accountHome, safeSlot } = require('../remote/node-proto.js'), multi = caps.accounts.multiSlot;
   if (!safeSlot(slot) || !multi && slot !== 'default') throw Error('账号槽位无效');
   if (multi) fs.mkdirSync(accountHome(os.homedir(), executor, slot), { recursive: true, mode: 0o700 });
-  // 执行机上没有浏览器：Codex 用设备码，不用回本机端口的那种
-  const args = caps.deviceLogin ? ['login', '--device-auth'] : LOGIN[executor];
-  await login(dir, cfg, executor, slot, multi ? slot : undefined, args, launch, async exit => {
+  // 执行机上没有浏览器：Codex 用设备码，不用回本机端口的那种；反重力显示网址，贴回代码
+  await login(dir, cfg, executor, slot, multi ? slot : undefined, argsOf(dir, executor, true), launch, async exit => {
     if (!exit.url) return;
     const r = await probeExit(exit.url, { timeoutMs: 15000 });
     if (!r.ok) throw Error('专属出口不通，没有开始登录：' + r.error);

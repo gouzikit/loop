@@ -746,6 +746,14 @@ test('队列取回完整消息和图片，保留原稿。切换会话也只写�
   h.changeSession(s1); h.syncDraft(); assert.equal(h.CM.pend[0].name, '草图.png');
   assert.equal(t.value, '原'.repeat(30000) + '\n\n' + '长'.repeat(35000) + '结尾');
 });
+test('已经送进这一轮的补充：待发里标出来，取回时提醒收不回来', async () => {
+  const h = code((k, b) => b ? { id: s1, taken: { qid: 'q1', text: '改蓝色', into: true, images: [] } } : null), t = editor(h, s1);
+  Object.assign(h.CM.sess, { running: true, queue: [{ qid: 'q1', text: '改蓝色', into: true }, { qid: 'q2', text: '普通' }] });
+  h.paintComposer();
+  assert.equal(h.elements.get('cm-queue').innerHTML.split('已送进这一轮').length, 2);
+  await h.queueAct('unq', { dataset: { id: s1, i: '0', v: 'q1' } });
+  assert.match(t.value, /改蓝色/); assert.match(JSON.stringify(h.notices || h.toasts || ''), /可能照做/);
+});
 test('队列立即发送先确认中断，不向换过的会话或新队列发请求', async () => {
   const calls = [], confirm = deferred();
   const h = code((k, b) => { if (b) calls.push(b); }, { ask: (q, opt) => { assert.match(opt.text, /停下来/); return confirm.promise; } });

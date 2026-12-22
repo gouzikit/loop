@@ -722,8 +722,9 @@ test('口头批准：念完才算数，说了「批准」等 2 秒才提交，�
   await saying(r, '可以'); await tick(100); assert.equal(m.confirm, null);
   await saying(r, '批准'); await until(() => m.confirm);
   assert.ok(r.notices.some(([t]) => /2 秒后批准/.test(t)), '有明确提示');
-  r.clock.t += 1500; await tick(120); assert.deepEqual(r.done, []);
-  r.clock.t += 600; await until(() => r.done.length === 1); assert.deepEqual(r.done, [['a1', 'allow']]);
+  r.clock.t += 1500; r.mics[0].sink(quiet()); await tick(120); assert.deepEqual(r.done, []);
+  r.clock.t += 900; await tick(120); assert.deepEqual(r.done, [], '后面的录音还没听到，不批');
+  r.mics[0].sink(quiet()); await until(() => r.done.length === 1); assert.deepEqual(r.done, [['a1', 'allow']]);
   m.onSess(r.host.s); await tick(120); assert.equal(r.done.length, 1); assert.equal(r.spoken.length, 1, '同一张卡不重复念');
 });
 
@@ -736,9 +737,46 @@ test('口头批准：2 秒内喊「停一下」或点按钮只撤回、不停这
     if (how === '换卡') upd({ pendingApproval: { ...CARD, aid: 'a2', command: 'npm run lint' } });
     if (how === '撤卡') upd({ pendingApproval: null });
     if (how === '一直说') { r.listenQ.push({ speech: true, texts: [] }); r.mics[0].sink(loud()); await until(() => m.talking); r.clock.t += 2500; await tick(120); assert.deepEqual(r.done, []); r.clock.t += 5000; await until(() => !m.confirm); }
-    r.clock.t += 3000; await tick(150);
+    r.clock.t += 3000; r.mics[0].sink(quiet()); await tick(150);
     assert.deepEqual(r.done, [], how); assert.equal(r.stops, 0, how);
   }
+});
+
+test('口头批准：识别卡住时喊的「停一下」还排在录音里，先听完再决定，不会到点就批', async () => {
+  for (const late of [2400, 9000]) { // 刚过 2 秒；连撤回的期限都过了
+    const { r, m, read } = await cardRig(); await read();
+    await saying(r, '批准'); await until(() => m.confirm);
+    let go; r.listenQ.push(new Promise((ok) => { go = ok; }));
+    r.mics[0].sink(quiet()); await until(() => !r.listenQ.length);
+    for (let i = 0; i < 3; i++) r.mics[0].sink(loud());
+    r.listenQ.push({ speech: false, texts: ['停一下'] });
+    r.clock.t += late; go({ speech: false, texts: [] });
+    await until(() => !m.confirm); assert.match(m.tip, /撤回/);
+    r.clock.t += 3000; r.mics[0].sink(quiet()); await tick(120);
+    assert.deepEqual(r.done, [], String(late)); assert.equal(r.stops, 0, '只撤回，不停这一轮');
+  }
+});
+
+test('口头批准：系统声音念卡片时被打断，之后照样能说「批准」', async () => {
+  const { r, m, upd } = await workRig(), us = []; r.done = [];
+  r.ctx.SpeechSynthesisUtterance = function (text) { this.text = text; };
+  r.ctx.speechSynthesis = { getVoices: () => [], speak: (u) => us.push(u), cancel() {} };
+  r.V.speak = (t) => r.V.speakSystem(t, {});
+  r.host.approve = async (aid, d) => { r.done.push([aid, d]); return true; };
+  upd({ pendingApproval: CARD }); await until(() => us.length);
+  await saying(r, '我先看看屏幕上写的什么东西'); await until(() => !m.play);
+  await until(() => m.apReady); r.clock.t += 1000;
+  await saying(r, '批准'); await until(() => m.confirm);
+  r.clock.t += 2500; r.mics[0].sink(quiet()); await until(() => r.done.length === 1);
+  assert.deepEqual(r.done, [['a1', 'allow']]);
+});
+
+test('临时文字出过一次错就先停；重新开语音模式再试', async () => {
+  let bad = true; const r = modeRig({ routes: { state: () => READY, warm: () => ({ ok: true }), listen: () => ({ speech: true, texts: [] }), peek: () => { if (bad) throw Error('坏了'); return { text: '你好' }; } } });
+  const m = r.V.voiceMode(r.host, () => {}), peeks = () => r.reqs.filter((p) => p.startsWith('peek')).length;
+  await m.enter(); r.mics[0].sink(loud()); await until(() => peeks() === 1);
+  bad = false; r.clock.t += 1500; r.mics[0].sink(loud()); await tick(120); assert.equal(peeks(), 1);
+  m.exit(); await tick(120); await m.enter(); r.clock.t += 1500; r.mics[1].sink(loud()); await until(() => m.live === '你好');
 });
 
 test('口头批准：高危卡念出来提醒要手点，说「批准」没用，说「拒绝」可以；页面没接批准接口照旧只提示', async () => {

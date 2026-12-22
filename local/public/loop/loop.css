@@ -1825,6 +1825,7 @@ html.lp-narrow .cm-qbar { display: none !important; }
 .cm-queue-h { font-size: var(--fs-small); color: var(--text-2); padding: 0 4px 4px; }
 .cm-queue-r { display: flex; align-items: center; gap: 4px; min-height: 30px; padding: 0 4px; font-size: var(--fs-ui); }
 .cm-queue-r .t { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.cm-queue-r > .muted { flex: none; white-space: nowrap; }
 .cm-stop { background: var(--text); color: var(--on-accent); }
 .cm-pick-locked, .lp-pick.cm-locked { cursor: default; }
 .cm-warn { display: inline-grid; place-items: center; width: 14px; height: 14px; margin-left: 4px; border-radius: 50%; background: var(--bad-text); color: var(--card); font: 700 10px/1 var(--sans); }

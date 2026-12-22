@@ -32,13 +32,14 @@ async function openOrBlock(...args) {
 }
 
 // 起 CLI 会话、派单、登录窗口用的常驻转接。Claude 不认 socks5 / socks5h（报 UnsupportedProxyProtocol），
-// 所以 socks 上游在本机开一个 HTTP 转接给它；http / https 上游原样给。
+// 带账密的 http / https 上游也不把密码放进子进程环境变量，统一先经本机 HTTP 转接；无账密的 http / https 原样给。
 // 同一条上游只开一个，活到本进程退出：开出去的终端窗口在回环退出后会断网（不会直连）。
 const held = new Map(); // 上游 -> { url, job }
 const isSocks = upstream => /^socks5h?:/i.test(String(upstream));
-const cliUrl = async (upstream, dial) => isSocks(upstream) ? bridged(upstream, dial) : upstream;
-// 隔离浏览器用：Chrome 的代理参数不能带账号密码，带账密的也先进本机转接；不带的原样给
 const hasAuth = upstream => { try { const u = new URL(upstream); return Boolean(u.username || u.password); } catch { return false; } };
+const needsCliBridge = upstream => isSocks(upstream) || hasAuth(upstream);
+const cliUrl = async (upstream, dial) => needsCliBridge(upstream) ? bridged(upstream, dial) : upstream;
+// 隔离浏览器用：Chrome 的代理参数不能带账号密码，带账密的也先进本机转接；不带的原样给
 const browserUrl = async (upstream, dial) => hasAuth(upstream) ? bridged(upstream, dial) : upstream;
 async function bridged(upstream, dial = require('./slot-proxy.js').connectThroughProxy) {
   let h = held.get(upstream);
@@ -57,7 +58,7 @@ async function bridged(upstream, dial = require('./slot-proxy.js').connectThroug
 }
 // 同步取：转接还没开好就给一个没人听的地址，宁可连不上也不直连；同时开着，下次就有
 function cliUrlNow(upstream) {
-  if (!isSocks(upstream)) return upstream;
+  if (!needsCliBridge(upstream)) return upstream;
   const url = held.get(upstream)?.url;
   if (!url) cliUrl(upstream).catch(() => { /* 开不了：仍旧给没人听的地址 */ });
   return url || NOWHERE;

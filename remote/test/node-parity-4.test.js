@@ -24,7 +24,8 @@ test('A1 代理只下发给选定执行者，在回环绕过代理，设置只�
   }
   for (const opts of runs) {
     const env = opts.box ? require('../../local/win-box/account.js').boxEnv(opts.env, opts.box.includeProxy) : opts.env;
-    assert.equal(env.HTTPS_PROXY, url);
+    assert.match(env.HTTPS_PROXY, /^http:\/\/127\.0\.0\.1:\d+$/, '执行者拿到的是本机转接地址');
+    assert.ok(!JSON.stringify(env).includes('peer-value'), '代理密码不进执行者的环境变量');
     assert.match(env.NO_PROXY, /127\.0\.0\.1/);
     assert.match(env.NO_PROXY, /example\.invalid/);
     assert.ok(!JSON.stringify(opts.box || {}).includes('peer-value'));
@@ -463,7 +464,7 @@ test('B5 浏览器登录由窗口指定节点与执行者，个人节点和错�
   const reply = await a.post('poll', { v: 1, running: [] });
   assert.deepEqual(reply.browserLogin, { id, executor: 'claude', slot: 'default' });
   const { officialLogin } = require('../../local/node-cli.js');
-  for (const [executor, argv] of [['claude',['auth','login']],['opencode',['auth','login']],['codex',['login']],['agy',[]]]) {
+  for (const [executor, argv] of [['claude',['auth','login']],['opencode',['auth','login']],['codex',['login']],['agy',['login','--no-browser']]]) {
     const request = { id, executor, slot: 'default', until: Date.now() + 60000 };
     write(a.dir, 'browser-login.json', JSON.stringify(request));
     const envs = [];

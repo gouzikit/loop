@@ -598,7 +598,7 @@ function phoneCode(t, options = {}) {
       if (msg.method === 'session/new') return send({ id: msg.id, result: { sessionId: 'agy1' } });
       if (msg.method === 'session/prompt') { cli.started = true; cli.prompt = msg.id; return; }
       if (msg.method === 'turn/start') cli.started = true;
-      if (msg.method === 'turn/steer') { (cli.steers ||= []).push(msg.params); if (cli.noSteer) return send({ id: msg.id, error: { code: -32601, message: 'method not found' } }); }
+      if (msg.method === 'turn/steer') { (cli.steers ||= []).push(msg.params); if (cli.holdSteer) { cli.steerReply = send.bind(null, { id: msg.id, result: {} }); return; } if (cli.noSteer) return send({ id: msg.id, error: { code: -32601, message: 'method not found' } }); }
       send({ id: msg.id, result: { thread: { id: 'thread1' }, turn: { id: 'turn1' } } });
     });
     return child;
@@ -1882,10 +1882,28 @@ test('补充一句：送进正在跑的这一轮，收到回执才从待发里�
   await send('没送进去的'); await waitUntil(() => cli.steers.length === 2, 3000);
   await send('/compact'); await send('看 @README.md'); await send('普通排队', {});
   assert.equal(cli.steers.length, 2, '命令、引用、普通排队不送进去');
+  assert.ok((await now()).queue.every(q => !q.into), '没收下的不标');
   assert.deepEqual((await now()).queue.map(q => q.text), ['没送进去的', '/compact', '看 @README.md', '普通排队']);
   cli.send({ method: 'turn/completed', params: { turn: { status: 'completed' } } });
   await waitUntil(() => children.length === 2 && children[1].started, 5000); // 没送进去的那句照常开下一轮
   assert.ok((await now()).msgs.some(x => x.role === 'user' && x.text === '没送进去的'));
+  await post({ action: 'stop', id }, 'console');
+});
+
+test('补充送进去还没回执时：待发里标出来，取回时说明收不回来', async t => {
+  const { make, start, post, get } = phoneCode(t);
+  const id = await make(), cli = await start(id);
+  cli.holdSteer = true;
+  const sent = await post({ action: 'send', id, text: '把标题删掉', into: true }, 'console');
+  assert.equal(sent[1].queue[0].into, true);
+  await waitUntil(() => cli.steerReply, 3000);
+  await post({ action: 'send', id, text: '普通排队' }, 'console');
+  assert.deepEqual((await get(id, 'console')).queue.map(q => q.into), [true, undefined]);
+  assert.equal((await post({ action: 'queue-take', i: 1, id }, 'console'))[1].taken.into, undefined);
+  const r = await post({ action: 'queue-take', i: 0, id }, 'console');
+  assert.equal(r[1].taken.text, '把标题删掉'); assert.equal(r[1].taken.into, true);
+  cli.steerReply();
+  await waitUntil(async () => (await get(id, 'console')).msgs.some(m => m.into && m.text === '补充：把标题删掉'), 3000); // 执行者确实看到了，记录里照写
   await post({ action: 'stop', id }, 'console');
 });
 
