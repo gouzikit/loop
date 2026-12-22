@@ -111,5 +111,5 @@ The codex-zzp pack has its own license (see section 2, item 3).
          使用、修改、分享时须注明模型来源和作者，并保留模型名称。
          该协议不同于 Apache-2.0，请在下载前自行阅读上游协议全文。
 
-云端语音识别（阿里云百炼 qwen3-asr-flash）和云端朗读（qwen3-tts-flash）为 API 调用，使用用户自己的 Key，
+云端语音识别（阿里云百炼 fun-asr-flash 等）和云端朗读（qwen3-tts-flash）为 API 调用，使用用户自己的 Key，
 受阿里云服务条款约束，不涉及模型分发。

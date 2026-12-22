@@ -1,5 +1,5 @@
 'use strict';
-// 语音 V2 ③：云端识别（百炼 qwen3-asr-flash / OpenAI 兼容 audio/transcriptions）。没有真 Key：用本机假服务器核对协议。
+// 语音 V2 ③：云端识别（百炼 / OpenAI 兼容 audio/transcriptions）。没有真 Key：用本机假服务器核对协议。
 // 还查：Key 只收不回（接口、设置文件、环境变量、报错、日志、报障包都没有原文）、云端失败回落本机。
 const test = require('node:test');
 const assert = require('node:assert/strict');
@@ -71,7 +71,7 @@ test('Key 只收不回：接口给有没有和尾号，设置文件 / 环境变�
   assert.equal(st.cloud.bailian.hasKey, true);
   assert.equal(st.cloud.bailian.tail, KEY.slice(-4));
   assert.equal(st.cloud.openai.hasKey, false);
-  assert.equal(st.cloud.bailian.model, 'qwen3-asr-flash');
+  assert.equal(st.cloud.bailian.model, 'fun-asr-flash-2026-06-15');
   noKey(JSON.stringify(await h.get()));
   // 私存在单独文件，不进 settings.json、不进环境变量
   assert.equal(fs.readFileSync(path.join(h.dir, 'voice', 'dashscope.key'), 'utf8'), KEY);
@@ -105,11 +105,43 @@ test('Key 不交给子进程：语音常驻进程的环境变量里没有', (t) 
   });
 });
 
-test('百炼：OpenAI 兼容 chat/completions，Bearer 鉴权、整段 WAV base64、词表当上下文、结果过纠错', async (t) => {
+test('百炼默认型号：DashScope 原生接口，词表当热词，不发对话内容；没识别结果就回落本机', async (t) => {
+  const v = fakeVendor(t), h = harness(t);
+  v.on(() => [200, { output: { text: '在vpsconsole里改' } }]);
+  await h.post('key', { provider: 'bailian', key: KEY });
+  await h.post('settings', { asr: 'bailian', lang: 'zh', words: [{ word: '梵高' }, { word: '这个词实在是太长了超过十五个汉字不能当热词' }], cloud: { bailian: { base: await v.base } } });
+  let r = await h.post('recognize?hints=vps-console', null, pcm());
+  assert.deepEqual(await r.json(), { text: '在 vps-console 里改' });
+  assert.equal(h.calls.local, 0);
+  const hit = v.seen[0], b = JSON.parse(hit.body);
+  assert.equal(hit.url, '/api/v1/services/aigc/multimodal-generation/generation');
+  assert.equal(hit.headers.authorization, 'Bearer ' + KEY);
+  assert.equal(b.model, 'fun-asr-flash-2026-06-15');
+  assert.equal(b.input.messages.length, 1);
+  assert.match(b.input.messages[0].content[0].input_audio.data, /^data:audio\/wav;base64,/);
+  assert.deepEqual(b.parameters.language_hints, ['zh']);
+  assert.equal(b.parameters.vocabulary['vps-console'], 4);
+  assert.equal(b.parameters.vocabulary['梵高'], 4);
+  assert.ok(!Object.keys(b.parameters.vocabulary).some((w) => w.startsWith('这个词')), '超长的词不当热词');
+  v.on(() => [400, {}]); // 没人说话：不算失败，也不用本机再听一遍
+  r = await h.post('recognize', null, pcm());
+  assert.deepEqual(await r.json(), { text: '' });
+  assert.equal(h.calls.local, 0);
+  v.on(() => [400, { code: 'InvalidParameter', message: 'bad' }]); // 真出错：照样回落并提示
+  r = await h.post('recognize', null, pcm());
+  assert.match((await r.json()).note, /HTTP 400：bad/);
+  v.on(() => [200, { output: {} }]);
+  r = await h.post('recognize', null, pcm());
+  const j = await r.json();
+  assert.equal(j.text, '本机听到的');
+  assert.match(j.note, /没有识别结果/);
+});
+
+test('百炼 qwen3-asr-flash：OpenAI 兼容 chat/completions，Bearer 鉴权、整段 WAV base64、词表当上下文、结果过纠错', async (t) => {
   const v = fakeVendor(t), h = harness(t);
   v.on(() => [200, { choices: [{ index: 0, message: { role: 'assistant', content: '在vpsconsole里改' } }] }]);
   await h.post('key', { provider: 'bailian', key: KEY });
-  let r = await h.post('settings', { asr: 'bailian', lang: 'zh', cloud: { bailian: { base: await v.base + '/' } } });
+  let r = await h.post('settings', { asr: 'bailian', lang: 'zh', cloud: { bailian: { base: await v.base + '/', model: 'qwen3-asr-flash' } } });
   assert.equal(r.status, 200);
   const st = await r.json();
   assert.equal(st.cloud.bailian.base, await v.base, '去掉末尾斜杠');
@@ -125,7 +157,7 @@ test('百炼：OpenAI 兼容 chat/completions，Bearer 鉴权、整段 WAV base6
   assert.equal(b.stream, false);
   assert.deepEqual(b.asr_options, { language: 'zh' });
   assert.equal(b.messages[0].role, 'system');
-  assert.match(b.messages[0].content, /vps-console/);
+  assert.match(b.messages[0].content[0].text, /vps-console/); // 写成字符串真服务会回 400
   const audio = b.messages[1].content[0];
   assert.equal(audio.type, 'input_audio');
   assert.match(audio.input_audio.data, /^data:audio\/wav;base64,/);

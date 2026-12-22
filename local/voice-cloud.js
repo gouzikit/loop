@@ -1,8 +1,9 @@
 'use strict';
 // 云端识别（可选，默认仍是本机）：
-//   百炼：阿里云百炼 qwen3-asr-flash，OpenAI 兼容 chat/completions，整段录音 base64 一次同步识别。
+//   百炼：默认 fun-asr-flash，整段录音 base64 一次同步识别，走 DashScope 原生接口，词表当热词。
+//     出处 https://help.aliyun.com/zh/model-studio/qwen-audio-asr-http-api（2026-12-22 查；实测比 qwen3-asr-flash、qwen-audio-3.x 又快又准）。
+//     型号填 qwen3-asr-flash 等别的，走 OpenAI 兼容 chat/completions，词表当上下文。
 //     出处 https://help.aliyun.com/zh/model-studio/qwen-asr-api-reference（OpenAI 兼容、Base64 本地文件、≤10 MB）。
-//     没用 Fun-ASR / Paraformer：实时版走 WebSocket 要按实时速度推流（2 分钟听写要等 2 分钟），文件版只收公网 URL。
 //   OpenAI 兼容：POST {Base URL}/audio/transcriptions（multipart：file、model、language、prompt），OpenAI / Groq 等自填地址和模型。
 //     出处 https://developers.openai.com/api/reference/resources/audio/subresources/transcriptions/methods/create
 // 云端朗读（可选，默认仍是本机 MeloTTS）：百炼通义千问 TTS（qwen3-tts-flash），和百炼识别共用同一个 Key。
@@ -36,9 +37,13 @@ const VOICE_RE = /^[A-Za-z][A-Za-z ]{0,39}$/;
 // 听写设置里的语言 → language_type（粤语不在文档列的取值里，交给 Auto）
 const LANG_TYPE = { zh: 'Chinese', en: 'English', ja: 'Japanese', ko: 'Korean' };
 const PROVIDERS = {
-  bailian: { file: 'dashscope.key', label: '阿里云百炼识别（qwen3-asr-flash）', vendor: '阿里云百炼', base: 'https://dashscope.aliyuncs.com/compatible-mode/v1', model: 'qwen3-asr-flash' },
+  bailian: { file: 'dashscope.key', label: '阿里云百炼识别（准，约半秒一句）', vendor: '阿里云百炼', base: 'https://dashscope.aliyuncs.com/compatible-mode/v1', model: 'fun-asr-flash-2026-06-15' },
   openai: { file: 'openai.key', label: 'OpenAI 兼容识别（自填地址）', vendor: 'OpenAI 兼容服务', base: 'https://api.openai.com/v1', model: 'gpt-4o-mini-transcribe' },
 };
+// 这几个型号走 DashScope 原生接口（出处 https://help.aliyun.com/zh/model-studio/qwen-audio-asr-http-api ，2026-12-22 查）：
+// 热词 parameters.vocabulary（词 → 权重 1–5；含汉字的词最多 15 字，纯英文最多 7 段）。接口也收前几轮对话当上下文，实测没更准，就不往外发
+const NATIVE_ASR = /^(?:qwen-audio-3|fun-asr-flash)/;
+const hotOk = (w) => (/^[\x20-\x7e]+$/.test(w) ? w.trim().split(/\s+/).length <= 7 : [...w].length <= 15);
 const KEY_RE = /^[\x21-\x7e]{16,400}$/;
 const MODEL_RE = /^[\w.:/-]{1,100}$/;
 const LOOPBACK = new Set(['127.0.0.1', 'localhost', '[::1]']);
@@ -199,7 +204,7 @@ function cloud({ root, settings, fetchImpl, platform, timeoutMs = TIMEOUT_MS }) 
   }
   function vendorErr(status, j) {
     const msg = j && (j.error?.message || j.message || (typeof j.error === 'string' ? j.error : '')) || '';
-    return Object.assign(new Error(vendorWhy(status, j) + (msg ? '：' + redact(msg).slice(0, 120) : '')), { cloud: true, status: 502 });
+    return Object.assign(new Error(vendorWhy(status, j) + (msg ? '：' + redact(msg).slice(0, 120) : '')), { cloud: true, status: 502, bare: status === 400 && Boolean(j) && !Object.keys(j).length });
   }
 
   // 流式（SSE）请求：连上之前和每两块之间都限时 timeoutMs；外面的 signal（页面关了 / 被打断）一停就断开
@@ -282,6 +287,17 @@ function cloud({ root, settings, fetchImpl, platform, timeoutMs = TIMEOUT_MS }) 
     }, signal);
     if (!got) throw Object.assign(new Error('百炼返回里没有声音'), { cloud: true });
   }
+  async function nativeAsr(c, k, audio, list, lang) {
+    const vocabulary = Object.fromEntries(list.filter(hotOk).slice(0, 200).map((w) => [w, 4]));
+    const j = await post(new URL(c.base).origin + TTS_PATH, {
+      method: 'POST', headers: { authorization: 'Bearer ' + k, 'content-type': 'application/json' },
+      body: JSON.stringify({ model: c.model, input: { messages: [{ role: 'user', content: [audio] }] },
+        parameters: { format: 'wav', sample_rate: '16000', ...(lang && lang !== 'auto' ? { language_hints: [lang] } : {}), ...(Object.keys(vocabulary).length ? { vocabulary } : {}) } }),
+    }).catch((e) => { if (e.bare) return { output: { text: '' } }; throw e; }); // 没听到人声时它回 400 加空的 {}（12-22 实测），参数错会带 code
+    const t = j.output && (typeof j.output.text === 'string' ? j.output.text : j.output.sentence && j.output.sentence.text);
+    if (typeof t !== 'string') throw Object.assign(new Error('百炼返回里没有识别结果'), { cloud: true });
+    return t;
+  }
   const words = (o) => [...new Set([...(o.hints || []), ...(o.words || []).map((w) => w && w.word).filter(Boolean)])];
 
   const engines = {
@@ -294,9 +310,11 @@ function cloud({ root, settings, fetchImpl, platform, timeoutMs = TIMEOUT_MS }) 
         const c = cfgOf(settings, 'bailian');
         const ctx = words(o).join('、').slice(0, 600);
         const lang = settings().lang;
+        const audio = { type: 'input_audio', input_audio: { data: 'data:audio/wav;base64,' + wav(samples).toString('base64') } };
+        if (NATIVE_ASR.test(c.model)) return nativeAsr(c, k, audio, words(o), lang);
         const msgs = [];
-        if (ctx) msgs.push({ role: 'system', content: ctx }); // 上下文：专有名词，帮模型认词
-        msgs.push({ role: 'user', content: [{ type: 'input_audio', input_audio: { data: 'data:audio/wav;base64,' + wav(samples).toString('base64') } }] });
+        if (ctx) msgs.push({ role: 'system', content: [{ type: 'text', text: ctx }] }); // 上下文：专有名词，帮模型认词。直接写成字符串会被拒（400，12-22 实测）
+        msgs.push({ role: 'user', content: [audio] });
         const j = await post(c.base + '/chat/completions', {
           method: 'POST', headers: { authorization: 'Bearer ' + k, 'content-type': 'application/json' },
           body: JSON.stringify({ model: c.model, messages: msgs, stream: false, ...(lang && lang !== 'auto' ? { asr_options: { language: lang } } : {}) }),
