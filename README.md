@@ -165,6 +165,7 @@ node local/server.js --loop --open
 ## 🐾 配套防封与更多开源工具（GouziKit）
 
 - 🛡️ **[claude-defender](https://github.com/gouzikit/claude-defender)**（[在线体验](https://gouzikit.github.io/claude-defender/)）：回环官方推荐的 **Claude 多账号独立出口防封底座 & Agent Skill** —— 一键生成 Clash 多端口静态 ISP / 双跳白名单脚本、远端 IPv6 守卫与按套餐自动分配白名单，直接对接回环的多槽位代理。
+- 🌐 **[LINUX DO 社区](https://linux.do)**：真诚开放的技术交流社区，感谢社区与佬友们的思路启发与持续反馈。
 - ✨ 更多零废话 AI 编程效率工具持续更新于作者主页 👉 **[@gouzikit](https://github.com/gouzikit)**，欢迎点个 **Follow** 或 **Star**！
 
 ---
