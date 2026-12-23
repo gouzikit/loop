@@ -85,6 +85,7 @@ test('派单页：Claude 也列 FC_MODELS 里的模型（不带思考强度）�
   assert.deepEqual(claude.map(m => m.id), fc);
   assert.ok(claude.every(m => Array.isArray(m.efforts) && !m.efforts.length));
   assert.equal(claude.find(m => m.id === 'claude-haiku-5-5').name, 'Haiku 5.5');
+  assert.deepEqual(claude.filter(m => !m.old).map(m => m.id), ['claude-opus-5-6', 'claude-sonnet-5-6', 'claude-haiku-5-5', 'claude-fable-5-2'], '各系列最新一版之外都算旧版');
   const codex = [{ id: 'gpt-6.3-astra', name: 'gpt-6.3-astra', efforts: ['low'] }];
   assert.deepEqual(plain(w.run(`flFallbackModels('codex', ${JSON.stringify(codex)})`)), codex);
   assert.deepEqual(plain(w.run("flFallbackModels('agy', [])")), []);
@@ -106,7 +107,8 @@ test('/model 短名指最新一版，旧版写全；提示里给的写法都能�
   await w.run("fcCommand('/model')");
   const listed = plain(w.run('notes'))[0];
   const cmds = [...listed.matchAll(/（\/model ([^）]+)）/g)].map(m => m[1]);
-  assert.deepEqual(cmds, ['opus', 'sonnet', 'haiku', 'fable', 'opus5.5', 'sonnet5.5']);
+  assert.deepEqual(cmds, ['opus', 'sonnet', 'haiku', 'fable', 'opus5.5', 'opus5', 'opus4.8', 'opus4.7', 'opus4.6', ...(Date.now() < Date.parse('2027-01-22') ? ['opus4.5'] : []),
+    'sonnet5.5', 'sonnet5', 'sonnet4.6', 'haiku4.5', 'fable5.1', 'fable5']);
   for (const c of cmds) await w.run('fcCommand(' + JSON.stringify('/model ' + c) + ')');
   assert.deepEqual(plain(w.run('picked')), plain(w.run('FC_MODELS')).slice(1).map(([id]) => id));
 });

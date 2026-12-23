@@ -2134,10 +2134,12 @@
     else body = `<div class="cm-side-body cm-sb">${bgTab()}</div>`;
     const prev = $id('cm-sc-in'), focusSc = prev && prev === document.activeElement;
     const ffSel = document.activeElement && document.activeElement.id === 'cm-ff' ? [document.activeElement.selectionStart, document.activeElement.selectionEnd] : null;
+    const tabAt = document.activeElement?.closest?.('#cm-side .cm-tab')?.dataset.v; // 焦点在标签上：文件列表、改动读完再重画时也放回去
     // 「更改」运行中会反复重画：同一会话同一标签时保住往下滚到的位置
     const sbFor = CM.id + '|' + CM.tab, sb = CM.tab === 'changes' && side.dataset.sbFor === sbFor ? side.querySelector('.cm-side-body') : null, sbTop = sb ? sb.scrollTop : 0;
     setH(side, rsz + tabs + body, true);
     side.dataset.sbFor = sbFor;
+    if (tabAt) { const el = side.querySelector(`.cm-tab[data-v="${tabAt}"]`); if (el && document.activeElement !== el) el.focus({ preventScroll: true }); }
     if (sbTop) { const nb = side.querySelector('.cm-side-body'); if (nb && nb !== sb) nb.scrollTop = sbTop; }
     sizeSide();
     const input = $id('cm-sc-in');
@@ -2715,6 +2717,28 @@
     const cap = CM.caps && (CM.caps.executors || []).find((e) => e.id === id);
     return Boolean(CM.caps && !cap?.available);
   }
+  // 一家的模型：新的直接列，旧版收在「旧版模型」里点开；选中的模型能调强度就在底部放滑杆
+  function famModels(x) {
+    const L = CM.models[x.id], list = Array.isArray(L) ? L.filter((mm) => mm && mm.id) : [], old = list.filter((mm) => mm.old);
+    const it = (id, name, desc) => { const cur = CM.exec === x.id && CM.model === id; return `<button type="button" class="lp-mi" role="menuitemradio" data-cm="model" data-ex="${x.id}" data-v="${esc(id)}" aria-checked="${cur}"><span class="lp-mi-t">${esc(name)}${desc ? `<small>${esc(desc)}</small>` : ''}</span>${cur ? I.check : ''}</button>`; };
+    const rows = (a) => a.map((mm) => it(mm.id, UX.modelName(mm.id), mm.note || '')).join('');
+    const cur = CM.exec === x.id && list.find((mm) => mm.id === CM.model), open = CM.oldOpen === x.id;
+    let h = it('', '默认', '这家自己的默认模型')
+      + (L === 'failed' ? '<button class="btn sm" data-cm="model-retry">没读到模型，点此重试</button>' : L === 'loading' ? '<p class="cm-none">读取模型…</p>' : list.length ? rows(list.filter((mm) => !mm.old)) : '<p class="cm-none">没读到模型列表，用默认</p>');
+    if (old.length) {
+      h += `<div class="cm-sep"></div><button type="button" class="lp-mi cm-old" role="menuitem" data-cm="old-models" data-v="${x.id}" aria-expanded="${open}"><span class="lp-mi-t">旧版模型</span>${cur && cur.old ? `<span class="lp-mi-e">${esc(UX.modelName(cur.id))}</span>` : ''}<span class="cm-more" aria-hidden="true">›</span></button>`
+        + (open ? `<div class="lp-mlist" role="group" aria-label="旧版模型">${rows(old)}</div>` : '');
+    }
+    const eff = UX.effSlider(cur ? cur.efforts : [], CM.effort);
+    return h + (eff && `<div class="lp-mfoot"><div class="cm-sep"></div>${eff}</div>`);
+  }
+  // 滑杆换了强度：菜单留着，只把第一层那一行的小字和底下的按钮跟上
+  function pickEffort(v) {
+    CM.effort = v; saveModel(); setSess({ effort: v }); paintPicks();
+    const small = document.querySelector(`#cm-pkm [data-cm="fam"][data-v="${CM.exec}"] small`);
+    if (small) small.textContent = UX.codeModelLabel(exName(CM.exec), CM.model, CM.effort);
+    for (const id of ['cm-pkm', 'cm-pkm2']) { const m = $id(id); if (m) delete m.dataset.h; } // 滑杆已经不是画出来时的样子，下次一定重画
+  }
   // 第二层：某一家的模型 + 思考强度；宽屏贴在第一层那一行的右边（放不下就放左边），窄屏整块替换第一层并带「‹ 返回」不遮挡
   function renderSub(focus = false) {
     const m = $id('cm-pkm'), m2 = $id('cm-pkm2');
@@ -2723,14 +2747,7 @@
       if (!m || !CM.fam || famDisabled(CM.fam)) { CM.fam = null; return; }
       const x = EXECS.find((e) => e.id === CM.fam);
       if (!x) { CM.fam = null; return; }
-      const L = CM.models[x.id], list = Array.isArray(L) ? L.filter((mm) => mm && mm.id && !mm.old) : [];
-      const it = (id, name, desc) => { const cur = CM.exec === x.id && CM.model === id; return `<button type="button" class="lp-mi" role="menuitemradio" data-cm="model" data-ex="${x.id}" data-v="${esc(id)}" aria-checked="${cur}"><span class="lp-mi-t">${esc(name)}${desc ? `<small>${esc(desc)}</small>` : ''}</span>${cur ? I.check : ''}</button>`; };
-      let h = `<div class="cm-mback-row"><button type="button" class="lp-mi cm-mback" role="menuitem" data-cm="fam-back" aria-label="返回选择执行者">‹ 返回</button><span class="cm-mh cm-mback-t">${esc(x.name)}</span></div>`
-        + it('', '默认', '这家自己的默认模型')
-        + (L === 'failed' ? '<button class="btn sm" data-cm="model-retry">没读到模型，点此重试</button>' : L === 'loading' ? '<p class="cm-none">读取模型…</p>' : list.length ? list.map((mm) => it(mm.id, UX.modelName(mm.id), mm.note || '')).join('') : '<p class="cm-none">没读到模型列表，用默认</p>');
-      const cur = CM.exec === x.id && list.find((mm) => mm.id === CM.model);
-      const effs = UX.effSort(cur ? cur.efforts : []);
-      if (effs.length) h += `<div class="cm-sep"></div><div class="cm-mh">思考强度</div><div class="cm-effs">${['', ...effs].map((e) => `<button type="button" class="lp-chip" data-cm="effort" data-v="${e}" aria-pressed="${CM.effort === e}">${esc(UX.effName(e))}</button>`).join('')}</div>`;
+      const h = `<div class="cm-mback-row"><button type="button" class="lp-mi cm-mback" role="menuitem" data-cm="fam-back" aria-label="返回选择执行者">‹ 返回</button><span class="cm-mh cm-mback-t">${esc(x.name)}</span></div>` + famModels(x);
       fillMenu(m, h, x.name + ' 的模型', false);
       const b = CM.anchor;
       const anchor = b && b.isConnected !== false ? b : ($id('cm-pk-model') || b);
@@ -2743,13 +2760,7 @@
     }
     const row = document.querySelector(`#cm-pkm [data-cm="fam"][data-v="${CM.fam}"]`); if (!m2) return;
     if (!CM.fam || !row || row.getAttribute('aria-disabled') === 'true') { m2.hidden = true; CM.fam = null; return; }
-    const x = EXECS.find((e) => e.id === CM.fam), L = CM.models[x.id], list = Array.isArray(L) ? L.filter((mm) => mm && mm.id && !mm.old) : [];
-    const it = (id, name, desc) => { const cur = CM.exec === x.id && CM.model === id; return `<button type="button" class="lp-mi" role="menuitemradio" data-cm="model" data-ex="${x.id}" data-v="${esc(id)}" aria-checked="${cur}"><span class="lp-mi-t">${esc(name)}${desc ? `<small>${esc(desc)}</small>` : ''}</span>${cur ? I.check : ''}</button>`; };
-    let h = `<div class="cm-mh">${esc(x.name)}</div>` + it('', '默认', '这家自己的默认模型')
-      + (L === 'failed' ? '<button class="btn sm" data-cm="model-retry">没读到模型，点此重试</button>' : L === 'loading' ? '<p class="cm-none">读取模型…</p>' : list.length ? list.map((mm) => it(mm.id, UX.modelName(mm.id), mm.note || '')).join('') : '<p class="cm-none">没读到模型列表，用默认</p>');
-    const cur = CM.exec === x.id && list.find((mm) => mm.id === CM.model);
-    const effs = UX.effSort(cur ? cur.efforts : []);
-    if (effs.length) h += `<div class="cm-sep"></div><div class="cm-mh">思考强度</div><div class="cm-effs">${['', ...effs].map((e) => `<button type="button" class="lp-chip" data-cm="effort" data-v="${e}" aria-pressed="${CM.effort === e}">${esc(UX.effName(e))}</button>`).join('')}</div>`;
+    const x = EXECS.find((e) => e.id === CM.fam), h = `<div class="cm-mh">${esc(x.name)}</div>` + famModels(x);
     fillMenu(m2, h, x.name + ' 的模型', false);
     fitMenu(m2, row.getBoundingClientRect(), 240, true);
   }
@@ -2768,7 +2779,7 @@
   function closeMenu() {
     const at = document.activeElement, m = $id('cm-pkm'), inMenu = Boolean(CM.menu && at?.closest?.('#cm-pkm, #cm-pkm2'));
     if (m) m.hidden = true;
-    const m2 = $id('cm-pkm2'); if (m2) m2.hidden = true; CM.fam = null;
+    const m2 = $id('cm-pkm2'); if (m2) m2.hidden = true; CM.fam = null; CM.oldOpen = '';
     document.querySelectorAll('#cm [data-cm="menu"]').forEach((b) => b.setAttribute('aria-expanded', 'false'));
     CM.menu = null;
     if (inMenu) menuBack(); // 焦点还在菜单里：还给打开它的按钮，别掉到页面开头
@@ -2844,11 +2855,6 @@
       paintPicks();
       if (isNarrow()) { closeMenu(); CM.anchor?.focus?.(); return; }
       renderMenu(); return renderSub(); // 留着菜单选强度
-    }
-    if (kind === 'effort') {
-      CM.effort = v; saveModel(); setSess({ effort: v }); paintPicks();
-      if (isNarrow()) { closeMenu(); CM.anchor?.focus?.(); return; }
-      renderMenu(); return renderSub();
     }
     if (kind === 'acct') { CM.acct = { ...CM.acct, [CM.env + '|' + CM.exec]: v }; put('lp.codeAcct', JSON.stringify(CM.acct)); }
     if (kind === 'perm') {
@@ -3739,6 +3745,42 @@
   }
 
   // ---- 一次性引导 ----
+  // 「带我认一遍」：一步照亮一个真按钮。目标没显示（窄屏侧栏收着等）就只居中放说明，不照
+  const TOUR = [
+    ['先连上一家 AI', '.lp-me-acts [data-lp-nav="claude"]'], ['再选文件夹', '#cm-env-pick, #cm-pk-env'], ['说一句想做的事', '.cm-composer .lp-box'],
+  ];
+  let tourAt = -1;
+  function tourTarget() {
+    for (const el of document.querySelectorAll(TOUR[tourAt]?.[1] || 'x-none')) {
+      const r = el.getBoundingClientRect();
+      if (r.width && r.height && getComputedStyle(el).visibility !== 'hidden' && r.right > 0 && r.bottom > 0 && r.left < innerWidth && r.top < innerHeight) return r;
+    }
+    return null;
+  }
+  function tourFit() {
+    const d = $id('cm-guide'); if (!d || tourAt < 0) return;
+    const o = d.getBoundingClientRect(), r = tourTarget(), spot = d.querySelector('.cm-spot'), box = d.querySelector('.cm-guide-box'), pad = 6;
+    const t = r && { left: r.left - o.left - pad, top: r.top - o.top - pad, width: r.width + 2 * pad, height: r.height + 2 * pad };
+    d.classList.toggle('nospot', !t);
+    if (t) for (const k of ['left', 'top', 'width', 'height']) spot.style[k] = t[k] + 'px';
+    const p = UX.tourPlace(t, { width: box.offsetWidth, height: box.offsetHeight }, { width: o.width, height: o.height });
+    box.style.left = p.left + 'px'; box.style.top = p.top + 'px';
+  }
+  function tourGo(i) {
+    const d = $id('cm-guide'); if (!d) return;
+    if (i >= TOUR.length) return guideClose();
+    if (tourAt < 0) {
+      d.classList.add('tour'); d.innerHTML = '<div class="cm-spot" aria-hidden="true"></div><div class="cm-guide-box"></div>'; // guard:ok 换成照亮的样子时写一次骨架
+      addEventListener('resize', tourFit);
+      d.addEventListener('keydown', (e) => { if (e.key === 'ArrowRight' || (e.key === 'ArrowLeft' && tourAt > 0)) { e.preventDefault(); tourGo(tourAt + (e.key === 'ArrowRight' ? 1 : -1)); } });
+    }
+    tourAt = Math.max(0, i);
+    const last = tourAt === TOUR.length - 1;
+    setH(d.querySelector('.cm-guide-box'), `<h2 id="cm-guide-h">${TOUR[tourAt][0]}</h2><p id="cm-guide-t">${esc(UX.GUIDE_STEPS[tourAt])}</p>
+      <div class="cm-guide-a"><span class="cm-tour-n" role="img" aria-label="第 ${tourAt + 1} 步，共 ${TOUR.length} 步">${TOUR.map((_, k) => `<i${k === tourAt ? ' class="on"' : ''}></i>`).join('')}</span>${last ? '' : '<button type="button" class="btn sm ghost" data-cm="guide-ok">跳过</button>'}${tourAt ? '<button type="button" class="btn sm" data-cm="tour-prev">上一步</button>' : ''}<button type="button" class="lp-send cm-guide-ok" data-cm="${last ? 'guide-ok' : 'tour-next'}">${last ? '开始用' : '下一步'}</button></div>`);
+    d.setAttribute('aria-describedby', 'cm-guide-t');
+    tourFit(); d.querySelector('.cm-guide-ok').focus();
+  }
   function guide() {
     if ($id('cm-guide')) return;
     const d = document.createElement('dialog');
@@ -3747,7 +3789,7 @@
       <p>在 Code 里，AI 可以直接改你选的文件夹。第一次试用可以先让它只看不改。</p>
       <ol>${UX.GUIDE_STEPS.map((x) => `<li>${esc(x)}</li>`).join('')}</ol>
       <p class="cm-guide-f">普通文件夹开聊前会自动存底，不满意能在「更改」里恢复。想看完改动、逐行批注再决定要不要合进去，或只有按量 API 密钥，请在左上角切到 <b>Flow</b>，点「新任务」。</p>
-      <div class="cm-guide-a"><button type="button" class="btn sm" data-cm="playground">先拿练习文件夹试试</button><button type="button" class="lp-send cm-guide-ok" data-cm="guide-ok">知道了</button></div></div>`;
+      <div class="cm-guide-a"><button type="button" class="btn sm" data-cm="playground">先拿练习文件夹试试</button><button type="button" class="btn sm" data-cm="tour-next">带我认一遍</button><button type="button" class="lp-send cm-guide-ok" data-cm="guide-ok">知道了</button></div></div>`;
     d.addEventListener('cancel', (e) => { e.preventDefault(); guideClose(); });
     document.body.append(d); d.showModal();
     d.querySelector('.cm-guide-ok').focus();
@@ -3783,7 +3825,7 @@
       paintPad(); paintPicks();
     }
   }
-  function guideClose() { UX.guideDone(); const g = $id('cm-guide'); if (g) { g.close(); g.remove(); } $id('cm-input')?.focus(); }
+  function guideClose() { tourAt = -1; removeEventListener('resize', tourFit); UX.guideDone(); const g = $id('cm-guide'); if (g) { g.close(); g.remove(); } $id('cm-input')?.focus(); }
 
   // ---- 弹出菜单（右键、「+」）：最多两层，↑↓ 选、→ 展开、← / Esc 退回 ----
   // 项：{ label, ic?, keys?, desc?, act?, dis?, why?, check?, sub?（项数组或返回数组的函数）, subHtml?/subInit?（自定义第二层）, sep?, head? }
@@ -4007,13 +4049,44 @@
     put('lp.codeTabs', JSON.stringify(CM.tabs)); put('lp.codeTab', CM.tab); paintPanels();
     if (op === 'left' || op === 'rightward') document.querySelector(`#cm-side .cm-tab[data-v="${id}"]`)?.focus();
   }
+  // 鼠标、触控笔按住标签拖动换位置；手指拖还是左右滚动这一排，换位置用长按菜单
+  function dragTab(e, w) {
+    const bar = w.parentElement, els = [...bar.querySelectorAll('.cm-tabw')], from = els.indexOf(w);
+    if (els.length < 2) return;
+    const rects = els.map((x) => x.getBoundingClientRect()), x0 = e.clientX, step = rects[from].width + 4, id = w.querySelector('.cm-tab').dataset.v;
+    let on = false, to = from;
+    const mv = (ev) => {
+      if (!w.isConnected) return end(); // 拖到一半这一排重画了：放弃这次
+      let dx = ev.clientX - x0;
+      if (!on) {
+        if (Math.abs(dx) < 5) return;
+        on = true; w.classList.add('drag'); document.body.classList.add('cm-tabdrag');
+        try { bar.setPointerCapture(ev.pointerId); } catch { /* 指针已经松开 */ }
+      }
+      dx = Math.max(rects[0].left - rects[from].left, Math.min(dx, rects[rects.length - 1].right - rects[from].right));
+      to = UX.tabDropAt(rects, from, dx);
+      els.forEach((x, i) => { x.style.transform = x === w ? `translateX(${dx}px)` : i > from && i <= to ? `translateX(${-step}px)` : i < from && i >= to ? `translateX(${step}px)` : ''; });
+    };
+    const end = () => {
+      removeEventListener('pointermove', mv); removeEventListener('pointerup', up); removeEventListener('pointercancel', end); removeEventListener('keydown', esc, true);
+      els.forEach((x) => { x.style.transform = ''; }); w.classList.remove('drag'); document.body.classList.remove('cm-tabdrag');
+    };
+    const up = () => {
+      const moved = on && w.isConnected && to !== from;
+      end();
+      if (!moved) return;
+      CM.tabs = UX.codeTabsMove(CM.tabs, id, to); put('lp.codeTabs', JSON.stringify(CM.tabs)); paintPanels();
+    };
+    const esc = (ev) => { if (on && ev.key === 'Escape') { ev.preventDefault(); ev.stopPropagation(); end(); } };
+    addEventListener('pointermove', mv); addEventListener('pointerup', up); addEventListener('pointercancel', end); addEventListener('keydown', esc, true);
+  }
   function tabMenu(id, at) {
     const i = CM.tabs.indexOf(id), n = CM.tabs.length, pos = sidePos(), op = (o) => () => tabsOp(id, o);
     popMenu([
       { label: '关闭标签页', act: op('close') }, { label: '关闭其他标签页', act: op('others'), dis: n < 2 },
       { label: '关闭右侧标签页', act: op('right'), dis: i === n - 1 }, { label: '关闭所有标签页', act: op('all') },
       { sep: 1 },
-      { label: '重新排序', sub: () => [{ label: '左移', act: op('left'), dis: i === 0 }, { label: '右移', act: op('rightward'), dis: i === n - 1 }] },
+      { label: '重新排序', sub: () => [{ label: '左移', keys: 'Ctrl+Shift+←', act: op('left'), dis: i === 0 }, { label: '右移', keys: 'Ctrl+Shift+→', act: op('rightward'), dis: i === n - 1 }] },
       { label: '移动到', sub: () => [['left', '左侧'], ['right', '右侧'], ['top', '顶部'], ['bottom', '底部']].map(([v, l]) => ({ label: l, check: pos === v, act: () => { put('lp.codeSidePos', v); paintPanels(); } })) },
     ], at, '标签页');
   }
@@ -4373,7 +4446,7 @@
       btw: (arg) => { openTab('side'); if (arg) sideAsk(arg); else setTimeout(() => $id('cm-sc-in')?.focus(), 0); },
       rewind: () => { const m = lastUser(); if (m) rewind(m.n); },
       model: () => openMenu($id('cm-pk-model')),
-      effort: () => { openMenu($id('cm-pk-model')); openFam(CM.exec, true); },
+      effort: () => { openMenu($id('cm-pk-model')); openFam(CM.exec, true); document.querySelector('#cm-pkm .lp-effr, #cm-pkm2 .lp-effr')?.focus({ preventScroll: true }); },
       permissions: () => openMenu($id('cm-pk-perm')),
       plan: () => { if (inPhone() && S0()?.running) return hint('这一轮结束再换'); pick('perm', 'plan'); hint('已切到计划档：先只读、出计划'); },
       diff: () => openTab('changes'), files: () => openTab('files'),
@@ -4449,6 +4522,7 @@
     if (!b) { if (CM.menu && !e.target.closest?.('#cm-pkm, #cm-pkm2')) closeMenu(); return; }
     const k = b.dataset.cm, n = Number(b.dataset.n) || 0;
     if (k === 'guide-ok') return guideClose();
+    if (k === 'tour-next' || k === 'tour-prev') return tourGo(tourAt + (k === 'tour-next' ? 1 : -1));
     if (k === 'playground') return usePlayground();
     if (k === 'reload-list') return loadList(true);
     if (k === 'reload') return refresh();
@@ -4486,7 +4560,8 @@
     if (k === 'fam-back') { const prev = CM.fam; CM.fam = null; renderMenu(false); return document.querySelector(`#cm-pkm [data-cm="fam"][data-v="${prev}"]`)?.focus?.(); }
     if (k === 'pick-dir') return pickDir().then((d) => { if (d) { CM.dir = d; put('lp.codeDir', d); tip(''); paintPad(); paintPicks(); } });
     if (k === 'gh-connect') { closeMenu(); return window.lpGithub?.connect({ onDone: (r) => { if (CM.env !== 'local' || S0()) return; CM.dir = r.path; put('lp.codeDir', r.path); tip(''); paintPad(); paintPicks(); if (typeof loadFlow === 'function') loadFlow(); } }); }
-    if (['env', 'dir', 'acct', 'model', 'effort', 'perm'].includes(k)) return pick(k, b.dataset.v, b);
+    if (k === 'old-models') { CM.oldOpen = CM.oldOpen === b.dataset.v ? '' : b.dataset.v; return renderSub(); }
+    if (['env', 'dir', 'acct', 'model', 'perm'].includes(k)) return pick(k, b.dataset.v, b);
     if (k === 'act') return togglePanel('act');
     if (k === 'side-toggle') return togglePanel('side');
     if (k === 'send') return send();
@@ -4601,7 +4676,10 @@
     const sel = String(getSelection() || '').trim();
     const m = t.closest('#cm-pad .lp-msg[data-n]'); if (m && !sel && !t.closest('a, input, textarea, .cm-editing')) { e.preventDefault(); return msgMenu(m, at); }
   });
-  document.addEventListener('pointerdown', (e) => { if (e.target.id === 'cm-rsz') dragSide(e); });
+  document.addEventListener('pointerdown', (e) => {
+    if (e.target.id === 'cm-rsz') return dragSide(e);
+    const tab = e.button === 0 && e.pointerType !== 'touch' && e.target.closest?.('#cm-side .cm-tab'); if (tab) dragTab(e, tab.closest('.cm-tabw'));
+  });
   document.addEventListener('dblclick', (e) => { if (e.target.id === 'cm-rsz') sizeSide(null); });
   // 截图、文件直接粘贴进输入框：文本文件贴内容，图片说明为什么还不行
   document.addEventListener('paste', (e) => {
@@ -4733,6 +4811,7 @@
     const f = e.target.closest?.('form.cm-ask');
     if (f) askDrafts.set(askKey(), [...f.querySelectorAll('input')].map((x) => (x.type === 'text' ? x.value : x.checked)));
   });
+  UX.effBind(document, '#cm-pkm, #cm-pkm2', pickEffort);
   document.addEventListener('compositionend', (e) => { if (e.target.id === 'cm-ff') { CM.files.q = e.target.value; paintSide(); } });
   document.addEventListener('change', (e) => { if (e.target.id === 'cm-vturn') { CM.view.turn = e.target.value; CM.view.key = ''; CM.view.data = null; paintSide(); } });
   // 悬停第一层那一行就展开第二层；第二层里按 ← 回第一层，第一层按 → 展开（窄屏点击进入第二层，不靠悬停覆盖）
@@ -4745,6 +4824,7 @@
     if (e.defaultPrevented || e.isComposing || e.keyCode === 229 || (CM.composing && CM.composing === e.target) || window.lpSearch?.open_ || document.documentElement.classList.contains('lp-open') || document.querySelector('dialog[open]')) return;
     if (e.target.closest?.('.cm-pop')) return popKey(e);
     if (e.target.id === 'cm-rsz' && e.key !== 'Escape') return keySide(e);
+    if ((e.key === 'ArrowLeft' || e.key === 'ArrowRight') && e.ctrlKey && e.shiftKey && !e.altKey && e.target.matches?.('#cm-side .cm-tab')) { e.preventDefault(); return tabsOp(e.target.dataset.v, e.key === 'ArrowLeft' ? 'left' : 'rightward'); }
     if (e.key === 'Escape' && popOpen()) { e.preventDefault(); e.stopPropagation(); return popClose(true); }
     if (e.target.id === 'cm-input' && (e.ctrlKey || e.metaKey) && !e.shiftKey && !e.altKey && e.key.toLowerCase() === 'u') { e.preventDefault(); return pickFiles(); }
     if (e.target.id === 'cm-rej-reason') {
@@ -4781,9 +4861,10 @@
     }
     if (CM.menu && e.key === 'Tab' && !(CM.menu === 'ctx' && e.target.closest?.('#cm-pkm'))) { closeMenu(); CM.anchor?.focus(); return; } // 上下文卡里 Tab 在分组之间走
     const menu = CM.menu && e.target.closest?.('#cm-pkm, #cm-pkm2');
+    if (menu && e.target.matches?.('.lp-effr') && ['ArrowLeft', 'ArrowRight', 'Home', 'End'].includes(e.key)) return; // 滑杆自己动
     if (menu && ['ArrowDown', 'ArrowUp', 'Home', 'End'].includes(e.key)) {
       e.preventDefault();
-      const items = [...menu.querySelectorAll('button:not([aria-disabled="true"]):not([disabled]), summary')];
+      const items = [...menu.querySelectorAll('button:not([aria-disabled="true"]):not([disabled]):not([hidden]), summary, .lp-effr')];
       const i = items.indexOf(e.target), n = items.length;
       items[e.key === 'Home' ? 0 : e.key === 'End' ? n - 1 : (i + (e.key === 'ArrowUp' ? -1 : 1) + n) % n]?.focus();
       return;

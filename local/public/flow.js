@@ -518,7 +518,10 @@ function flNodeModels(node, x) {
 // 工作流跑 Claude 不传 --effort（local/node-executor.js argsFor），所以这里不给思考强度，免得选了不生效。
 function flFallbackModels(x, list) {
   if (x !== 'claude' || (list && list.length)) return list || [];
-  return FC_MODELS.filter(([id]) => id).map(([id, name]) => ({ id, name: String(name).replace(/（.*$/, ''), desc: (String(name).match(/（(.*)）/) || [])[1] || '', efforts: [] }));
+  return FC_MODELS.filter(([id]) => id).map(([id, name]) => {
+    const desc = (String(name).match(/（(.*)）/) || [])[1] || '';
+    return { id, name: String(name).replace(/（.*$/, ''), desc, ...(desc && { note: desc }), ...(!Object.values(FC_ALIAS).includes(id) && { old: true }), efforts: [] };
+  });
 }
 async function flModels(v) {
   const x = flExecOf(v), prov = flProvOf(v);
@@ -1722,7 +1725,11 @@ function fcSlots() {
   sel.value = slots.includes(cur) ? cur : 'auto';
 }
 const FC_MODELS = [['', '模型：账号默认'], ['claude-opus-5-6', 'Opus 5.6'], ['claude-sonnet-5-6', 'Sonnet 5.6'], ['claude-haiku-5-5', 'Haiku 5.5（快、省）'], ['claude-fable-5-2', 'Fable 5.2（要额外额度）'],
-  ['claude-opus-5-5', 'Opus 5.5'], ['claude-sonnet-5-5', 'Sonnet 5.5']];
+  // 旧版：官方还在提供的（platform.claude.com 的 Model deprecations，2026-12-22 核对）；定了下线日的写在说明里，到日子自己从清单里去掉
+  ['claude-opus-5-5', 'Opus 5.5'], ['claude-opus-5', 'Opus 5'], ['claude-opus-4-8', 'Opus 4.8'], ['claude-opus-4-7', 'Opus 4.7'], ['claude-opus-4-6', 'Opus 4.6'], ['claude-opus-4-5', 'Opus 4.5（2027-01-22 下线）'],
+  ['claude-sonnet-5-5', 'Sonnet 5.5'], ['claude-sonnet-5', 'Sonnet 5'], ['claude-sonnet-4-6', 'Sonnet 4.6'], ['claude-haiku-4-5', 'Haiku 4.5'],
+  ['claude-fable-5-1', 'Fable 5.1（要额外额度）'], ['claude-fable-5', 'Fable 5（要额外额度）'],
+].filter(([, l]) => { const d = /（(\d{4}-\d\d-\d\d) 下线）/.exec(l); return !d || Date.now() < Date.parse(d[1]); });
 const FC_ALIAS = { opus: 'claude-opus-5-6', sonnet: 'claude-sonnet-5-6', haiku: 'claude-haiku-5-5', fable: 'claude-fable-5-2', default: '', '默认': '' };
 // 电脑上的 Claude 更新后认得更新的模型：随节点报到带来（executors[].builtin），顶上原来那版，短名跟着指过去；原来那版挪到后面
 function fcSyncModels(nodes) {
@@ -1870,7 +1877,7 @@ async function fcCommand(text) {
   if (cmd === 'model') {
     if (!arg.trim()) { fcNote('可选模型：' + FC_MODELS.slice(1).map(([id, l]) => l + '（/model ' + fcModelCmd(id, l) + '）').join('、') + '；/model default 回到账号默认。'); return true; }
     const k = arg.trim().toLowerCase().replace(/\s+/g, '');
-    const v = k in FC_ALIAS ? FC_ALIAS[k] : (FC_MODELS.find(([id, l]) => l.toLowerCase().replace(/\s+/g, '').startsWith(k)) || [arg.trim()])[0];
+    const v = k in FC_ALIAS ? FC_ALIAS[k] : (FC_MODELS.find(([id, l]) => id && fcModelCmd('', l) === k) || FC_MODELS.find(([, l]) => l.toLowerCase().replace(/\s+/g, '').startsWith(k)) || [arg.trim()])[0];
     await fcSetModel(v);
     fcNote('已切换模型：' + ((FC_MODELS.find(([id]) => id === v) || [, v])[1] || '账号默认') + '，下一条消息起生效。');
     return true;

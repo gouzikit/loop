@@ -1980,6 +1980,11 @@
     flEfforts();
     const fe = $id('fl-effort'); fe.value = effort; if (fe.value !== effort) fe.value = '';
   }
+  // 滑杆换了强度：菜单留着，好接着调
+  function pickEffort(v) {
+    applyPick(curPick().model, v); paintPicks();
+    const m = $id('lp-pkm'); if (m) m.lpH = null; // 滑杆已经不是画出来时的样子，下次一定重画
+  }
   function paintPicks() {
     const bp = $id('lp-pk-proj'), bm = $id('lp-pk-model'), pj = $id('lp-c-proj');
     if (!bp || !bm || !pj) return;
@@ -2133,7 +2138,7 @@
       h += `<div class="lp-msep"></div><div class="lp-mh">模型<small>主控自己用的；拆出去的单还是按活挑执行者和模型</small></div>`;
       if (p.v === CHAT_AGY && !agyCanModel()) return h + '<p class="lp-mempty">反重力主控现在只能用它的默认模型；控制面更新后这里就能选。</p>';
       if (p.v === CHAT_AGY && !T.agyMdl) return h + '<p class="lp-mempty">正在读反重力的模型…</p>';
-      top = p.list.slice(0, 5); rest = p.list.slice(5);
+      ({ top, rest } = UX.modelSplit(p.list));
       first = { id: '', name: p.v === CHAT ? '账号默认' : '默认', note: p.v === CHAT ? '跟着这个 Claude 账号的默认模型' : '反重力自己的默认模型' };
     } else {
       if (FL.mdlFor !== p.v || FL.mdlLoading) return h + '<p class="lp-mempty">正在读这家的模型…</p>';
@@ -2148,10 +2153,9 @@
     if (effs.length || rest.length) {
       const inlineSub = pNarrow();
       h += '<div class="lp-mfoot"><div class="lp-msep"></div>'
-        + (effs.length ? subRow('eff', '思考强度', p.effort ? UX.effName(p.effort) : '默认')
-          + (inlineSub && PK.sub === 'eff' ? `<div class="lp-sheet-sub" role="group" aria-label="思考强度">${effMenu()}</div>` : '') : '')
-        + (rest.length ? subRow('more', '更多模型', more ? (more.name || UX.modelName(more.id)) : '')
-          + (inlineSub && PK.sub === 'more' ? `<div class="lp-sheet-sub" role="group" aria-label="更多模型">${moreMenu()}</div>` : '') : '')
+        + (rest.length ? subRow('more', UX.restName(rest), more ? (more.name || UX.modelName(more.id)) : '')
+          + (inlineSub && PK.sub === 'more' ? `<div class="lp-sheet-sub" role="group" aria-label="${UX.restName(rest)}">${moreMenu()}</div>` : '') : '')
+        + UX.effSlider(effs, p.effort)
         + '</div>';
     }
     return h;
@@ -2165,15 +2169,9 @@
   const subRow = (sub, label, val) => `<button type="button" class="lp-mi lp-msub${PK.sub === sub ? ' sub' : ''}" role="menuitem" aria-haspopup="menu" aria-expanded="${PK.sub === sub}" data-lpt="pk-sub" data-v="${sub}" data-sub="${sub}"><span class="lp-mi-t">${esc(label)}</span>${val ? `<span class="lp-mi-e">${esc(val)}</span>` : ''}<span class="lp-mi-go">${I.right}</span></button>`;
   // 某个模型能选哪几档思考强度；「自动 / 默认」那一行给这家所有模型的并集
   const effsOf = (p, id) => { const m = p.list.find((x) => x.id === id); return UX.effSort(id ? (m ? m.efforts : []) : p.list.flatMap((x) => x.efforts || [])); };
-  function effMenu() {
-    const p = curPick();
-    return `<p class="lp-mtip">投入程度越高，回复越详尽，但耗时越长，也会更快用掉额度。</p>`
-      + UX.effRows(effsOf(p, p.model)).map((r) => { const on = r.v === p.effort;
-        return `<button type="button" class="lp-mi lp-eff${on ? ' on' : ''}" role="menuitemradio" aria-checked="${on}" data-lpt="pk-eff" data-v="${esc(r.v)}"><span class="lp-mi-t">${esc(r.name)}${r.badge ? `<span class="lp-mbadge">${esc(r.badge)}</span>` : ''}${r.warn ? `<span class="lp-mbadge warn">⚠ ${esc(r.warn)}</span>` : ''}</span>${on ? I.check : ''}</button>`; }).join('');
-  }
   function moreMenu() {
-    const p = curPick(), rest = isChat(p.v) ? p.list.slice(5) : UX.modelGroups(p.list).rest;
-    return '<div class="lp-mh">更多模型</div>' + rest.map((x) => mdlRow(p, x, 0)).join('');
+    const p = curPick(), { rest } = isChat(p.v) ? UX.modelSplit(p.list) : UX.modelGroups(p.list);
+    return `<div class="lp-mh">${UX.restName(rest)}</div>` + rest.map((x) => mdlRow(p, x, 0)).join('');
   }
   const tbarH = () => { const root = document.documentElement; return root.classList.contains('has-tbar') ? parseFloat(getComputedStyle(root).getPropertyValue('--tbh')) || 0 : 0; };
   // P1 纯函数（不碰 DOM）：判断鼠标从 prev 移到 curr 是否朝二级菜单 rect 走（落在 prev 与 rect 近侧上下两角围成的三角形内）
@@ -2255,7 +2253,7 @@
     if (pNarrow()) { s.hidden = true; return; }
     const rowEl = PK.open === 'model' && PK.sub !== null && m && m.querySelector(`[data-sub="${PK.sub}"]`);
     if (!rowEl) { PK.sub = null; s.hidden = true; menuHtml(s, ''); return; }
-    if (!keepHtml) { menuHtml(s, PK.sub === 'more' ? moreMenu() : effMenu()); s.setAttribute('aria-label', PK.sub === 'more' ? '更多模型' : '思考强度'); }
+    if (!keepHtml) { menuHtml(s, moreMenu()); s.setAttribute('aria-label', '更多模型'); }
     s.hidden = false;
     const mr = m.getBoundingClientRect(), rr = rowEl.getBoundingClientRect(), w = Math.min(SUB_W, document.documentElement.clientWidth - 16);
     s.style.width = w + 'px'; s.style.maxHeight = 'none';
@@ -2638,6 +2636,7 @@
         });
         PK.sheet.bodyEl.addEventListener('click', onSecClick);
         PK.sheet.bodyEl.addEventListener('input', onSecInput);
+        UX.effBind(PK.sheet.bodyEl, '.lp-effs', pickEffort);
       } else {
         const keep = PK.sheet.bodyEl.scrollTop;
         PK.sheet.setTitle(spec[1]);
@@ -2713,7 +2712,6 @@
       }
       return;
     }
-    if (a === 'pk-eff') { applyPick(curPick().model, v); closeMenu(true); return paintPicks(); }
     if (a === 'pk-perm') { T.form.mode = $id('lp-c-mode').value = v; closeMenu(true); return paintPicks(); }
     if (a === 'pk-accounts') { closeMenu(); leave(); return go('claude'); }
     if (a === 'pk-file') { closeMenu(); return chooseFiles(); }
@@ -2809,7 +2807,7 @@
     }
     // 其余菜单：↑↓ 在各项之间走
     if (PK.open && !PK.sheet && !e.ctrlKey && !e.altKey && !e.metaKey && (e.key === 'ArrowDown' || e.key === 'ArrowUp')) {
-      const L = mBox ? [...mBox.querySelectorAll('button:not([disabled])')] : [], i = L.indexOf(document.activeElement);
+      const L = mBox ? [...mBox.querySelectorAll('button:not([disabled]):not([hidden]), .lp-effr')] : [], i = L.indexOf(document.activeElement);
       if (i >= 0) { e.preventDefault(); e.stopPropagation(); L[(i + (e.key === 'ArrowDown' ? 1 : L.length - 1)) % L.length].focus(); return; }
     }
     if (PK.open === 'perm' && !e.ctrlKey && !e.altKey && !e.metaKey && PERMS[Number(e.key) - 1]) { e.preventDefault(); pickAct('pk-perm', PERMS[Number(e.key) - 1][0]); return; }
@@ -3011,6 +3009,7 @@
     if (T.mode === 'task') updateUnrelated(e.target, FL.detail[T.job] || jobOf(T.job));
   }
   sec.addEventListener('input', onSecInput);
+  UX.effBind(sec, '#lp-pkm', pickEffort);
   // 示范胶囊（#4）：填进输入框不发；第三颗选中「某某」好直接改；前两颗是只读活，顺手把权限切成只读
   const EXAMPLES = [
     ['看看文件夹', '请列出这个文件夹里有哪些资料，按种类归纳用途，先不要改文件。', 'read'],

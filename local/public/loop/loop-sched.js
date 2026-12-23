@@ -291,6 +291,7 @@
     const projs = projOpts(), target = t.target || (s ? '' : $id('fl-target')?.value || projs[0]?.value);
     if (!projs.length) return toast('文件夹还没准备好，请等列表里出现后再设置。', 'err');
     const missing = !projs.some(p => p.value === target);
+    const stops = LPUX.everyStops(SC.min);
     const dlg = document.createElement('dialog');
     dlg.className = 'lpsc-dlg'; dlg.setAttribute('aria-label', s ? '编辑定时任务' : '新建定时任务');
     const fo = [['daily', '每天'], ['work', '工作日'], ['weekend', '周末'], ...[1, 2, 3, 4, 5, 6, 0].map((d) => ['w' + d, '每周' + DAY[d]])];
@@ -306,7 +307,7 @@
       <div class="lpsc-fr"><span class="lpsc-fk">触发方式</span>
         <select name="freq" aria-label="频率">${fo.map(([v, l]) => `<option value="${v}"${v === freq ? ' selected' : ''}>${l}</option>`).join('')}<option value="every"${freq === 'every' ? ' selected' : ''}>每隔一段时间</option></select>
         <input name="at" type="time" value="${esc(w.at || '09:00')}" aria-label="几点（北京时间）"${freq === 'every' ? ' hidden' : ''}>
-        <span class="lpsc-every"${freq === 'every' ? '' : ' hidden'}><input name="mins" type="number" min="${SC.min || 15}" step="1" value="${w.mins || 60}" aria-label="间隔分钟"> 分钟</span>
+        <span class="lpsc-every"${freq === 'every' ? '' : ' hidden'}><span class="lp-effs-t lpsc-dur">${stops.map((_, k) => `<i style="--i:${k / (stops.length - 1)}"></i>`).join('')}<input type="range" class="lp-effr" data-f="dur" min="0" max="${stops.length - 1}" step="1" aria-label="间隔，从 ${stops[0]} 分钟到 1 天"></span><b class="lpsc-durt" data-f="durt"></b><input name="mins" type="number" min="${SC.min || 15}" step="1" value="${w.mins || 60}" aria-label="间隔分钟"> 分钟</span>
         <span class="lpsc-bj">北京时间</span></div>
       <div class="lpsc-fr"><span class="lpsc-fk">工作文件夹</span><select name="target" aria-label="工作文件夹">${missing ? `<option value="" selected disabled>原文件夹已不可用，请重选 ${esc(target || '')}</option>` : ''}${projs.map((o) => `<option value="${esc(o.value)}"${o.value === target ? ' selected' : ''}>${esc(o.textContent)}</option>`).join('')}</select></div>
       <p class="lpsc-bj" data-f="folder"></p>
@@ -325,6 +326,19 @@
     document.body.append(dlg);
     const f = dlg.querySelector('form'), err = dlg.querySelector('.lpsc-ferr');
     const isCode = () => f.kind.value === 'code';
+    // 滑杆和分钟数是同一个值：拖滑杆填常用的几档，要精确到分钟就直接改数字；存的是数字那一格
+    const dur = dlg.querySelector('[data-f="dur"]'), durPaint = () => {
+      if (!dur) return;
+      const at = LPUX.everyAt(stops, f.mins.value), text = LPUX.everyText(f.mins.value);
+      dur.value = String(Math.round(at)); dur.setAttribute('aria-valuetext', text);
+      dur.parentElement.style.setProperty('--p', String(at / (stops.length - 1)));
+      dlg.querySelector('[data-f="durt"]').textContent = text;
+    };
+    f.addEventListener('input', (e) => {
+      if (e.target === dur) f.mins.value = String(stops[Number(dur.value)]);
+      if (e.target === dur || e.target === f.mins) durPaint();
+    });
+    durPaint();
     const sync = () => {
       const every = f.freq.value === 'every', write = f.mode.value === 'write', code = isCode();
       f.at.hidden = every; dlg.querySelector('.lpsc-every').hidden = !every; dlg.querySelector('.lpsc-bj').hidden = every;

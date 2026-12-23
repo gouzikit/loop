@@ -27,7 +27,7 @@ const SECRET_PATH = /(^|[\s(/~])(\.ssh|\.config\/vpsc|\.gnupg)(\/|\)|$)|\/home\/
 const PROTECTED = [
   '.vpsc', 'remote/redlines.js',
   'local/node-agent.js', 'local/node-apply.js', 'local/node-approval.js', 'local/node-code-session.js', 'local/node-config.js', 'local/node-console.js',
-  'local/win-box', 'local/linux-box.js', 'local/node-cli.js', 'tools/worker', 'remote/flow-relay.js', 'local/node-executor.js', 'local/node-work.js', 'local/node-claude-permission.js', 'local/public/local-node.js', 'remote/node-output.js',
+  'local/win-box', 'local/linux-box.js', 'local/node-cli.js', 'tools/worker', 'remote/flow-relay.js', 'remote/workspace-sandbox-guard.mjs', 'local/node-executor.js', 'local/node-work.js', 'local/node-claude-permission.js', 'local/public/local-node.js', 'remote/node-output.js',
   'local/window-sign.js', 'remote/window-proof.js', 'local/caller-auth.js', 'local/browser-proxy.js', 'local/host-keys.js', 'local/public/hostkey.js',
   'remote/plugins', 'remote/plugins.js', 'remote/plugin-manifest.js', 'remote/release-manifest.js', 'remote/plugin-release.json',
   'remote/plugin-sandbox.js', 'remote/plugin-channel.js', 'local/public/plugins.js', 'tools/publish-plugin.js',

@@ -238,4 +238,24 @@ test('真跑：执行者看得到副本和当单家目录、看不到节点状�
   const w = await run('/bin/sh', ['-c', 'echo y > c.txt'], { cwd: work, box: ro, timeout: 20000 });
   assert.notEqual(w.code, 0);
   assert.equal(fs.existsSync(path.join(work, 'c.txt')), false);
+  // 发给 Claude 的工作区守卫：沙箱里找得到、改不了，放行副本里的文件，拦下外面的
+  const { claudeSettings } = require('../../local/node-claude-permission.js');
+  const hook = JSON.parse(claudeSettings('/work', [], { kind: 'bwrap' })).hooks.PreToolUse.at(-1).hooks[0];
+  const guard = async (tool_name, tool_input) => {
+    // 和 Claude 一样在沙箱里面起钩子；直接当顶层命令会先到宿主机上找这个脚本
+    const r = await run('/bin/sh', ['-c', 'exec "$@"', 'sh', hook.command, ...hook.args], { cwd: work, box: job, timeout: 20000,
+      input: JSON.stringify({ hook_event_name: 'PreToolUse', tool_name, tool_input, cwd: '/work' }) });
+    const out = r.stdout.toString() + r.stderr.toString();
+    assert.doesNotMatch(out, /Cannot find module|ERR_MODULE_NOT_FOUND|bwrap:/);
+    return { blocked: r.code === 2 || /"(?:permissionDecision|decision)"\s*:\s*"(?:deny|block)"/.test(out), code: r.code, out };
+  };
+  const ok = await guard('Read', { file_path: '/work/a.txt' });
+  assert.equal(ok.blocked, false, ok.out);
+  assert.equal(ok.code, 0, ok.out);
+  for (const [tool, input] of [['Read', { file_path: '/etc/passwd' }], ['Write', { file_path: '/home/worker/x', content: 'x' }], ['Bash', { command: 'cat /etc/passwd' }]]) {
+    const r = await guard(tool, input);
+    assert.equal(r.blocked, true, `${tool} ${r.code} ${r.out}`);
+  }
+  const tamper = await run('/bin/sh', ['-c', 'echo x > "$1"', 'sh', hook.args[0]], { cwd: work, box: job, timeout: 20000 });
+  assert.notEqual(tamper.code, 0);
 });

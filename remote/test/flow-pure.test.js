@@ -271,6 +271,8 @@ test('parseWhen：补零、7 天等于每天、非法输入报错', () => {
   assert.deepStrictEqual(f._t.parseWhen({ every_minutes: 60 }), { kind: 'every', mins: 60 });
   assert.throws(() => f._t.parseWhen({ at: '24:00' }));
   assert.throws(() => f._t.parseWhen({ every_minutes: 10 })); // 少于 15 分钟
+  assert.deepStrictEqual(f._t.parseWhen({ every_minutes: 1440 }), { kind: 'every', mins: 1440 }, '界面间隔滑杆最右一格是一天');
+  assert.deepStrictEqual(f._t.parseWhen({ every_minutes: 7 * 1440 }), { kind: 'every', mins: 7 * 1440 });
   assert.throws(() => f._t.parseWhen({ every_minutes: 8 * 1440 }));
 });
 

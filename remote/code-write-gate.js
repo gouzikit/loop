@@ -21,7 +21,7 @@ const READ_TOOLS = new Set([
   // 开子代理本身不写盘；子代理里的每次工具调用都会再过一次钩子
   'Agent', 'Task',
 ]);
-const SHELL_TOOLS = new Set(['Bash', 'PowerShell']);
+const SHELL_TOOLS = new Set(['Bash', 'PowerShell', 'Shell']);
 // 明确只读的命令（不带写盘参数）；其余命令都等存底完成（已定第 4 条）
 const READ_CMDS = new Set(['ls', 'dir', 'cat', 'type', 'head', 'tail', 'rg', 'grep', 'find', 'pwd', 'wc',
   'get-childitem', 'get-content', 'gci', 'gc']);
@@ -48,7 +48,7 @@ function isReadOnlyCommand(cmd) {
     if (head === 'git') {
       // 子命令前面只认不带值的这几个：--git-dir、--work-tree、--namespace 的值会被当成子命令看，后面真跑的却是别的（A9）
       const sub = rest.find((w) => !/^(?:--no-pager|-p|--paginate|--no-optional-locks|--literal-pathspecs)$/.test(w));
-      if (!READ_GIT.has(sub) || rest.some((w) => /^--(ou|exec|config-env)/.test(w) || w === '-c')) return false;
+      if (!READ_GIT.has(sub) || rest.some((w) => /^--(ou|exec|config-env)/.test(w) || /^(?:--ext-diff|--textconv|--external-diff|--config|--config-env)$/.test(w) || w === '-c')) return false;
       return true;
     }
     if (!READ_CMDS.has(head)) return false;
@@ -207,11 +207,18 @@ function quoteArg(p, win = process.platform === 'win32') {
 
 /** `--settings` 要带的内容：所有工具调用前先跑本脚本（脚本自己放行只读工具） */
 function hookSettings({ node = process.execPath, script = __filename, cfgFile, win } = {}) {
+  const command = String(node);
+  const args = [String(script), String(cfgFile)];
+  const commandHook = { type: 'command', command, args, timeout: HOOK_TIMEOUT_S, onFailure: 'block' };
   return {
     hooks: {
       PreToolUse: [{
         matcher: '*',
-        hooks: [{ type: 'command', command: [node, script, cfgFile].map((x) => quoteArg(x, win)).join(' '), timeout: HOOK_TIMEOUT_S }],
+        hooks: [commandHook],
+      }],
+      PreSkillShellCommand: [{
+        matcher: 'Bash|PowerShell|Shell',
+        hooks: [{ ...commandHook }],
       }],
     },
   };

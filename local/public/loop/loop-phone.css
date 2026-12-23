@@ -1044,6 +1044,9 @@ html.lp-narrow .lp-cm-r b {
 }html.lp-narrow #lps {
   padding-top: max(12px, env(safe-area-inset-top, 0px));
 }
+html.lp-narrow .lps-cond { min-height: 36px; }
+html.lp-narrow .lpsc-dur { --k: 34px; width: 100%; }
+html.lp-narrow .lpsc-every { width: 100%; }
 html.lp-narrow .lps-foot > span {
   display: none;
 }
@@ -1707,9 +1710,12 @@ html.lp-narrow .cm-toast-go-act {
   font-weight: 600;
   white-space: nowrap;
 }
-html.lp-narrow #cm-pkm .cm-effs .lp-chip {
+html.lp-narrow .lp-effs {
+  --k: 34px;
+}
+html.lp-narrow .lp-effs-d {
   min-height: 44px;
-  padding: 0 12px;
+  padding: 0 10px;
 }
 
 /* ---- P2：通用底部抽屉（半屏 55vh / 全屏 92vh / 菜单最高 70vh，安全区 + 键盘避让 + 背景锁滚） ---- */

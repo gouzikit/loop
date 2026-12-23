@@ -404,4 +404,29 @@ EOF
 systemctl daemon-reload
 systemctl enable --quiet --now flow-cli-update.timer
 systemctl is-active --quiet flow-node && systemctl restart flow-node || true
+# Install the workspace guard as a root-owned immutable input for both direct
+# Claude sessions and bwrap sessions. The policy lives outside worker's home so
+# a child process cannot replace it and relaunch with a wider root set.
+GUARD_SRC=/opt/vps-console/remote/workspace-sandbox-guard.mjs
+GUARD_DIR=/usr/local/lib/claude-defender
+GUARD_DST=$GUARD_DIR/workspace-sandbox-guard.mjs
+if [ -f "$GUARD_SRC" ]; then
+  install -d -m 755 -o root -g root "$GUARD_DIR"
+  [ ! -L "$GUARD_DST" ] || { echo 'workspace guard target is a symlink'; exit 1; }
+  install -o root -g root -m 0644 "$GUARD_SRC" "$GUARD_DST"
+  POLICY=/etc/claude-defender/sandbox-policy.json
+  install -d -m 755 -o root -g root "$(dirname "$POLICY")"
+  if [ ! -e "$POLICY" ]; then
+    printf '%s\n' '{"version":1,"mode":"cwd","allowSkillDirs":true,"extraReadOnlyRoots":[],"trustedMcpTools":[],"slots":{}}' > "$POLICY"
+  fi
+  [ ! -L "$POLICY" ] || { echo 'workspace guard policy is a symlink'; exit 1; }
+  chown root:root "$POLICY"; chmod 0644 "$POLICY"
+  runuser -u "$WORKER" -- env HOME="/home/$WORKER" /opt/node22/bin/node "$GUARD_DST" install --apply \
+    --home "/home/$WORKER" --policy "$POLICY" --node-bin /opt/node22/bin/node --script-path "$GUARD_DST"
+  chown root:root "$GUARD_DST" "$POLICY"; chmod 0644 "$GUARD_DST" "$POLICY"
+  echo 'workspace sandbox guard installed'
+else
+  echo 'workspace guard source missing, refusing to advertise a protected worker'
+  exit 1
+fi
 echo '装机完成。节点登记后 systemctl enable --now flow-node。'

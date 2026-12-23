@@ -85,8 +85,9 @@ test('搜索框用输入法组字时不重画（不换掉输入框），组完�
   assert.equal(h.SC.searching, true, '组字时按 Esc 只取消拼音，不关搜索栏');
   esc({}); assert.equal(h.SC.searching, false);
 });
+const slider = (h) => h.add('dur', { parentElement: { style: { setProperty(k, v) { this[k] = v; } } }, setAttribute(k, v) { this[k] = v; } });
 async function dialog(h) {
-  const events = {}, parts = { form: h.add('form') }, f = parts.form;
+  const events = {}, parts = { form: h.add('form'), '[data-f="dur"]': slider(h) }, f = parts.form;
   const dlg = h.add('dialog', { addEventListener(k, fn) { events[k] = fn; }, showModal() {}, close() { events.close(); },
     querySelector(k) { return parts[k] ||= h.add(k); } });
   h.ctx.document.createElement = () => dlg;
@@ -140,6 +141,21 @@ test('间隔分钟填小了再切回定点，藏起来的分钟框不再挡住�
   f.mins.value = '5'; f.freq.value = 'daily'; change('freq');
   assert.equal(f.mins.disabled, true, '隐藏的分钟框不参加表单校验'); assert.equal(f.at.disabled, false);
 });
+test('间隔滑杆和分钟数是同一个值：拖到最右存一天，手填的数不被改成整档', async () => {
+  for (const [how, want, text] of [['drag', 1440, '每 1 天'], ['type', 100, '每 1 小时 40 分钟']]) {
+    const h = page(), saves = [];
+    h.ctx.vps = async (_, opts) => { if (opts) { saves.push(opts.body); return { id: 'one' }; } return { list: [] }; };
+    const { f, events, parts, change, submit, dlg } = await dialog(h), dur = parts['[data-f="dur"]'];
+    assert.match(dlg.innerHTML, /class="lp-effr" data-f="dur" min="0" max="12" step="1" aria-label="间隔，从 15 分钟到 1 天"/);
+    assert.equal(parts['[data-f="durt"]'].textContent, '每 1 小时'); assert.equal(dur.value, '4', '打开时滑块停在已存的间隔上');
+    f.freq.value = 'every'; change('freq');
+    if (how === 'drag') { dur.value = '12'; events.input({ target: dur }); assert.equal(f.mins.value, '1440'); }
+    else { f.mins.value = '100'; events.input({ target: f.mins }); }
+    assert.equal(parts['[data-f="durt"]'].textContent, text); assert.equal(dur['aria-valuetext'], text);
+    await submit();
+    assert.equal(saves.length, 1); assert.equal(saves[0].every_minutes, want); assert.equal(saves[0].at, undefined);
+  }
+});
 test('定时 Code 检测失败可重读，问我不可用不能改成自动，另一台电脑的路径不传给本机', async () => {
   const h = page(), saves = []; let reads = 0;
   h.item.kind = 'code'; h.item.job.permMode = 'ask';
@@ -177,7 +193,7 @@ test('U68 模板页按实际任务命名并前置文档日常例子，预留视�
 test('⑥-1 新建定时任务记住的执行者不可用时自动换第一项，权限提示更新为暂不自动存底', async () => {
   const h = page();
   h.ctx.store = { get: (k) => (k === 'flExec' ? 'opencode:deepseek' : '') };
-  const events = {}, parts = { form: h.add('form') }, f = parts.form;
+  const events = {}, parts = { form: h.add('form'), '[data-f="dur"]': slider(h) }, f = parts.form;
   const dlg = h.add('dialog', {
     addEventListener(k, fn) { events[k] = fn; }, showModal() {}, close() { events.close?.(); },
     querySelector(k) { return parts[k] ||= h.add(k); },

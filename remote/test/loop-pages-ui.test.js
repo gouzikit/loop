@@ -798,3 +798,26 @@ test('隔离窗口登录：没绑出口时先开隔离窗口再开不弹浏览�
   calls.length = 0; await h.login('agy', 'default');
   assert.equal(JSON.stringify(calls), JSON.stringify([['登录', 'default', undefined]]));
 });
+
+test('用量图点选：点一根看那一小时和占比，左右键换小时，没选过先停在最多的；整列都能点', () => {
+  const h = page(); h.ctx.S.page = 'claude'; h.ctx.S.features.usageLocal = true;
+  const pane = h.add('page-claude'), sec = h.add('page-claude .lpa-usage'); let focused = 0;
+  h.add('page-claude .lpa-chart', { focus() { focused++; } });
+  const buckets = [0, 300, 699, 1].map((tokens, i) => ({ t: +new Date(2026, 11, 22, i), tokens, req: i }));
+  h.A.usage = 'codex'; h.A.stats = { tool: 'codex', buckets, kpi: { tokens: 1000, output: 1, req: 6 } };
+  h.paint();
+  assert.match(pane.innerHTML, /点一根柱子看那一小时的用量/);
+  assert.equal(pane.innerHTML.match(/class="hit" data-lpa="hour"/g).length, 4, '没用量的那一小时也点得中');
+  assert.match(pane.innerHTML, /role="slider"[^>]*aria-valuemax="3" aria-valuenow="2"/);
+  h.ACT.hour({ dataset: { i: '1' } });
+  assert.match(sec.outerHTML, /class="lpa-read">01 点：300 tokens · 1 次 · 占今天 30%</); assert.equal(sec.outerHTML.match(/class="bar on"/g).length, 1);
+  assert.equal(focused, 1, '图重画后焦点放回去，接着能用左右键');
+  let stopped = 0;
+  const key = (k, x = {}) => h.events.keydown.forEach((fn) => fn({ key: k, target: { matches: (q) => q.endsWith('.lpa-chart'), closest: () => null }, preventDefault() { stopped++; }, ...x }));
+  key('ArrowRight'); key('ArrowRight'); assert.equal(h.A.hour, 3); assert.match(sec.outerHTML, /占今天 不到 1%/);
+  key('ArrowRight'); assert.equal(h.A.hour, 3, '到头不绕回');
+  key('Home'); assert.equal(h.A.hour, 0); assert.match(sec.outerHTML, /00 点：0 tokens · 0 次</, '没用量就不写占比');
+  key('End'); assert.equal(h.A.hour, 3);
+  const n = stopped; key('Tab'); key('ArrowLeft', { ctrlKey: true }); assert.equal(stopped, n); assert.equal(h.A.hour, 3);
+  h.A.hour = undefined; key('ArrowLeft'); assert.equal(h.A.hour, 2, '第一下先停在最多的那一小时');
+});

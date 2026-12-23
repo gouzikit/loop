@@ -9,6 +9,7 @@ const { fixture, write } = require('./helpers/home-node.js');
 const account = require('../../local/win-box/account.js');
 const { prepare, opencodeEntry, opencodeProviders } = require('../../local/win-box/job-home.js');
 const { argsFor, executorEnv } = require('../../local/node-executor.js');
+const claudePermission = require('../../local/node-claude-permission.js');
 const cfg = require('../../local/node-config.js');
 const { agent } = require('../../local/node-agent.js');
 const { runJob, sweep } = require('../../local/node-work.js');
@@ -60,8 +61,7 @@ test('off 保留四家原始参数和环境，account 只给助手传当单路�
     // Windows 本人身份（不进账户沙箱）的 OpenCode 也要 --standalone，其余三家不受影响
     const winOwner = argsFor(spec, project, cwd, 'p', undefined, undefined, { windows: true });
     assert.deepEqual(winOwner, executor === 'opencode' ? ['run', '--standalone', ...normal.slice(1)] : normal);
-    const hook = JSON.stringify({ hooks: { PreToolUse: [{ matcher: 'Bash', hooks: [{ type: 'command', command: process.execPath,
-      args: [require.resolve('../../local/node-claude-permission.js'), cwd, 'W10='], onFailure: 'block' }] }] } });
+    const hook = claudePermission.claudeSettings(cwd, project.verify, false);
     const original = {
       codex: ['exec', '--json', '--skip-git-repo-check', '-c', 'sandbox_mode="' +
         (process.platform === 'win32' ? 'danger-full-access' : 'read-only') + '"', '-C', cwd, '--', 'p'],

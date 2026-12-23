@@ -121,6 +121,9 @@ test('主页模型菜单：先露最强和日常的几个，旧版和其余收�
   assert.equal(U.modelNote({ tier: 'heavy' }), '最强，适合难活');
   assert.equal(U.modelNote({ tier: 'light', free: true, old: true }), '轻快，省额度 · 免费 · 旧版');
   assert.equal(U.modelNote({}), '');
+  const sp = U.modelSplit([{ id: 'n1' }, { id: 'o1', old: true }, { id: 'n2' }]);
+  assert.deepEqual([sp.top.map((m) => m.id), sp.rest.map((m) => m.id)], [['n1', 'n2'], ['o1']]);
+  assert.deepEqual([U.restName(sp.rest), U.restName(g.rest), U.restName([])], ['旧版模型', '更多模型', '更多模型']);
 });
 
 test('额度重置时间：今天只写几点，一周内写周几，再远写日期；秒、毫秒、ISO 都认', () => {
@@ -724,6 +727,9 @@ test('CM Claude 模型清单：CLI 不报清单时用 FC_MODELS，去掉「账�
   assert.equal(L[1].note, '快、省');
   assert.deepEqual(L[0].efforts, ['low', 'medium', 'high', 'xhigh', 'max']);
   assert.deepEqual(plain(U.claudeModels(null)), []);
+  const M = Object.fromEntries(plain(U.claudeModels(['opus-5-6', 'opus-4-6', 'opus-4-5', 'sonnet-5', 'haiku-4-5', 'fable-5-1', 'fable-5'].map((x) => ['claude-' + x, x]))).map((m) => [m.id.slice(7), m]));
+  assert.deepEqual(Object.keys(M).filter((k) => M[k].old), ['opus-4-6', 'opus-4-5', 'fable-5'], '同系列里不是最新的才算旧版');
+  assert.deepEqual([M['opus-4-6'].efforts, M['opus-4-5'].efforts, M['haiku-4-5'].efforts], [['low', 'medium', 'high', 'max'], ['low', 'medium', 'high'], []]);
 });
 
 test('AX 批 A2：定时任务图标空态收敛——没关联不显示，绿 / 橙 / 红按状态', () => {
@@ -747,15 +753,46 @@ test('AX 批 A2：定时任务图标空态收敛——没关联不显示，绿 /
   assert.doesNotMatch(U.schedMark({ id: 's1', title: 'x', on: true, next: 5 }).tip, /下次/, '没给格式化函数不写');
 });
 
-test('模型菜单「思考强度」二级菜单的几行：模型默认带推荐、最高档带更耗额度、从低到高', () => {
-  const R = plain(U.effRows(['max', 'low', 'xhigh', 'medium', 'high']));
-  assert.deepEqual(R.map((r) => r.v), ['', 'low', 'medium', 'high', 'xhigh', 'max']);
-  assert.deepEqual(R.map((r) => r.name), ['模型默认', '低', '中等', '高', '超高', '最高']);
-  assert.equal(R[0].badge, '推荐');
-  assert.equal(R[5].warn, '更耗额度');
-  assert.equal(R[4].warn, undefined, '只在最高档提醒');
-  assert.deepEqual(plain(U.effRows([])).map((r) => r.v), [''], '没有可选档也留「模型默认」');
+test('思考强度滑杆：一档一个点、从低到高；没指定时停在中间写「模型默认」，指定了能回默认，最高档带提醒', () => {
+  const off = U.effSlider(['max', 'low', 'xhigh', 'medium', 'high'], '');
+  assert.match(off, /data-effs="low,medium,high,xhigh,max" style="--p:0.5"/);
+  assert.equal(off.match(/<i /g).length, 5);
+  assert.match(off, /aria-valuetext="模型默认"/);
+  assert.match(off, /data-eff-reset hidden/);
+  const max = U.effSlider(['low', 'medium', 'high', 'max'], 'max');
+  assert.match(max, /class="lp-effs on"[^>]*data-was="1" style="--p:1"/);
+  assert.match(max, /lp-effs-w">更耗额度/);
+  assert.match(max, /data-eff-reset>用默认/);
+  assert.match(U.effSlider(['low', 'high'], 'low'), /lp-effs-w" hidden>/, '只在最高几档提醒');
+  assert.equal(U.effSlider([], 'low'), '', '不支持就不出滑杆');
+  assert.doesNotMatch(U.effSlider(['low'], ''), /type="range"/, '只有一档没得滑');
   assert.equal(U.effName('none'), '不思考');
+});
+
+test('思考强度滑杆的事件：拖动只改样子、松手才存；默认时点中间那一点也算选；用默认清掉', () => {
+  const saved = [], on = {}, cls = new Set(), parts = {};
+  const part = (k) => (parts[k] ||= { dataset: {}, setAttribute(a, v) { this[a] = v; }, focus() {}, closest: (q) => (q === '#other' ? null : box) });
+  const box = { dataset: { effs: 'low,medium,high' }, style: { setProperty(k, v) { this[k] = v; } }, classList: { toggle: (c, v) => (v ? cls.add(c) : cls.delete(c)) }, querySelector: part };
+  const range = part('.lp-effr'); range.value = '1'; range.matches = (q) => q === '.lp-effr';
+  const baseClosest = range.closest; range.closest = (q) => (q === '[data-eff-reset]' ? null : baseClosest(q));
+  U.effBind({ addEventListener: (k, fn) => { on[k] = fn; } }, '#menu', (v) => saved.push(v));
+  on.click({ target: range });
+  assert.deepEqual(saved, ['medium'], '浏览器不报 change 的那一点由 click 补上');
+  on.click({ target: range });
+  assert.equal(saved.length, 1, '已经指定就不重复存');
+  range.value = '2'; on.input({ target: range });
+  assert.equal(parts['.lp-effs-v'].textContent, '高');
+  assert.equal(saved.length, 1);
+  on.change({ target: range });
+  assert.deepEqual(saved, ['medium', 'high']);
+  const reset = part('[data-eff-reset]'); reset.closest = (q) => (q === '[data-eff-reset]' ? reset : box); on.click({ target: reset });
+  assert.equal(saved.at(-1), '');
+  assert.equal(parts['.lp-effs-v'].textContent, '模型默认');
+  assert.equal(cls.has('on'), false);
+  const n = saved.length;
+  U.effBind({ addEventListener: (k, fn) => { on[k] = fn; } }, '#other', (v) => saved.push(v));
+  on.change({ target: range });
+  assert.equal(saved.length, n, '别的菜单里的滑杆不管');
 });
 
 test('AX 批 A1：草稿箱行——主控对话用 messageKey / t 当 expect，Code 会话用 qid，旧接口只有字符串也能显示', () => {
@@ -927,6 +964,38 @@ test('#97 Code 侧面板标签右键：关闭 / 关其他 / 关右侧 / 全关 /
   assert.deepEqual(op('side', 'bg', 'rightward'), { tabs: T, cur: 'side' });
   assert.deepEqual(op('side', 'nope', 'close'), { tabs: T, cur: 'side' });
   assert.deepEqual(T, ['changes', 'files', 'side', 'bg'], '不改传进来的数组');
+});
+
+test('侧面板标签拖动：前沿越过谁的中线就排到谁那里；宽标签拖到头也排得到最后；换位置不改原数组', () => {
+  const R = [[0, 100], [100, 200], [200, 300]].map(([left, right]) => ({ left, right }));
+  assert.deepEqual([49, 51, 151].map((dx) => U.tabDropAt(R, 0, dx)), [0, 1, 2]);
+  assert.deepEqual([-49, -51, -151].map((dx) => U.tabDropAt(R, 2, dx)), [2, 1, 0]);
+  const wide = [[0, 300], [300, 340], [340, 380]].map(([left, right]) => ({ left, right }));
+  assert.equal(U.tabDropAt(wide, 0, 80), 2);
+  const T = ['changes', 'files', 'side'];
+  assert.deepEqual(plain(U.codeTabsMove(T, 'changes', 2)), ['files', 'side', 'changes']);
+  assert.deepEqual(plain(U.codeTabsMove(T, 'side', 0)), ['side', 'changes', 'files']);
+  for (const [id, to] of [['nope', 0], ['files', 3], ['files', -1]]) assert.deepEqual(plain(U.codeTabsMove(T, id, to)), T);
+  assert.deepEqual(T, ['changes', 'files', 'side']);
+});
+
+test('引导卡的位置：先放目标下面，放不下放上面，都放不下或没有目标就居中；左右不出边', () => {
+  const card = { width: 300, height: 150 }, view = { width: 1200, height: 800 };
+  assert.deepEqual(plain(U.tourPlace({ left: 100, top: 100, width: 50, height: 30 }, card, view)), { left: 12, top: 142 });
+  assert.deepEqual(plain(U.tourPlace({ left: 1100, top: 700, width: 50, height: 40 }, card, view)), { left: 888, top: 538 });
+  assert.deepEqual(plain(U.tourPlace(null, card, view)), { left: 450, top: 325 });
+  assert.equal(U.tourPlace({ left: 0, top: 80, width: 50, height: 40 }, card, { width: 1200, height: 200 }).top, 25);
+  assert.deepEqual(plain(U.tourPlace(null, card, { width: 200, height: 100 })), { left: 12, top: 12 }, '窗口比卡片还小也不放到外面去');
+});
+
+test('定时间隔滑杆：从最短间隔到一天；手填的数停在两格之间；文字按分钟、小时、天写', () => {
+  const S = plain(U.everyStops(15));
+  assert.equal(S[0], 15); assert.equal(S.at(-1), 1440);
+  assert.deepEqual(plain(U.everyStops(undefined)), S);
+  assert.deepEqual(plain(U.everyStops(60)).slice(0, 3), [60, 90, 120], '后端最短间隔更长时从它开始');
+  assert.deepEqual([5, 15, 60, 1440, 9999].map((m) => U.everyAt(S, m)), [0, 0, 4, 12, 12]);
+  const at = U.everyAt(S, 50); assert.ok(at > 3 && at < 4);
+  assert.deepEqual([0, 15, 60, 90, 100, 1440, 2880].map((m) => U.everyText(m)), ['', '每 15 分钟', '每 1 小时', '每 1.5 小时', '每 1 小时 40 分钟', '每 1 天', '每 2 天']);
 });
 
 test('#97 Code 上下文分两段：占用的进彩条；自动压缩缓冲区 / 可用空间归灰的一段；延迟加载的标出来', () => {

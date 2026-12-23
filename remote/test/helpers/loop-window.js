@@ -11,6 +11,7 @@ function deferred() {
 function fixture(extra = {}) {
   const elements = new Map(), store = new Map(), events = {}, notices = [], timers = new Map();
   const on = (key, fn) => (events[key] ||= []).push(fn);
+  const off = (key, fn) => { const L = events[key] || [], i = L.indexOf(fn); if (i >= 0) L.splice(i, 1); };
   const document = {
     documentElement: { dataset: { app: 'code' }, hasAttribute: k => k === 'data-loop', classList: { contains: () => false } },
     addEventListener: on, getElementById: k => elements.get(k) || null, querySelector: sel => elements.get(sel.startsWith('#') ? sel.slice(1) : sel) || null,
@@ -26,7 +27,7 @@ function fixture(extra = {}) {
   document.createElement = tag => add(tag);
   let n = 0;
   const ctx = vm.createContext({
-    document, addEventListener: on, dispatchEvent() {}, MutationObserver: class { observe() {} }, CSS: { escape: String },
+    document, addEventListener: on, removeEventListener: off, dispatchEvent() {}, MutationObserver: class { observe() {} }, CSS: { escape: String },
     setTimeout(fn, ms) { timers.set(++n, { fn, ms }); return n; }, clearTimeout: id => timers.delete(id),
     setInterval() {}, clearInterval() {}, requestAnimationFrame: fn => fn(), matchMedia: () => ({ matches: false, addEventListener() {} }),
     URL, URLSearchParams, Event, AbortSignal, navigator: {}, location: {}, innerWidth: 1200, innerHeight: 800,

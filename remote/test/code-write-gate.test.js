@@ -112,8 +112,11 @@ test('钩子配置：所有工具都过一遍脚本，路径带引号', () => {
   const st = gateMod.hookSettings({ node: 'C:\\Program Files\\nodejs\\node.exe', script: 'C:\\a b\\gate.js', cfgFile: 'C:\\t\\gate.json', win: true });
   const h = st.hooks.PreToolUse[0];
   assert.equal(h.matcher, '*');
-  assert.equal(h.hooks[0].command, '"C:/Program Files/nodejs/node.exe" "C:/a b/gate.js" "C:/t/gate.json"');
+  assert.equal(h.hooks[0].command, 'C:\\Program Files\\nodejs\\node.exe');
+  assert.deepEqual(h.hooks[0].args, ['C:\\a b\\gate.js', 'C:\\t\\gate.json']);
+  assert.equal(h.hooks[0].onFailure, 'block');
   assert.ok(h.hooks[0].timeout >= 3600);
+  assert.equal(st.hooks.PreSkillShellCommand[0].matcher, 'Bash|PowerShell|Shell');
   assert.equal(gateMod.quoteArg("/x/it's", false), "'/x/it'\\''s'");
 });
 
@@ -209,8 +212,8 @@ if (process.env.GATE_CLAUDE_LOG) fs.appendFileSync(process.env.GATE_CLAUDE_LOG, 
 const settings = getArg('--settings');
 function hook(tool, id, input) {
   if (!settings || prompt.includes('[NOHOOK]')) return { code: 0, err: '' };
-  const cmd = JSON.parse(fs.readFileSync(settings, 'utf8')).hooks.PreToolUse[0].hooks[0].command;
-  const r = cp.spawnSync(cmd, { shell: true, input: JSON.stringify({ hook_event_name: 'PreToolUse', tool_name: tool, tool_use_id: id, tool_input: input }), encoding: 'utf8', windowsHide: true });
+  const h = JSON.parse(fs.readFileSync(settings, 'utf8')).hooks.PreToolUse[0].hooks[0];
+  const r = cp.spawnSync(h.command, h.args || [], { shell: false, input: JSON.stringify({ hook_event_name: 'PreToolUse', tool_name: tool, tool_use_id: id, tool_input: input }), encoding: 'utf8', windowsHide: true });
   return { code: r.status, err: r.stderr || '' };
 }
 emit({ type: 'system', subtype: 'init', session_id: 'gate-sid', model: 'claude-sonnet-5-5', cwd: process.cwd(), tools: ['Read', 'Write'] });
@@ -226,6 +229,9 @@ if (prompt.includes('[WRITE]') || shell) {
   emit({ type: 'assistant', message: { content: [{ type: 'tool_use', id: 'w1', name: tool, input } ] } });
   const h = hook(tool, 'w1', input);
   if (h.code === 0) fs.writeFileSync(target, 'written\\n');
+  // [HOLD]：写完先不收尾，等测试放行（最多 60 秒），保证存底在这一轮里完成
+  const go = path.join(process.cwd(), '..', 'hold-go');
+  for (let i = 0; prompt.includes('[HOLD]') && i < 1200 && !fs.existsSync(go); i++) Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 50);
   emit({ type: 'user', message: { content: [{ type: 'tool_result', tool_use_id: 'w1', is_error: h.code !== 0, content: h.code === 0 ? 'ok' : h.err }] } });
   emit({ type: 'assistant', message: { content: [{ type: 'text', text: 'hook:' + h.code }] } });
 } else {
@@ -273,8 +279,14 @@ function harness(t, { settings = true, base = 'manual', grace = 0, executor = 'c
   const get = (p, q = {}) => cs.handle(p, 'GET', new URLSearchParams(q), async () => ({}), 'console');
   const post = (p, b = {}) => cs.handle(p, 'POST', new URLSearchParams(), async () => b, 'console');
   const detail = async (id) => (await get('/flow/code/session', { id }))[1];
-  const idle = (id) => waitFor(async () => { const d = await detail(id); return !d.running ? d : null; }, { timeout: 20000, message: '这一轮没结束' });
-  return { root, proj, conf, cs, get, post, detail, idle, baseCalls, executor };
+  // 配合 [HOLD]：存底在这一轮里完成、轮前快照也拍好了，才让假 Claude 收尾
+  const baseInTurn = async (id) => {
+    baseCalls[0].d.resolve();
+    await waitFor(async () => !(await detail(id)).turns.at(-1).snapPending, { timeout: 30000, message: '轮前快照没拍好' });
+    fs.writeFileSync(path.join(home, 'hold-go'), '');
+  };
+  const idle = (id) => waitFor(async () => { const d = await detail(id); return !d.running ? d : null; }, { timeout: 40000, message: '这一轮没结束' });
+  return { root, proj, conf, cs, get, post, detail, idle, baseInTurn, baseCalls, executor };
 }
 
 test('先开聊：存底没好时读照常、写停在闸门上（显示等存底 + 进度）；存好后放行，这一轮能恢复', async (t) => {
@@ -321,17 +333,18 @@ test('先开聊：存底没好时读照常、写停在闸门上（显示等存�
 test('按文件记原样（J4）：首次存底没完成时，看得到路径的写先复制那一个文件就放行；恢复时整体存底之后再用单文件备份', async (t) => {
   const h = harness(t);
   fs.writeFileSync(path.join(h.proj, 'out.txt'), 'original\n');
-  const [c, b] = await h.post('/flow/code/session', { action: 'send', executor: 'claude', cwd: h.proj, permMode: 'auto-edit', text: '[WRITE] 改一下' });
+  const [c, b] = await h.post('/flow/code/session', { action: 'send', executor: 'claude', cwd: h.proj, permMode: 'auto-edit', text: '[WRITE][HOLD] 改一下' });
   assert.equal(c, 200, b.error);
   await waitFor(() => h.baseCalls.length === 1, '存底没开始');
   // 存底还没好：Write 不用等
-  await waitFor(() => fs.readFileSync(path.join(h.proj, 'out.txt'), 'utf8') === 'written\n', { timeout: 15000, message: '看得到路径的写没直接放行' });
+  await waitFor(() => fs.readFileSync(path.join(h.proj, 'out.txt'), 'utf8') === 'written\n', { timeout: 40000, message: '看得到路径的写没直接放行' });
   const mid = await h.detail(b.id);
-  assert.ok(mid.msgs.some((m) => m.role === 'assistant' && m.text === 'hook:0'));
+  assert.equal(mid.turns.at(-1).snapPending, true, '放行的时候存底还没完成');
   // 存底这时才完成（存进去的已经是改过的 out.txt）
-  h.baseCalls[0].d.resolve();
+  await h.baseInTurn(b.id);
   const done = await h.idle(b.id);
   const turn = done.turns.at(-1);
+  assert.ok(done.msgs.some((m) => m.role === 'assistant' && m.text === 'hook:0'));
   assert.equal(turn.noSnap, undefined);
   assert.equal(turn.canRevert, true);
   assert.deepEqual(turn.changedFiles.map((f) => f.path), ['out.txt'], '轮前快照用的是改之前的原文，清单里看得到');
@@ -341,12 +354,25 @@ test('按文件记原样（J4）：首次存底没完成时，看得到路径的
   assert.equal(fs.readFileSync(path.join(h.proj, 'out.txt'), 'utf8'), 'original\n', '恢复到改之前');
 });
 
+test('按文件记原样（J4）：这一轮结束后存底才完成，撤销走单文件备份，结果记在 fromBackup', async (t) => {
+  const h = harness(t), out = path.join(h.proj, 'out.txt');
+  fs.writeFileSync(out, 'original\n');
+  const [, b] = await h.post('/flow/code/session', { action: 'send', executor: 'claude', cwd: h.proj, permMode: 'auto-edit', text: '[WRITE] 改一下' });
+  const turn = (await h.idle(b.id)).turns.at(-1);
+  assert.deepEqual(turn.changedFiles.map((f) => f.path), ['out.txt'], '没有整体快照，按步骤记');
+  h.baseCalls[0].d.resolve();
+  const [rc, rr] = await h.post('/flow/code/revert', { action: 'revert-turn', id: b.id, turn: turn.n });
+  assert.equal(rc, 200, rr.error);
+  assert.deepEqual([rr.files, rr.fromBackup], [[], ['out.txt']]);
+  assert.equal(fs.readFileSync(out, 'utf8'), 'original\n', '恢复到改之前');
+});
+
 test('首次存底期间改的文件：「回到这里」也恢复到改之前（A2）', async (t) => {
   const h = harness(t);
   fs.writeFileSync(path.join(h.proj, 'out.txt'), 'original\n');
-  const [, b] = await h.post('/flow/code/session', { action: 'send', executor: 'claude', cwd: h.proj, permMode: 'auto-edit', text: '[WRITE] 改一下' });
-  await waitFor(() => fs.readFileSync(path.join(h.proj, 'out.txt'), 'utf8') === 'written\n', { timeout: 15000, message: '没放行' });
-  h.baseCalls[0].d.resolve();
+  const [, b] = await h.post('/flow/code/session', { action: 'send', executor: 'claude', cwd: h.proj, permMode: 'auto-edit', text: '[WRITE][HOLD] 改一下' });
+  await waitFor(() => fs.readFileSync(path.join(h.proj, 'out.txt'), 'utf8') === 'written\n', { timeout: 40000, message: '没放行' });
+  await h.baseInTurn(b.id);
   const d = await h.idle(b.id);
   const msgN = d.msgs.find((m) => m.role === 'user').n;
   const [, pv] = await h.post('/flow/code/revert', { action: 'rewind-preview', id: b.id, msgN });
@@ -360,9 +386,9 @@ for (const inTime of [true, false]) {
   test(`撤销前用户又改过那个文件：报冲突、不盖掉（A1，存底${inTime ? '本轮内完成' : '本轮没完成'}）`, async (t) => {
     const h = harness(t), out = path.join(h.proj, 'out.txt');
     fs.writeFileSync(out, 'original\n');
-    const [, b] = await h.post('/flow/code/session', { action: 'send', executor: 'claude', cwd: h.proj, permMode: 'auto-edit', text: '[WRITE] 改一下' });
-    await waitFor(() => fs.readFileSync(out, 'utf8') === 'written\n', { timeout: 15000, message: '没放行' });
-    if (inTime) h.baseCalls[0].d.resolve();
+    const [, b] = await h.post('/flow/code/session', { action: 'send', executor: 'claude', cwd: h.proj, permMode: 'auto-edit', text: `[WRITE]${inTime ? '[HOLD]' : ''} 改一下` });
+    await waitFor(() => fs.readFileSync(out, 'utf8') === 'written\n', { timeout: 40000, message: '没放行' });
+    if (inTime) await h.baseInTurn(b.id);
     const turn = (await h.idle(b.id)).turns.at(-1);
     fs.writeFileSync(out, 'written\n用户后来写的\n');
     const undo = () => h.post('/flow/code/revert', { action: 'revert-turn', id: b.id, turn: turn.n }).catch((e) => [e.status, { conflicts: e.conflicts || e.data?.conflicts }]);
@@ -566,4 +592,5 @@ test('写闸门：git 选项的值不能冒充只读子命令（A9）', () => {
   const { isReadOnlyCommand } = require('../code-write-gate.js');
   for (const c of ['git --namespace log checkout -- a.txt', 'git --work-tree status clean -fd', 'git --git-dir log reset --hard', 'git --attr-source show rm a', 'git']) assert.equal(isReadOnlyCommand(c), false, c);
   for (const c of ['git status', 'git --no-pager log -3', 'git diff HEAD~1', 'git show HEAD | head -5']) assert.equal(isReadOnlyCommand(c), true, c);
+  for (const c of ['git diff --ext-diff', 'git diff --textconv', 'git -c diff.external=evil diff', 'git --config foo diff']) assert.equal(isReadOnlyCommand(c), false, c);
 });

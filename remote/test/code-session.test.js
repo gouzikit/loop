@@ -501,7 +501,8 @@ if (process.argv.includes('--help')) {
 }
 const rl = readline.createInterface({ input: process.stdin });
 const send = (m) => process.stdout.write(JSON.stringify({ jsonrpc: '2.0', ...m }) + '\\n');
-let threadId = 'codex-thread-001';
+// 和真 Codex 一样，会话记录按号（CODEX_HOME）分开存：别的号的线程续不上
+let threadId = 'codex-thread-' + (process.env.CODEX_HOME ? process.env.CODEX_HOME.split('-').pop() : '001');
 let pendingReq = null;
 rl.on('line', (l) => {
   const msg = JSON.parse(l);
@@ -515,7 +516,10 @@ rl.on('line', (l) => {
     return;
   }
   if (msg.method === 'thread/resume') {
-    threadId = msg.params.threadId;
+    const want = msg.params.threadId;
+    if (process.env.FAKE_CODEX_LOST === want || want.startsWith('codex-thread-') && want !== threadId)
+      return send({ id: msg.id, error: { code: -32600, message: 'no rollout found for thread id ' + want } });
+    threadId = want;
     return send({ id: msg.id, result: { thread: { id: threadId, model: 'gpt-5-codex' } } });
   }
   if (msg.method === 'thread/fork') {
@@ -2586,6 +2590,43 @@ test('code-perm-mcp 与 code-codex 协议模块单测', async () => {
   assert.equal(lines[1].result.tools[0].name, 'approve');
   assert.equal(JSON.parse(lines[2].result.content[0].text).behavior, 'allow');
   assert.ok(codexClient.APPROVAL_METHODS.has('item/commandExecution/requestApproval'));
+});
+
+test('Codex 自动换号后开新会话并带上前文；会话记录丢了也能接着聊', async (t) => {
+  let slot = 'default';
+  const h = setupHarness(t, { accounts: { async select() { return { slot }; }, async finish() {} } });
+  const logFile = path.join(h.root, 'codex.log');
+  const prev = { FAKE_CODEX_LOG: process.env.FAKE_CODEX_LOG, FAKE_CODEX_LOST: process.env.FAKE_CODEX_LOST };
+  process.env.FAKE_CODEX_LOG = logFile;
+  t.after(() => { for (const [k, v] of Object.entries(prev)) if (v === undefined) delete process.env[k]; else process.env[k] = v; });
+  let id = '';
+  const say = async (text) => {
+    const [c, b] = await h.post('/flow/code/session', { action: 'send', ...(id ? { id } : { executor: 'codex', cwd: h.proj }), text });
+    assert.equal(c, 200, b.error);
+    id = b.id;
+    const d = await waitUntil(async () => { const [, x] = await h.get('/flow/code/session', { id }); return x.running ? null : x; });
+    const sent = fs.readFileSync(logFile, 'utf8').trim().split('\n').map((l) => JSON.parse(l)).at(-1);
+    return { d, thread: sent.threadId, prompt: sent.input[0].text };
+  };
+  await say('第一问');
+  const same = await say('第二问');
+  assert.deepEqual([same.thread, same.prompt], ['codex-thread-001', '第二问'], '没换号照旧原样续接');
+
+  slot = 'work';
+  const moved = await say('继续');
+  assert.equal(moved.d.turns.at(-1).status, 'completed');
+  assert.equal(moved.thread, 'codex-thread-work');
+  assert.match(moved.prompt, /换账号前的对话记录[\s\S]*第一问[\s\S]*第二问[\s\S]*用户最新消息：\n继续$/);
+  assert.ok(moved.d.msgs.some((m) => m.role === 'sys' && /账号从 default 换到 work/.test(m.text)));
+  assert.ok(!moved.d.msgs.some((m) => m.err));
+  assert.equal((await say('再来')).prompt, '再来', '换号后在新会话里原样续接');
+
+  process.env.FAKE_CODEX_LOST = 'codex-thread-work';
+  const lost = await say('还在吗');
+  assert.equal(lost.d.turns.at(-1).status, 'completed');
+  assert.equal(lost.prompt.match(/还在吗/g).length, 1, '这一句不重复带');
+  assert.match(lost.prompt, /之前的对话记录[\s\S]*再来[\s\S]*用户最新消息：\n还在吗$/);
+  assert.ok(lost.d.msgs.some((m) => m.role === 'sys' && /会话记录找不到了/.test(m.text)));
 });
 
 test('并发双发只起一个进程、启动间隙禁删会话、排队不改进行中权限档', async (t) => {

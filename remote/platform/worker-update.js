@@ -10,7 +10,7 @@ function unpack(dir, bytes, sha256) {
   const files = JSON.parse(require('zlib').gunzipSync(bytes, { maxOutputLength: 32 << 20 }));
   const entries = Object.entries(files);
   if (!files['local/node-agent.js'] || entries.some(([name, data]) =>
-    name !== 'remote/tools-policy.json' && !/^(?:local\/(?:win-box\/)?|remote\/(?:platform\/)?)?[\w-]+\.(?:js|ps1|cs)$/.test(name) ||
+    name !== 'remote/tools-policy.json' && !/^(?:local\/(?:win-box\/)?|remote\/(?:platform\/)?)?[\w-]+\.(?:m?js|ps1|cs)$/.test(name) ||
     !name.includes('/') || typeof data !== 'string')) throw Error('更新清单无效');
   for (const [name, data] of entries) {
     const file = path.join(dir, name);

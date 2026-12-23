@@ -1048,7 +1048,8 @@ test('P2 窄屏下 #lp-pkm 菜单走底部抽屉且行内展开二级选项，�
   assert.equal(pkm2.hidden, true);
   assert.ok(h.task.PK.sheet && !h.task.PK.sheet.closed, '窄屏下应打开底部抽屉');
   assert.equal(h.task.PK.sheet.panelEl.style.getPropertyValue('--lp-sheet-max'), '70vh');
-  assert.match(h.task.PK.sheet.bodyEl.innerHTML, /data-sub="eff"/);
+  assert.match(h.task.PK.sheet.bodyEl.innerHTML, /data-sub="more"/);
+  assert.match(h.task.PK.sheet.bodyEl.innerHTML, /class="lp-effr"/, '思考强度滑杆直接在抽屉里');
   assert.doesNotMatch(h.task.PK.sheet.bodyEl.innerHTML, /lp-sheet-sub/);
 
   // 菜单抽屉为自适应高度：点一下标题栏（位移 0）和上拖都不应改成 55vh 固定高或全屏
@@ -1061,19 +1062,14 @@ test('P2 窄屏下 #lp-pkm 菜单走底部抽屉且行内展开二级选项，�
   h.task.PK.sheet.headEl.fire('pointerup', { pointerId: 1, clientY: 360, timeStamp: 120 });
   assert.equal(h.task.PK.sheet.detent, 'auto', '自适应菜单抽屉不允许上拖到全屏，应保持 auto');
 
-  // 点「更多模型」行：原地展开扩展模型，再点「思考强度」原地切换到思考强度几档
+  // 点「更多模型」行：原地展开扩展模型
   h.task.pickAct('pk-sub', 'more');
   assert.equal(pkm2.hidden, true);
   assert.match(h.task.PK.sheet.bodyEl.innerHTML, /class="lp-sheet-sub"[^>]*aria-label="更多模型"/);
   assert.match(h.task.PK.sheet.bodyEl.innerHTML, /扩展模型六/);
 
-  h.task.pickAct('pk-sub', 'eff');
-  assert.equal(pkm2.hidden, true);
-  assert.match(h.task.PK.sheet.bodyEl.innerHTML, /class="lp-sheet-sub"[^>]*aria-label="思考强度"/);
-  assert.match(h.task.PK.sheet.bodyEl.innerHTML, /data-lpt="pk-eff" data-v="high"/);
-
-  // 选定一档后抽屉自动关闭，焦点回到触发按钮
-  h.task.pickAct('pk-eff', 'high');
+  // 选定一个模型后抽屉自动关闭，焦点回到触发按钮
+  h.task.pickAct('pk-mdl', 'm6');
   assert.equal(h.task.PK.open, '');
   assert.equal(h.task.PK.sheet, null);
   assert.equal(h.ctx.document.activeElement, modelBtn);

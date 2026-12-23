@@ -34,7 +34,23 @@ function claudeSettings(cwd, verify, isolated) {
       permit.toString() + '\n' + check.toString() + '\ncheck(process.argv[1],process.argv[2]);';
     args = ['-e', hook, '--', cwd, list];
   }
-  return JSON.stringify({ hooks: { PreToolUse: [{ matcher: 'Bash', hooks: [{ type: 'command', command: process.execPath, args, onFailure: 'block' }] }] } });
+  const preToolUse = [{ matcher: 'Bash', hooks: [{ type: 'command', command: process.execPath, args, onFailure: 'block' }] }];
+  // Direct Loop runs use the repository copy. Linux bwrap receives the same
+  // file through a read-only mount from remote/sandbox.js. Windows account
+  // isolation already enforces the boundary with ACLs and keeps the hook
+  // self-contained because the repository is deliberately not readable there.
+  const guardScript = isolated?.kind === 'bwrap'
+    ? '/etc/claude-defender/workspace-sandbox-guard.mjs'
+    : isolated ? '' : require.resolve('../remote/workspace-sandbox-guard.mjs');
+  if (guardScript) {
+    const guardHook = { type: 'command', command: process.execPath, args: [guardScript, '--hook'], timeout: 10, onFailure: 'block' };
+    preToolUse.push({ matcher: 'Read|Edit|Write|MultiEdit|NotebookEdit|NotebookRead|Glob|Grep|LS|View|Bash|PowerShell|Shell', hooks: [guardHook] });
+    return JSON.stringify({ hooks: {
+      PreToolUse: preToolUse,
+      PreSkillShellCommand: [{ matcher: 'Bash|PowerShell|Shell', hooks: [{ ...guardHook }] }],
+    } });
+  }
+  return JSON.stringify({ hooks: { PreToolUse: preToolUse } });
 }
 if (require.main === module) check(process.argv[2], process.argv[3]);
 module.exports = { permit, claudeSettings };

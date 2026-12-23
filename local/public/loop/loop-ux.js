@@ -333,6 +333,13 @@ const LPUX = (() => {
     const keep = new Set(top.map((m) => m.id));
     return { top, rest: (list || []).filter((m) => m && m.id && !keep.has(m.id)) };
   }
+  // 主控的模型保持清单原来的顺序，只把旧版挪到后面那组
+  function modelSplit(list, shown = 5) {
+    const L = (list || []).filter((m) => m && m.id), top = L.filter((m) => !m.old).slice(0, shown);
+    return { top, rest: L.filter((m) => !top.includes(m)) };
+  }
+  // 收起来的那组叫什么：全是旧版就直说
+  const restName = (rest) => (rest.length && rest.every((m) => m.old) ? '旧版模型' : '更多模型');
   // 胶囊上的字：家 · 模型 · 档位；自动的部分不写
   function pickLabel(fam, model, effort) {
     return [fam, model ? modelName(model) : '自动', effort ? effName(effort) : ''].filter(Boolean).join(' · ');
@@ -1013,6 +1020,46 @@ const LPUX = (() => {
     const keep = out.includes(cur) ? cur : out.includes(id) ? id : op === 'close' ? out[Math.min(i, out.length - 1)] || '' : out[out.length - 1] || '';
     return { tabs: out, cur: keep };
   }
+  // 拖标签换位置：rects 是拖动前各标签的左右边，被拖的那个前沿越过谁的中线就排到谁那里（只看中线的话，宽标签拖到头也排不到最后）
+  function tabDropAt(rects, from, dx) {
+    const mid = (r) => (r.left + r.right) / 2, l = rects[from].left + dx, r = rects[from].right + dx;
+    let to = from;
+    for (let i = 0; i < rects.length; i++) { if (i < from && l < mid(rects[i])) { to = i; break; } if (i > from && r > mid(rects[i])) to = i; }
+    return to;
+  }
+  function codeTabsMove(tabs, id, to) {
+    const L = (Array.isArray(tabs) ? tabs : []).slice(), i = L.indexOf(id);
+    if (i < 0 || !(to >= 0 && to < L.length)) return L;
+    L.splice(to, 0, L.splice(i, 1)[0]);
+    return L;
+  }
+  // 引导卡放哪：先放目标下面，放不下放上面，再放不下（或没有目标）就居中；左右不出边
+  function tourPlace(t, card, view, gap = 12) {
+    const clamp = (v, hi) => Math.max(gap, Math.min(v, hi - gap));
+    if (!t) return { left: Math.max(gap, (view.width - card.width) / 2), top: Math.max(gap, (view.height - card.height) / 2) };
+    const left = clamp(t.left + t.width / 2 - card.width / 2, Math.max(2 * gap, view.width - card.width));
+    const below = t.top + t.height + gap, above = t.top - gap - card.height;
+    return { left, top: below + card.height + gap <= view.height ? below : above >= gap ? above : Math.max(gap, (view.height - card.height) / 2) };
+  }
+  // 定时任务的间隔滑杆：短的刻度密、长的刻度疏，从最短间隔到一天
+  const EVERY_STOPS = [15, 20, 30, 45, 60, 90, 120, 180, 240, 360, 480, 720, 1440];
+  function everyStops(min) { const m = Number(min) || 15; return [m, ...EVERY_STOPS.filter((x) => x > m)]; }
+  // 手填的分钟数不一定正好在刻度上：返回带小数的位置，滑块停在两格之间
+  function everyAt(stops, mins) {
+    const m = Number(mins) || 0, n = stops.length - 1;
+    if (m <= stops[0]) return 0;
+    if (m >= stops[n]) return n;
+    const i = stops.findIndex((x) => x > m) - 1;
+    return i + Math.log(m / stops[i]) / Math.log(stops[i + 1] / stops[i]);
+  }
+  function everyText(mins) {
+    const m = Number(mins) || 0;
+    if (m <= 0) return '';
+    if (m % 1440 === 0) return `每 ${m / 1440} 天`;
+    if (m < 60) return `每 ${m} 分钟`;
+    const h = Math.floor(m / 60), r = m % 60;
+    return r === 30 ? `每 ${h}.5 小时` : `每 ${h} 小时` + (r ? ` ${r} 分钟` : '');
+  }
   // 上下文分项分两段（截图 15）：上面是占用的（彩色，进总条），下面是预留 / 空着的（灰，不进彩条）；延迟加载的不占当前上下文，百分比写「—」
   const CTX_RESERVE = /缓冲|可用|空闲|free|buffer|reserved/i, CTX_DEFER = /延迟|deferred/i;
   function codeCtxGroups(rows) {
@@ -1172,12 +1219,54 @@ const LPUX = (() => {
   // 输入框底下的模型胶囊（截图 17）：「Opus 5.5 中等」；没指定模型写「Claude 默认」
   // Claude 的模型清单：CLI 不报，用 FC_MODELS（[[id, '名字（说明）'], …]，第一项空 id 是「账号默认」）；强度是 claude --effort 的 low…max
   const CLAUDE_EFFORTS = ['low', 'medium', 'high', 'xhigh', 'max'];
-  function claudeModels(fc) {
-    return (fc || []).filter((x) => x && x[0]).map(([id, name]) => ({ id, name: String(name).replace(/（.*$/, ''), note: (String(name).match(/（(.*)）/) || [])[1] || '', efforts: CLAUDE_EFFORTS.slice() }));
+  // 老型号的档位少：4.6 没有 xhigh，Opus 4.5 只到 high，Haiku 4.5 不支持
+  function claudeEfforts(id) {
+    if (/haiku-4-5/.test(id)) return [];
+    if (/opus-4-5/.test(id)) return ['low', 'medium', 'high'];
+    return /-4-6$/.test(id) ? CLAUDE_EFFORTS.filter((e) => e !== 'xhigh') : CLAUDE_EFFORTS.slice();
   }
-  // 「思考强度」二级菜单的几行（照 12-09 用户给的样子）：第一行「模型默认」带「推荐」；最高档带「更耗额度」提醒（不写具体倍数，各家没公开）
-  function effRows(effs) {
-    return [{ v: '', name: '模型默认', badge: '推荐' }, ...effSort(effs).map((v) => ({ v, name: effName(v), ...((v === 'max' || v === 'ultra' || v === 'persistent') && { warn: '更耗额度' }) }))];
+  function claudeModels(fc) {
+    const L = (fc || []).filter((x) => x && x[0]), ver = (id) => { const m = /^claude-([a-z]+)-(\d+)(?:-(\d+))?$/.exec(id); return m && { fam: m[1], v: m[2] * 100 + Number(m[3] || 0) }; };
+    const top = {};
+    for (const [id] of L) { const m = ver(id); if (m && !(top[m.fam] >= m.v)) top[m.fam] = m.v; }
+    // 同一系列里不是最新的就是旧版
+    return L.map(([id, name]) => { const m = ver(id); return { id, name: String(name).replace(/（.*$/, ''), note: (String(name).match(/（(.*)）/) || [])[1] || '', ...(m && m.v < top[m.fam] && { old: true }), efforts: claudeEfforts(id) }; });
+  }
+  // 思考强度滑杆：一档一个点，点哪个点或拖过去就换；底下是原生 range，键盘和触屏照常能用。
+  // 没指定（跟着模型默认）时滑块停在中间、画成空心；指定过才出「用默认」
+  const effHot = (e) => e === 'max' || e === 'ultra' || e === 'persistent';
+  function effSlider(effs, value) {
+    const L = effSort(effs), n = L.length;
+    if (!n) return '';
+    const i = L.indexOf(value), on = i >= 0, at = on ? i : (n - 1) >> 1, name = on ? effName(value) : '模型默认';
+    if (n === 1) return `<div class="lp-effs"><div class="lp-effs-h"><span>思考强度</span><b>只有「${effName(L[0])}」一档</b></div></div>`;
+    return `<div class="lp-effs${on ? ' on' : ''}" data-effs="${L.join(',')}"${on ? ' data-was="1"' : ''} style="--p:${at / (n - 1)}"><div class="lp-effs-h"><span>思考强度</span><b class="lp-effs-v">${name}</b><span class="lp-mbadge warn lp-effs-w"${on && effHot(value) ? '' : ' hidden'}>更耗额度</span><button type="button" class="lp-effs-d" data-eff-reset${on ? '' : ' hidden'}>用默认</button></div>`
+      + `<div class="lp-effs-t">${L.map((_, k) => `<i style="--i:${k / (n - 1)}"></i>`).join('')}<input type="range" class="lp-effr" min="0" max="${n - 1}" step="1" value="${at}" aria-label="思考强度" aria-valuetext="${name}"></div></div>`;
+  }
+  function effPaint(box, value) {
+    const L = box.dataset.effs.split(','), r = box.querySelector('.lp-effr'), i = L.indexOf(value), on = i >= 0, name = on ? effName(value) : '模型默认';
+    const at = on ? i : (L.length - 1) >> 1;
+    r.value = String(at); r.setAttribute('aria-valuetext', name);
+    box.style.setProperty('--p', String(at / (L.length - 1))); box.classList.toggle('on', on);
+    box.querySelector('.lp-effs-v').textContent = name;
+    box.querySelector('.lp-effs-w').hidden = !(on && effHot(value));
+    box.querySelector('[data-eff-reset]').hidden = !on;
+  }
+  // 拖动时只改样子，松手（或键盘动一下）才存；只管 within 里的滑杆
+  function effBind(root, within, commit) {
+    const boxOf = (e) => (e.target?.matches?.('.lp-effr') && e.target.closest(within) ? e.target.closest('.lp-effs') : null);
+    const valueOf = (box) => box.dataset.effs.split(',')[Number(box.querySelector('.lp-effr').value)] || '';
+    const save = (box, v) => { effPaint(box, v); box.dataset.set = v; commit(v); };
+    root.addEventListener('input', (e) => { const b = boxOf(e); if (b) effPaint(b, valueOf(b)); });
+    root.addEventListener('change', (e) => { const b = boxOf(e); if (b) save(b, valueOf(b)); });
+    // 原来没指定、点的正好是滑块停着的那一点：浏览器不报 change，这里补上
+    const settle = (b) => { if (b.dataset.set === undefined && !b.dataset.was) save(b, valueOf(b)); };
+    root.addEventListener('click', (e) => {
+      const d = e.target?.closest?.('[data-eff-reset]');
+      if (d && d.closest(within)) { const b = d.closest('.lp-effs'); save(b, ''); delete b.dataset.set; delete b.dataset.was; b.querySelector('.lp-effr').focus({ preventScroll: true }); return; }
+      const b = boxOf(e); if (b) settle(b);
+    });
+    root.addEventListener('keydown', (e) => { const b = (e.key === 'Enter' || e.key === ' ') && boxOf(e); if (b) { e.preventDefault(); settle(b); } });
   }
   function codeModelLabel(execName, model, effort) {
     return model ? [modelName(model), effort ? effName(effort) : ''].filter(Boolean).join(' ') : (execName || '') + ' 默认';
@@ -2695,12 +2784,12 @@ const LPUX = (() => {
     triggerAt, typedCmd, actionRank, HIST_KEY, HIST_MAX, looksSecret, histPush, histStep, histGet, histSave,
     TOOL_NAMES, TRUST_NAME, toolCell, toolSource, toolSub, catFilter, catInstalled, toolUpgrade, toolResultText, checkText,
     WAIT, waiting, sendMode, shouldSend, keyHint, linkPaths, matchFile, lineRow, nextWaiting, draftKey, draftGet, draftPut, folderPath, folderHelp,
-    effSort, effName, modelName, modelNote, modelGroups, pickLabel, resetText,
+    effSort, effName, modelName, modelNote, modelGroups, modelSplit, restName, effSlider, effBind, pickLabel, resetText,
     SEEN_KEY, SEEN_MAX, seenGet, seenMark, seenFresh, sideState, shortAgo, sideAt, sideFamilies,
     META_KEY, META_MAX, metaGet, metaSet, showTitle, sideSplit, MENU_KEYS, durText, clock, kTok, tokSum, usd, stampText, chatTurnMs, actMark, actView, actCard, actGroupHead, actRounds, tickClocks,
     VIEW_KEY, viewGet, viewSet, fileFilter, fileTree, gotoRank, indentUnit, addedLines, panelKey, menuPlace, subPlace,
-    APP_KEY, GUIDE_KEY, APP_MODES, MODE_NAME, MODE_TIP, appModeGet, appModeSet, guideDue, guideDone, GUIDE_STEPS, CODE_EXAMPLES, CODE_NAV, envRows, CODE_PANEL, codePanelKey, codePanels, codeModelLabel, claudeModels, schedMark, effRows,
-    CODE_PERMS, codePermId, codePermWider, codeSessionFiles, splitPatchByFile, codePermCap, codeState, codeTodoMark, codeTimeline, codeCtx, codeTabsOp, codeCtxGroups, codeCmds,
+    APP_KEY, GUIDE_KEY, APP_MODES, MODE_NAME, MODE_TIP, appModeGet, appModeSet, guideDue, guideDone, GUIDE_STEPS, CODE_EXAMPLES, CODE_NAV, envRows, CODE_PANEL, codePanelKey, codePanels, codeModelLabel, claudeModels, schedMark,
+    CODE_PERMS, codePermId, codePermWider, codeSessionFiles, splitPatchByFile, codePermCap, codeState, codeTodoMark, codeTimeline, codeCtx, codeTabsOp, codeTabsMove, tabDropAt, tourPlace, everyStops, everyAt, everyText, codeCtxGroups, codeCmds,
     codeResults, codeChanged, quotaPair, untilText, untilNext, quotaCache };
 })();
 if (typeof window === 'object') window.LPUX = LPUX;

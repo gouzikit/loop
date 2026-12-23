@@ -636,6 +636,8 @@ test('私聊消费保留的事件，积压超过窗口的 50 条时也能送达�
   assert.deepEqual(sent, events.map(e => e.title));
 });
 // 只管发消息的假飞书：down 断网，reject(标题) 返回错误码就拒收这条
+// 从北京时间当天中午算起：看板卡按天去重，用真实时间的话，快到零点时跑会跨天多发一张
+const noon = () => Math.floor((Date.now() + 8 * 3600e3) / 86400e3) * 86400e3 + 4 * 3600e3;
 function sender(t, cfg = {}, opts = {}) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'vpsc-send-')), file = path.join(dir, 'feishu-app.json');
   t.after(() => { f.app.stop(); fs.rmSync(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 }); });
@@ -643,7 +645,7 @@ function sender(t, cfg = {}, opts = {}) {
   fs.mkdirSync(path.join(dir, 'flow'));
   fs.writeFileSync(path.join(dir, 'events.jsonl'), '');
   fs.writeFileSync(file, JSON.stringify({ ...creds, owner: 'me', binding: 'b', p2pHash: 'h', cursor: events.end(), ...cfg }));
-  const f = { dir, file, events, sent: [], tokens: 0, down: false, reject: () => 0, time: Date.now(),
+  const f = { dir, file, events, sent: [], tokens: 0, down: false, reject: () => 0, time: noon(),
     put: (...titles) => fs.appendFileSync(path.join(dir, 'events.jsonl'), titles.map(title => JSON.stringify({ t: 1, ev: 'Notify', title, msg: '待处理' }) + '\n').join('')),
     state: () => JSON.parse(fs.readFileSync(file, 'utf8')) };
   const ok = data => ({ ok: true, json: async () => ({ code: 0, ...data }) });

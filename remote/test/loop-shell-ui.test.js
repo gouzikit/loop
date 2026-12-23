@@ -200,9 +200,9 @@ function search(code = false) {
   if (!code) h.ctx.document.documentElement.dataset.app = 'flow';
   const cond = h.add('cond');
   h.add('lps', { querySelector: () => cond });
-  for (const id of ['lps-list', 'lps-status', 'lps-err', 'lps-tabs']) h.add(id);
+  for (const id of ['lps-list', 'lps-status', 'lps-err', 'lps-tabs', 'lps-picked']) h.add(id);
   const q = h.add('lps-q');
-  const p = h.load('search', 'LS, CS, filter, load, composeText, compose');
+  const p = h.load('search', 'LS, CS, filter, load, open, composeText, compose');
   p.LS.open = true;
   return { ...h, ...p, q };
 }
@@ -713,4 +713,38 @@ test('搜索里的定时任务：状态和定时任务页同一个说法，点�
   h.q.value = '周报'; h.filter();
   assert.match(h.elements.get('lps-list').innerHTML, /每周一 · 已自动关闭/);
   h.LS.view.find((x) => x.k === 'sched').go(); assert.deepEqual(seen, ['s9']);
+});
+
+test('搜索筛选条件变成标签：选中后框里不留「/条件」，同类只留一个，退格和点 × 去掉，重开清空', () => {
+  const h = search(), box = h.elements.get('lps-picked');
+  h.ctx.FL.st = { jobs: [{ id: 'a', title: '周报', status: 'done', executor: 'codex' }, { id: 'b', title: '周报二', status: 'failed', executor: 'codex' }, { id: 'c', title: '周报三', status: 'done', executor: 'claude' }] };
+  const key = (k, x = {}) => h.events.keydown[0]({ target: h.q, key: k, preventDefault() {}, stopPropagation() {}, ...x });
+  const type = (v) => { h.q.value = v; h.q.selectionStart = h.q.selectionEnd = v.length; h.filter(); };
+  const jobs = () => [...h.LS.view].filter((x) => x.k === 'job').map((x) => x.label);
+  const picked = () => [...box.innerHTML.matchAll(/data-cond="([^"]+)"/g)].map((m) => m[1]);
+  type('周报 /完'); assert.deepEqual([...h.LS.view].map((x) => x.cond), ['完成']);
+  key('Enter');
+  assert.equal(h.q.value, '周报 ', '框里打了一半的 /xx 去掉，其余的字留着');
+  assert.deepEqual(picked(), ['完成']); assert.equal(box.hidden, false);
+  assert.match(box.innerHTML, /aria-label="去掉筛选：完成"/);
+  assert.deepEqual(jobs(), ['周报', '周报三']);
+  type('/'); assert.equal(h.LS.view.some((x) => x.cond === '完成'), false, '已经选上的不再列');
+  type('/codex '); assert.equal(h.q.value, '', '手打完整的条件再敲空格也变成标签');
+  assert.deepEqual(picked(), ['完成', 'codex']); assert.deepEqual(jobs(), ['周报']);
+  type('/失败 '); assert.deepEqual(picked(), ['codex', '失败'], '一张单不会同时是两种状态：换掉原来那个');
+  assert.deepEqual(jobs(), ['周报二']);
+  type('字'); key('Backspace'); assert.deepEqual(picked(), ['codex', '失败'], '光标前还有字，退格只删字');
+  type(''); key('Backspace'); assert.deepEqual(picked(), ['codex']);
+  type('写周报'); assert.equal(h.composeText(), '写周报', '撰写只带框里的字，不带标签');
+  type(''); key('Backspace'); assert.deepEqual(picked(), []); assert.equal(box.hidden, true);
+  type('/完成 '); h.LS.open = false; h.open(); assert.deepEqual(picked(), [], '重新打开从头开始');
+});
+test('搜索筛选标签：那家的单都没了标签跟着去掉；切到 Code 搜会话时不显示也不起作用', () => {
+  const h = search(), box = h.elements.get('lps-picked');
+  h.ctx.FL.st = { jobs: [{ id: 'a', title: '甲', status: 'done', executor: 'codex' }] };
+  h.q.value = '/codex '; h.filter(); assert.match(box.innerHTML, /data-cond="codex"/);
+  h.ctx.document.documentElement.dataset.app = 'code'; h.filter(); assert.equal(box.hidden, true);
+  h.ctx.document.documentElement.dataset.app = 'flow'; h.filter(); assert.equal(box.hidden, false);
+  h.ctx.FL.st = { jobs: [{ id: 'b', title: '乙', status: 'done', executor: 'claude' }] }; h.filter();
+  assert.equal(box.hidden, true); assert.equal([...h.LS.view].some((x) => x.label === '乙'), true, '不留一个不起作用的标签把结果全滤掉');
 });

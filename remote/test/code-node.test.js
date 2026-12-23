@@ -214,6 +214,7 @@ test('节点会话一轮收发、流式事件去重、任务清单、/context �
 
   assert.ok(codeDriver.DRIVERS.claude);
   assert.equal(codeDriver.isSessionMissingError('No conversation found with session ID: x'), true);
+  assert.equal(codeDriver.isSessionMissingError('no rollout found for thread id 01a29e66-de7a-77a3-943d-56993fc6c723'), true);
 
   await h.registerNode('win-node', {
     platform: 'win32',
@@ -1671,7 +1672,7 @@ test('存底不卡对话 I：节点端轮前快照挂在写闸门后面，执行
     return {};
   });
   const settle = async (id) => {
-    const end = Date.now() + 6000;
+    const end = Date.now() + 30000; // 电脑满载时轮前、轮末两次存底各要几秒，6 秒不够（12-22 实测）
     let s = (await h.get(p, { id }))[1];
     while (s.running && Date.now() < end) { await delay(10); s = (await h.get(p, { id }))[1]; }
     assert.equal(s.running, false, '这一轮没收尾');

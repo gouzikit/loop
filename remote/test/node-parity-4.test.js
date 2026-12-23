@@ -422,6 +422,18 @@ test('R1211-B14 节点程序包解到空目录后能独立加载入口和空闲�
   assert.equal(require(path.join(dir, 'remote/node-code.js')).codeVersion(), pkg.version);
 });
 
+test('节点程序包收 .mjs 文件；别的后缀和越界路径照旧整包拒收，一个文件都不写', t => {
+  const a = fixture(t), { unpack } = require('../platform/worker-update.js'), hash = b => require('node:crypto').createHash('sha256').update(b).digest('hex');
+  const pack = extra => require('node:zlib').gzipSync(JSON.stringify({ 'local/node-agent.js': 'eA==', ...extra }));
+  const dir = path.join(a.temp, 'mjs'); fs.mkdirSync(dir);
+  for (const name of ['remote/a.cjs', 'remote/a.mjsx', 'remote/a.sh', 'remote/../a.mjs', 'a.mjs', '/etc/a.mjs']) {
+    const bad = pack({ [name]: '' }); assert.throws(() => unpack(dir, bad, hash(bad)), /更新清单无效/, name);
+  }
+  assert.deepEqual(fs.readdirSync(dir), []);
+  const good = pack({ 'remote/a.mjs': Buffer.from('export {};').toString('base64') }); unpack(dir, good, hash(good));
+  assert.equal(fs.readFileSync(path.join(dir, 'remote/a.mjs'), 'utf8'), 'export {};');
+});
+
 test('R1211-B14 节点包守卫查入口可达的间接和条件依赖，兼容省略 js 后缀与循环引用', () => {
   const { missingWorkerFiles } = require('../../tools/guard.js');
   const files = {

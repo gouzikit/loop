@@ -17,7 +17,7 @@
   // 类型只留四个（用户 12-07 定）：Code = 派出的单；模板不单列，在「全部」里照样搜得到
   const TABS = [['all', '全部'], ['job', 'Code'], ['proj', '项目'], ['sched', '定时任务']];
   const KIND = { job: 'Code', proj: '项目', tpl: '模板', sched: '定时任务', act: '操作' };
-  const LS = { open: false, tab: 'all', i: 0, view: [], tpls: null, scheds: null, at: 0 };
+  const LS = { open: false, tab: 'all', i: 0, view: [], picked: [], tpls: null, scheds: null, at: 0 };
   const $ = (id) => document.getElementById(id);
   const ago = (t) => (typeof flAgo === 'function' && t ? flAgo(t) : '');
   const stName = (s) => ((typeof FL_ST === 'object' && FL_ST[s]) || [s])[0];
@@ -84,15 +84,18 @@
   // 没打字：「全部」页列最近 8 单 + 操作；其他类型列全部。打了字：每个词都要命中，标题开头命中的排前面
   function filter() {
     if (isCode()) return codeFilter();
-    const p = partial();
-    if (p !== null && conds().some(c => c.n.toLowerCase().includes(p.toLowerCase()))) {
-      LS.view = conds().filter((c) => c.n.toLowerCase().includes(p.toLowerCase())).map((c) => ({ k: 'cond', label: '/' + c.n, hint: c.note, cond: c.n }));
+    takeTyped();
+    const p = partial(), left = conds().filter((c) => !LS.picked.includes(c.n));
+    if (p !== null && left.some(c => c.n.toLowerCase().includes(p.toLowerCase()))) {
+      LS.view = left.filter((c) => c.n.toLowerCase().includes(p.toLowerCase())).map((c) => ({ k: 'cond', label: '/' + c.n, hint: c.note, cond: c.n }));
       LS.i = Math.min(LS.i, Math.max(0, LS.view.length - 1));
       return paint(true, '筛选条件');
     }
     const raw = $('lps-q').value.trim().toLowerCase().split(/\s+/).filter(Boolean);
-    const cs = conds(), want = raw.filter((w) => w.startsWith('/')).map((w) => cs.find((c) => c.n.toLowerCase() === w.slice(1))).filter(Boolean);
-    const words = raw.filter(w => !want.some(c => '/' + c.n.toLowerCase() === w));
+    LS.picked = LS.picked.filter((n) => conds().some((c) => c.n === n)); // 那家的单都没了，标签也跟着去掉，不留一个不起作用的
+    const cs = conds(), typed = raw.filter((w) => w.startsWith('/')).map((w) => cs.find((c) => c.n.toLowerCase() === w.slice(1))).filter(Boolean);
+    const words = raw.filter(w => !typed.some(c => '/' + c.n.toLowerCase() === w));
+    const want = [...cs.filter((c) => LS.picked.includes(c.n)), ...typed];
     let all = items().filter((it) => LS.tab === 'all' || it.k === LS.tab);
     if (want.length) all = all.filter((it) => it.k === 'job' && want.every((c) => c.ok(it.j)));
     if (words.length || want.length) {
@@ -102,9 +105,29 @@
     LS.view = all.slice(0, 80); LS.i = Math.min(LS.i, Math.max(0, LS.view.length - 1));
     paint(words.length > 0 || want.length > 0);
   }
-  // 选了一个筛选条件：把框里打了一半的 /xx 换成完整的 /条件，接着可以再打字
+  // 选了一个筛选条件：变成输入框前面的一个标签，框里打了一半的 /xx 去掉，接着可以再打字。
+  // 状态、时间、执行者各留一个：再选同类的就换掉原来那个（一张单不会同时是两种状态）
+  function addCond(n) {
+    const cs = conds(), c = cs.find((x) => x.n === n); if (!c) return;
+    LS.picked = LS.picked.filter((x) => cs.find((y) => y.n === x)?.note !== c.note).concat(n);
+  }
   function useCond(n) {
-    const q = $('lps-q'); q.value = q.value.replace(/\/\S*$/, '/' + n + ' '); LS.i = 0; filter(); q.focus();
+    const q = $('lps-q'); q.value = q.value.replace(/\/\S*$/, ''); addCond(n); LS.i = 0; filter(); q.focus();
+  }
+  function dropCond(n) { LS.picked = LS.picked.filter((x) => x !== n); LS.i = 0; filter(); $('lps-q').focus(); }
+  // 手打完整的「/条件」再敲空格，也变成标签
+  function takeTyped() {
+    const q = $('lps-q'), cs = conds();
+    const v = q.value.replace(/(^|\s)\/(\S+)\s/g, (s, sp, w) => { const c = cs.find((x) => x.n.toLowerCase() === w.toLowerCase()); if (!c) return s; addCond(c.n); return sp; });
+    if (v !== q.value) q.value = v;
+  }
+  function paintConds() {
+    const box = $('lps-picked'); if (!box) return;
+    const L = isCode() ? [] : LS.picked, key = L.join('\n');
+    box.hidden = !L.length;
+    if (box.dataset.k === key) return;
+    box.dataset.k = key;
+    box.innerHTML = L.map((n) => `<button type="button" class="lps-cond" data-cond="${esc(n)}" aria-label="去掉筛选：${esc(n)}" title="去掉">${esc(n)}${IC.x}</button>`).join(''); // guard:ok 自己比过内容，没变不写
   }
   // 只去掉确实生效的筛选词。路径、空格以及原来没发的草稿都要留下。
   function composeText() {
@@ -125,6 +148,7 @@
   function paint(searching, only) {
     LS.last = [searching, only]; // 上下键 / 鼠标移动只换高亮，分组标题照上次的画（见 move）
     $('lps-tabs').hidden = isCode(); $('lps').querySelector('[data-lps="cond"]').hidden = isCode();
+    paintConds();
     const tabKey = isCode() ? 'code' : LS.tab;
     if ($('lps-tabs').dataset.tab !== tabKey) $('lps-tabs').innerHTML = TABS.map(([v, l]) => `<button type="button" role="tab" class="lps-tab${v === LS.tab ? ' on' : ''}" aria-selected="${v === LS.tab}" data-tab="${v}">${l}</button>`).join('');
     $('lps-tabs').dataset.tab = tabKey;
@@ -166,7 +190,7 @@
     const d = document.createElement('div');
     d.id = 'lps'; d.hidden = true;
     d.innerHTML = `<div class="lps-box" role="dialog" aria-modal="true" aria-label="搜索">
-      <div class="lps-top"><input id="lps-q" aria-label="搜索" placeholder="搜索" autocomplete="off" spellcheck="false" role="combobox" aria-controls="lps-list" aria-expanded="true">
+      <div class="lps-top"><span id="lps-picked" role="group" aria-label="已选的筛选条件" hidden></span><input id="lps-q" aria-label="搜索" placeholder="搜索" autocomplete="off" spellcheck="false" role="combobox" aria-controls="lps-list" aria-expanded="true">
         <button type="button" class="lps-x" data-lps="close" aria-label="关闭">${IC.x}</button></div>
       <div class="lps-tabs" id="lps-tabs" role="tablist" aria-label="类型"></div>
       <div id="lps-status" hidden><span role="status" id="lps-err"></span><button type="button" class="btn sm" id="lps-retry" data-lps="retry">重新读取</button></div>
@@ -184,6 +208,7 @@
       if (e.target.closest('[data-lps="close"]')) return close();
       if (e.target.closest('[data-lps="compose"]')) return compose();
       if (e.target.closest('[data-lps="cond"]')) { const q = $('lps-q'); if (partial() === null) q.value = (q.value.trim() ? q.value.trimEnd() + ' ' : '') + '/'; LS.i = 0; filter(); q.focus(); return; }
+      const c = e.target.closest('[data-cond]'); if (c) return dropCond(c.dataset.cond);
       const t = e.target.closest('[data-tab]'); if (t) { LS.tab = t.dataset.tab; LS.i = 0; filter(); $('lps-q').focus(); return; }
       const li = e.target.closest('li[data-i]'); if (li) pick(Number(li.dataset.i));
     });
@@ -195,7 +220,7 @@
     window.lpCloseMenu?.();
     if (!$('lps')) build();
     if (LS.open) return close();
-    LS.open = true; LS.i = 0; LS.tab = 'all'; LS.back = document.activeElement; CS.want = null;
+    LS.open = true; LS.i = 0; LS.tab = 'all'; LS.picked = []; LS.back = document.activeElement; CS.want = null;
     $('lps').hidden = false; $('lps-q').value = '';
     filter(); $('lps-q').focus(); load();
     window.lpPhone?.syncBack?.(); // 手机返回键先关搜索
@@ -217,6 +242,7 @@
     }
     if (e.target !== $('lps-q') && e.key !== 'Escape') return;
     const n = LS.view.length, empty = !$('lps-q').value;
+    if (e.key === 'Backspace' && LS.picked.length && !isCode() && !e.target.selectionStart && !e.target.selectionEnd) { e.preventDefault(); return dropCond(LS.picked[LS.picked.length - 1]); }
     if (e.key === 'Escape') { e.preventDefault(); e.stopPropagation(); close(); }
     else if (e.key === 'ArrowDown' || e.key === 'ArrowUp') { e.preventDefault(); if (n) { LS.i = (LS.i + (e.key === 'ArrowDown' ? 1 : -1) + n) % n; move(); } }
     else if ((e.key === 'ArrowLeft' || e.key === 'ArrowRight') && empty && !isCode()) {

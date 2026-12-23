@@ -3431,7 +3431,7 @@ test('M2 补修 ⑦ 跑命令卡说明、行菜单提示不含删除、手机拒
   // 5) 电脑宽屏结构不变：跑命令卡也更新为「运行命令」，但行菜单仍有「删除」、无「说明原因」、模型菜单仍双层且选完模型保留选强度
   const dh = code(null, {}, false);
   dh.CM.caps = { executors: [{ id: 'claude', available: true }, { id: 'agy', available: true }] };
-  dh.CM.models.agy = [{ id: 'gemini-3-pro', efforts: ['low', 'high'] }];
+  dh.CM.models.agy = [{ id: 'gemini-3-pro', efforts: ['low', 'high'] }, { id: 'gemini-2-pro', old: true, efforts: [] }];
   dh.CM.list = [{ id: s1, title: '桌面会话', cwd: '/work/demo', upd: Date.now() }];
   const dSess = detail(s1, {
     pendingApproval: { aid: 'ap-desk', kind: 'execute', tool: 'Bash', title: '运行测试', command: 'npm test' },
@@ -3453,8 +3453,15 @@ test('M2 补修 ⑦ 跑命令卡说明、行菜单提示不含删除、手机拒
   dh.openFam('agy', false);
   assert.equal(dPkm2.hidden, false, '电脑宽屏模型二级菜单仍用 #cm-pkm2');
   assert.doesNotMatch(dPkm.innerHTML, /fam-back/, '电脑宽屏第一层保持不变');
+  // 旧版模型先收着，点「旧版模型」才列出来
+  assert.match(dPkm2.innerHTML, /data-cm="old-models"[^>]*aria-expanded="false"/);
+  assert.doesNotMatch(dPkm2.innerHTML, /gemini-2-pro/);
+  const oldRow = { dataset: { cm: 'old-models', v: 'agy' }, getAttribute: () => null, closest: (s) => (s === '[data-cm]' ? oldRow : null) };
+  dh.events.click.forEach((fn) => fn({ target: oldRow, stopPropagation() {} }));
+  assert.match(dPkm2.innerHTML, /aria-expanded="true"[\s\S]*data-v="gemini-2-pro"/);
   dh.pick('model', 'gemini-3-pro', { dataset: { ex: 'agy' } });
   assert.equal(dPkm.hidden, false, '电脑宽屏选完模型仍保留菜单以便继续选强度');
+  assert.match(dPkm2.innerHTML, /data-effs="low,high"[\s\S]*class="lp-effr"/, '选了能调强度的模型才出滑杆');
 });
 
 test('M2 补修 I 终审回归：切会话切回、等待打新字失败不丢、新建页打字不二次 create、重载沿用 key、待发队列去重、读会话超时留正式气泡', async () => {
@@ -5392,4 +5399,66 @@ test('会话读不到时点按钮要说明，不能没反应；停止照常能�
   assert.equal(await h.act({ action: 'skip-snap' }), null);
   assert.match(h.notices.at(-1)[0], /现在读不到/); assert.deepEqual(posts, []);
   await h.act({ action: 'stop' }); assert.deepEqual(posts, ['stop']);
+});
+
+test('带我认一遍：一步照亮一个真按钮，目标没显示就只居中说明；左右键前后走，走完记住不再弹', () => {
+  let shown = true;
+  const h = code(null, { getComputedStyle: () => ({ visibility: 'visible', getPropertyValue: () => '' }) }), names = new Set(), on = {};
+  const box = h.add('guide-box', { offsetWidth: 340, offsetHeight: 160 }), spot = h.add('spot'), ok = h.add('ok');
+  const g = { showModal() { this.open = true; }, close() { this.open = false; }, addEventListener(k, fn) { (on[k] ||= []).push(fn); }, getBoundingClientRect: () => ({ left: 0, top: 0, width: 1200, height: 800 }),
+    classList: { add: (c) => names.add(c), toggle: (c, v) => (v ? names.add(c) : names.delete(c)) }, querySelector: (q) => ({ '.cm-guide-box': box, '.cm-spot': spot, '.cm-guide-ok': ok })[q] };
+  const make = h.ctx.document.createElement; h.ctx.document.createElement = (t) => (t === 'dialog' ? h.add('cm-guide', g) : make(t));
+  h.ctx.document.querySelectorAll = (q) => (shown && /lp-box|cm-env-pick|lp-me-acts/.test(q) ? [{ getBoundingClientRect: () => ({ left: 100, top: 200, right: 300, bottom: 240, width: 200, height: 40 }) }] : []);
+  const click = (cm) => { const b = { dataset: { cm }, getAttribute: () => null, closest: (q) => (q === '[data-cm]' ? b : null) }; h.events.click.forEach((fn) => fn({ target: b, stopPropagation() {}, preventDefault() {} })); };
+  const key = (k) => on.keydown.forEach((fn) => fn({ key: k, preventDefault() {} }));
+  h.store.delete(h.ux.GUIDE_KEY); h.guide();
+  assert.match(h.elements.get('cm-guide').innerHTML, /data-cm="tour-next">带我认一遍/);
+  click('tour-next');
+  assert.ok(names.has('tour')); assert.ok(!names.has('nospot'));
+  assert.match(box.innerHTML, /第 1 步，共 3 步/); assert.match(box.innerHTML, /跳过/); assert.doesNotMatch(box.innerHTML, /上一步/);
+  assert.deepEqual({ ...spot.style }, { left: '94px', top: '194px', width: '212px', height: '52px' });
+  assert.equal(box.style.top, '258px'); assert.equal(h.ctx.document.activeElement, ok);
+  key('ArrowLeft'); assert.match(box.innerHTML, /第 1 步/, '第一步再往左不动');
+  shown = false; key('ArrowRight'); assert.match(box.innerHTML, /第 2 步/); assert.ok(names.has('nospot')); assert.equal(box.style.top, '320px');
+  click('tour-prev'); assert.match(box.innerHTML, /第 1 步/);
+  key('ArrowRight'); shown = true; click('tour-next');
+  assert.match(box.innerHTML, /第 3 步/); assert.match(box.innerHTML, /data-cm="guide-ok">开始用/); assert.doesNotMatch(box.innerHTML, /跳过/);
+  assert.equal(h.events.resize.length > 0, true); const n = h.events.resize.length;
+  click('guide-ok');
+  assert.equal(h.elements.has('cm-guide'), false); assert.equal(h.ux.guideDue('code'), false);
+  assert.equal(h.events.resize.length, n - 1, '关掉后不再跟着窗口算位置');
+});
+
+test('侧面板标签：按住拖过去换位置并记住，点一下不算拖；Esc 放弃，手指和右键不拖；Ctrl+Shift+方向键也能换', () => {
+  const h = code(), body = new Set(); h.ctx.document.body.classList = { add: (c) => body.add(c), remove: (c) => body.delete(c) };
+  const order = () => [...h.CM.tabs].join(), reset = () => { h.CM.tabs = ['changes', 'files', 'side']; };
+  const bar = { setPointerCapture() {}, querySelectorAll: () => ws };
+  const ws = ['changes', 'files', 'side'].map((v, i) => { const cls = new Set();
+    const w = { isConnected: true, parentElement: bar, style: {}, cls, classList: { add: (c) => cls.add(c), remove: (c) => cls.delete(c) }, getBoundingClientRect: () => ({ left: i * 100, right: i * 100 + 96, width: 96 }) };
+    const tab = { dataset: { v }, matches: (q) => q === '#cm-side .cm-tab', closest: (q) => (q === '#cm-side .cm-tab' ? tab : q === '.cm-tabw' ? w : null) };
+    w.tab = tab; w.querySelector = () => tab; return w; });
+  const fire = (k, e) => [...(h.events[k] || [])].forEach((fn) => fn({ preventDefault() {}, stopPropagation() {}, ...e }));
+  const down = (x) => fire('pointerdown', { target: ws[0].tab, button: 0, pointerType: 'mouse', clientX: 10, ...x });
+  const waiting = () => (h.events.pointermove || []).length;
+  reset(); const idle = waiting();
+  down(); fire('pointermove', { clientX: 13 }); fire('pointerup', {}); assert.equal(order(), 'changes,files,side', '挪几像素还是点击'); assert.equal(waiting(), idle);
+  down(); fire('pointermove', { clientX: 120 });
+  assert.ok(ws[0].cls.has('drag')); assert.ok(body.has('cm-tabdrag')); assert.equal(ws[1].style.transform, 'translateX(-100px)', '让位的标签先挪开');
+  fire('pointerup', {});
+  assert.equal(order(), 'files,changes,side'); assert.equal(h.store.get('lp.codeTabs'), '["files","changes","side"]');
+  assert.equal(ws[1].style.transform, ''); assert.equal(body.size, 0); assert.equal(waiting(), idle);
+  reset(); down(); fire('pointermove', { clientX: 900 }); assert.equal(ws[0].style.transform, 'translateX(200px)', '不拖出这一排');
+  h.events.keydown.at(-1)({ key: 'Escape', preventDefault() {}, stopPropagation() {} }); fire('pointerup', {}); assert.equal(order(), 'changes,files,side');
+  for (const x of [{ pointerType: 'touch' }, { button: 2 }]) { down(x); assert.equal(waiting(), idle); }
+  down(); fire('pointermove', { clientX: 120 }); ws[0].isConnected = false; fire('pointermove', { clientX: 130 }); assert.equal(waiting(), idle, '拖到一半重画了就放弃'); assert.equal(order(), 'changes,files,side');
+  fire('keydown', { key: 'ArrowRight', ctrlKey: true, shiftKey: true, target: ws[0].tab }); assert.equal(order(), 'files,changes,side');
+});
+
+test('侧面板重画后焦点还在原来那个标签上（文件列表、改动读完会再画一次）；焦点在别处不抢', () => {
+  const h = code(); let focused = '';
+  const side = h.add('cm-side', { querySelector: (q) => { const v = /cm-tab\[data-v="(\w+)"\]/.exec(q)?.[1]; return v ? { focus() { focused = v; } } : null; } });
+  h.CM.id = s1; h.CM.sess = detail(s1); h.CM.tabs = ['side', 'bg']; h.CM.tab = 'bg';
+  h.ctx.document.activeElement = { closest: (q) => (q === '#cm-side .cm-tab' ? { dataset: { v: 'side' } } : null) };
+  h.paintSide(); assert.match(side.innerHTML, /class="cm-tab"/); assert.equal(focused, 'side');
+  focused = ''; h.add('cm-input').focus(); side.dataset.h = ''; h.paintSide(); assert.equal(focused, '');
 });

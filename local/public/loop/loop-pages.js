@@ -479,6 +479,22 @@
     }
     return parts.join('；');
   }
+  const hourText = (x) => `${p2(new Date(x.t).getHours())} 点：${fmtN(x.tokens)} tokens · ${x.req || 0} 次`;
+  function pickHour(i) {
+    const b = A.stats?.buckets || [], sec = document.querySelector('#page-claude .lpa-usage');
+    if (!b.length || !sec) return;
+    A.hour = Math.max(0, Math.min(b.length - 1, i));
+    sec.outerHTML = usageHtml(); // 只换这一块，上面的账号卡不动
+    document.querySelector('#page-claude .lpa-chart')?.focus({ preventScroll: true });
+  }
+  document.addEventListener('keydown', (e) => {
+    if (!e.target.matches?.('#page-claude .lpa-chart') || e.ctrlKey || e.metaKey || e.altKey) return;
+    const b = A.stats?.buckets || [], n = b.length, peak = b.reduce((m, x, i) => (x.tokens > b[m].tokens ? i : m), 0);
+    // 还没选过时，第一下先停在最多的那一小时
+    const to = e.key === 'Home' ? 0 : e.key === 'End' ? n - 1 : e.key === 'ArrowLeft' || e.key === 'ArrowDown' ? (b[A.hour] ? A.hour - 1 : peak) : e.key === 'ArrowRight' || e.key === 'ArrowUp' ? (b[A.hour] ? A.hour + 1 : peak) : -2;
+    if (to === -2) return;
+    e.preventDefault(); pickHour(to);
+  });
   function usageHtml() {
     if (!S.features?.usageLocal) return '';
     const s = A.stats, seg = [['codex', 'Codex'], ['claude', 'Claude']].map(([t, n]) => `<button data-lpa="usage" data-tool="${t}" aria-pressed="${A.usage === t}">${n}</button>`).join('');
@@ -497,13 +513,16 @@
     b.forEach((x, i) => {
       const d = new Date(x.t), lab = p2(d.getHours()), cx = L + i * bw;
       const h = x.tokens ? Math.max(2, H - B - y(x.tokens)) : 0;
-      if (h) svg += `<rect class="bar" x="${cx + bw * 0.2}" y="${H - B - h}" width="${bw * 0.6}" height="${h}" rx="2"><title>${lab} 点：${fmtN(x.tokens)} tokens · ${x.req} 次</title></rect>`;
+      if (h) svg += `<rect class="bar${i === A.hour ? ' on' : ''}" x="${cx + bw * 0.2}" y="${H - B - h}" width="${bw * 0.6}" height="${h}" rx="2"/>`;
       if (i % every === 0) svg += `<text x="${cx + bw / 2}" y="${H - 6}" text-anchor="middle">${lab}</text>`;
+      svg += `<rect class="hit" data-lpa="hour" data-i="${i}" x="${cx}" y="${T}" width="${bw}" height="${H - T}"><title>${hourText(x)}</title></rect>`; // 整列都能点，矮柱子也点得中
     });
     const peak = b.reduce((m, x) => (x.tokens > (m ? m.tokens : 0) ? x : m), null);
     const nm = A.usage === 'codex' ? 'Codex' : 'Claude';
+    const at = b[A.hour], share = at && k.tokens ? Math.round(at.tokens / k.tokens * 100) : 0;
+    const read = at ? hourText(at) + (at.tokens ? ` · 占今天 ${share < 1 ? '不到 1' : share}%` : '') : '点一根柱子看那一小时的用量';
     return `<section class="lpa-usage"><div>${head}<div class="muted lpa-sub">${nm} 全部账号，每小时 tokens，到 ${esc(hm(Date.now()))}</div>
-        ${b.some((x) => x.tokens) ? `<svg viewBox="0 0 ${W} ${H}" width="100%" role="img" aria-label="${nm} 今天每小时 tokens 柱状图">${svg}</svg>` : '<p class="lpa-note">今天还没有用量。</p>'}</div>
+        ${b.some((x) => x.tokens) ? `<div class="lpa-chart" tabindex="0" role="slider" aria-label="${nm} 今天每小时 tokens，左右键换小时" aria-valuemin="0" aria-valuemax="${b.length - 1}" aria-valuenow="${at ? A.hour : b.indexOf(peak)}" aria-valuetext="${read}"><svg viewBox="0 0 ${W} ${H}" width="100%" role="img" aria-label="${nm} 今天每小时 tokens 柱状图">${svg}</svg></div><p class="lpa-read${at ? '' : ' muted'}">${read}</p>` : '<p class="lpa-note">今天还没有用量。</p>'}</div>
       <div><h2>合计</h2><dl class="lpa-kv"><dt>今天 tokens</dt><dd class="mono">${fmtN(k.tokens || 0)}</dd><dt>输出 tokens</dt><dd class="mono">${fmtN(k.output || 0)}</dd>
         <dt>调用</dt><dd class="mono">${(k.req || 0).toLocaleString()} 次</dd>${peak ? `<dt>最多的一小时</dt><dd>${p2(new Date(peak.t).getHours())} 点 · <span class="mono">${fmtN(peak.tokens)}</span></dd>` : ''}
         ${A.usage === 'claude' && k.cost != null ? `<dt title="按 API 标价折算，订阅账号实际不按这个扣钱">按 API 价估算</dt><dd class="mono">${typeof fmtUsd === 'function' ? fmtUsd(k.cost) : k.cost}</dd>` : ''}</dl>
@@ -532,8 +551,10 @@
     const focusK = document.activeElement?.closest?.('#page-claude [data-lpa]');
     const focusedCard = document.activeElement?.dataset?.guided;
     const fk = focusK && focusK.dataset.lpa + '|' + (focusK.dataset.k || focusK.dataset.tool || '');
+    const onChart = Boolean(document.activeElement?.matches?.('#page-claude .lpa-chart'));
     const hadSkel = !!pane.querySelector('.lp-skel-g');
     pane.innerHTML = html; pane.dataset.lpHtml = html;
+    if (onChart) pane.querySelector('.lpa-chart')?.focus({ preventScroll: true });
     if (hadSkel) pane.querySelectorAll('.lp-skel-g').forEach(x => x.classList.add('now'));
     for (const id of opened) { const d = pane.querySelector('[data-help="' + CSS.escape(id) + '"]'); if (d) d.open = true; }
     if (fk) { const [act, k] = fk.split('|'); pane.querySelector(`[data-lpa="${act}"]${k ? `[data-k="${CSS.escape(k)}"], [data-lpa="${act}"][data-tool="${CSS.escape(k)}"]` : ''}`)?.focus(); }
@@ -831,6 +852,7 @@
     },
     uncool: async (b) => { await vps('/flow/cool', { method: 'POST', body: { action: 'clear', key: b.dataset.k } }); toast('已取消标记，自动挑号会重新考虑它', 'ok'); load(); },
     remove: (b) => { const { tool, slot } = acc(b.dataset.k); return removeAiAccounts(tool, slot); },
+    hour: (b) => pickHour(Number(b.dataset.i)),
     usage: (b) => { A.usage = b.dataset.tool; put('lp.usage', A.usage); paint(); loadStats(); },
   };
 

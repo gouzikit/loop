@@ -104,7 +104,7 @@ function readCliLines(stream, onLine, onOverflow) {
 // 官方 CLI 续接会话时报告会话不存在的错误特征（与 local/node-work.js 保持一致）
 function isSessionMissingError(text) {
   const s = String(text || '');
-  return /(?:session|thread|conversation).*(?:not found|no longer exists|does not exist|missing)|(?:no|unknown|missing|invalid)\s+(?:conversation|session|thread)|could not find\s+(?:session|thread|conversation)/i.test(s);
+  return /(?:session|thread|conversation).*(?:not found|no longer exists|does not exist|missing)|(?:no|unknown|missing|invalid)\s+(?:conversation|session|thread)|could not find\s+(?:session|thread|conversation)|no rollout found/i.test(s); // 最后一句是 Codex 的：线程记录不在这个号的目录里
 }
 
 function classifyTool(toolName, input = {}) {
@@ -1359,11 +1359,12 @@ function createCodeDriver({
   async function runClaudeTurn(ctx) {
     const {
       sessionId, turnN, executor, cwd, refDirs = [], slot = 'default', pick = '', effort = '',
-      permMode, permCap, promptText, run, initialTodos = [], allowFreshOnMissing = false, images = [],
+      permMode, permCap, run, initialTodos = [], allowFreshOnMissing = false, images = [],
       onPid, onSid, onModel, onInit, onActivity, onText, onSys, onStepStart, onStepEnd,
       onTodos, onContext, onCost, onAllowSession, hasAllowKey, requestApproval, requestQuestion,
       onContextLost,
     } = ctx;
+    let { promptText } = ctx;
 
     const { bin, reason } = resolveBinInfo(executor);
     if (!bin) throw fault(400, reason || '本机未找到 Claude Code，请先安装并登录');
@@ -1816,6 +1817,7 @@ function createCodeDriver({
       const res = await runOnce(ctx.sid || '', canFallback);
       if (res.sessionMissing && !run.stopped) {
         onContextLost?.();
+        promptText = ctx.freshPrompt?.() || promptText; // 新会话没有历史：调用方给了带前文的提示就用它
         const fresh = await runOnce('', false);
         return { ...fresh, contextLost: true };
       }
@@ -1943,11 +1945,12 @@ function createCodeDriver({
 
   async function runAcpTurn(ctx) {
     const {
-      executor, cwd, slot = 'default', pick = '', effort = '', permMode, permCap, promptText, images = [],
+      executor, cwd, slot = 'default', pick = '', effort = '', permMode, permCap, images = [],
       run, allowFreshOnMissing = false, onPid, onSid, onModel, onInit, onActivity, onText,
       onSys, onStepStart, onStepEnd, onTodos, onContext, onAllowSession, hasAllowKey,
       requestApproval, requestQuestion, onContextLost,
     } = ctx;
+    let { promptText } = ctx;
     if (run.stopped) return { ok: false, failed: false, cost: 0, tok: null, errText: '' };
     const { bin, reason } = resolveBinInfo(executor);
     if (!bin) throw fault(400, reason || '本机未找到反重力 CLI，请先安装并登录');
@@ -2049,6 +2052,7 @@ function createCodeDriver({
           resumeSid = '';
           contextLost = true;
           onContextLost?.();
+          promptText = ctx.freshPrompt?.() || promptText;
           conn = await connectOnce('');
         } else {
           throw e;
@@ -2387,11 +2391,12 @@ function createCodeDriver({
 
   async function runCodexTurn(ctx) {
     const {
-      executor, cwd, slot = 'default', pick = '', effort = '', permMode, permCap, promptText, images = [],
+      executor, cwd, slot = 'default', pick = '', effort = '', permMode, permCap, images = [],
       run, allowFreshOnMissing = false, onPid, onSid, onModel, onInit, onActivity, onText,
       onSys, onStepStart, onStepEnd, onTodos, onContext, onAllowSession, hasAllowKey,
       requestApproval, requestQuestion, onContextLost,
     } = ctx;
+    let { promptText } = ctx;
     if (run.stopped) return { ok: false, failed: false, cost: 0, tok: null, errText: '' };
     const { bin, reason } = resolveBinInfo(executor);
     if (!bin) throw fault(400, reason || '本机未找到 Codex CLI，请先安装并登录');
@@ -2686,6 +2691,7 @@ function createCodeDriver({
             resumeSid = '';
             contextLost = true;
             onContextLost?.();
+            promptText = ctx.freshPrompt?.() || promptText;
             threadRes = await client.startThread(threadParams);
           } else {
             throw e;

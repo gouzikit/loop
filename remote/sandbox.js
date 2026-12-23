@@ -2,6 +2,7 @@
 // 执行者沙箱的共用件：bubblewrap 命令、出网 CONNECT 代理。工作流（flow.js）和 Linux 执行节点都用这一份。
 const os = require('os');
 const fs = require('fs');
+const path = require('path');
 // 代理只接受 CONNECT。一次解析并核对全部地址，拨号时直接使用同一批数字 IP。
 const net = require('net');
 const http = require('http');
@@ -127,6 +128,11 @@ function outboundProxy(resolve = publicTarget, dial = net.connect) {
 // 从空的根文件系统开始。验收和检查共用断网配置；执行者只额外得到自己的程序、登录文件和网络。
 const cleanEnv = { PATH: '/usr/local/bin:/usr/bin:/bin', LANG: 'C.UTF-8' };
 const workerHome = '/home/worker';
+const WORKSPACE_GUARD_SOURCE = path.join(__dirname, 'workspace-sandbox-guard.mjs');
+// 沙箱里挂在 /etc 下：/usr 是整份只读挂进来的，宿主机上没有的文件在里面建不出挂载点，整个沙箱会起不来
+const WORKSPACE_GUARD_INNER = '/etc/claude-defender/workspace-sandbox-guard.mjs';
+const WORKSPACE_POLICY_SOURCE = '/etc/claude-defender/sandbox-policy.json';
+const WORKSPACE_POLICY_INNER = '/etc/claude-defender/sandbox-policy.json';
 // 每单独有网络空间，固定端口可在启动 OpenCode 前写好配置，也不会与其他单抢端口。
 const FREE_PORT = 13011;
 function freeProxy(port, request = http.request, relayPort = FREE_PORT, authorize) {
@@ -196,6 +202,15 @@ function boxCommand(net, mounts, cwd, cmd, args, executor, executing = net === '
   a.push('--clearenv', '--setenv', 'PATH', cleanEnv.PATH, '--setenv', 'LANG', cleanEnv.LANG,
     '--setenv', 'HOME', workerHome, '--setenv', 'USER', 'worker', '--setenv', 'LOGNAME', 'worker', '--setenv', 'NO_COLOR', '1', '--setenv', 'GIT_CONFIG_NOSYSTEM', '1',
     '--ro-bind', '/usr', '/usr');
+  // The guard is distributed with the worker archive and mounted read-only into
+  // every Linux box. Claude hooks use this stable path, so a writable /work or
+  // worker home cannot replace the policy engine.
+  if (fs.existsSync(WORKSPACE_GUARD_SOURCE) && process.platform !== 'win32') {
+    a.push('--ro-bind', WORKSPACE_GUARD_SOURCE, WORKSPACE_GUARD_INNER);
+  }
+  if (fs.existsSync(WORKSPACE_POLICY_SOURCE) && process.platform !== 'win32') {
+    a.push('--ro-bind', WORKSPACE_POLICY_SOURCE, WORKSPACE_POLICY_INNER);
+  }
   if (executing && executor === 'opencode' &&
       !mounts.some((v, i) => v === 'OPENCODE_CONFIG_CONTENT' && mounts[i - 1] === '--setenv'))
     a.push('--setenv', 'OPENCODE_CONFIG_CONTENT', opencodeConfig());

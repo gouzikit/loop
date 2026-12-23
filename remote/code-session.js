@@ -2130,9 +2130,13 @@ module.exports = function codeSession({
   // ---------------------------------------------------------------- 重建退回后的续接上下文提示词
   function buildRewindContextPrompt(s, userText) {
     if (!s.rewindCarry || s.sid) return userText;
+    return withHistory(s.msgs, userText, s.rewindCarry);
+  }
+  const CARRY_HEAD = { fork: '以下是分叉前的对话记录：', switch: '以下是换账号前的对话记录（文件以当前目录里的为准）：', lost: '以下是之前的对话记录（文件以当前目录里的为准）：' };
+  function withHistory(msgs, userText, why) {
     const history = [];
     let budget = 8000;
-    for (const m of [...s.msgs].reverse()) {
+    for (const m of [...msgs].reverse()) {
       if (m.role !== 'user' && m.role !== 'assistant') continue;
       const line = (m.role === 'user' ? '用户：' : '助手：') + String(m.text || '').slice(0, 1500);
       if (budget - line.length < 0 && history.length) break;
@@ -2140,7 +2144,20 @@ module.exports = function codeSession({
       history.unshift(line);
     }
     if (!history.length) return userText;
-    return (s.rewindCarry === 'fork' ? '以下是分叉前的对话记录：\n' : '以下是回退前的对话上下文：\n') + history.join('\n\n') + '\n\n用户最新消息：\n' + userText;
+    return (CARRY_HEAD[why] || '以下是回退前的对话上下文：') + '\n' + history.join('\n\n') + '\n\n用户最新消息：\n' + userText;
+  }
+
+  // 换到另一个号：执行者的会话记录存在各号自己的目录里，旧会话号在新号上续不上。
+  // 丢掉旧会话号开新会话，下一句带上之前的对话。
+  function useSlot(s, slot) {
+    if (!slot) return;
+    const from = s.slot || 'default';
+    s.slot = slot;
+    if (slot === from || !s.sid) return;
+    s.sid = '';
+    if (!s.msgs.length) return;
+    s.rewindCarry = 'switch';
+    pushMsg(s, 'sys', `账号从 ${from} 换到 ${slot}，已带上最近的对话接着做`);
   }
 
   // ---------------------------------------------------------------- 本机轮次执行（复用 remote/code-driver.js）
@@ -2174,7 +2191,16 @@ module.exports = function codeSession({
         permCap,
         promptText,
         initialTodos: Array.isArray(s.todos) ? s.todos : [],
-        allowFreshOnMissing: false,
+        // 会话记录找不到（换过号、被清理）：开新会话并带上这一句之前的对话，不让这个会话一直续不上
+        allowFreshOnMissing: Boolean(s.sid),
+        freshPrompt: () => withHistory(s.msgs.filter((m) => m.n < turn.userMsgN), promptText, 'lost'),
+        onContextLost() {
+          turn.contextLost = true;
+          s.sid = '';
+          s.rewindCarry = 'lost'; // 新会话没建成就停了，下一句照样带前文
+          pushMsg(s, 'sys', '原来的会话记录找不到了，已开新会话并带上最近的对话', { turnN: turn.n });
+          void queueTurnSave(s, run, ['sid', 'rewindCarry', 'msgs', 'n', 'turns', 'upd']);
+        },
         run,
         startupSignal: run.startup.controller.signal,
         gate: gateForDriver(s, run, turn),
@@ -4531,7 +4557,7 @@ module.exports = function codeSession({
 
       if (accounts) {
         if (accountClaimed) {
-          if (opts.preclaimed?.slot) s.slot = opts.preclaimed.slot;
+          useSlot(s, opts.preclaimed?.slot);
         } else {
           step('选账号');
           // 第三方额度查询可能一直没回。先结束本次等待；查询若迟到且已经占了名额，只归还自己的这份。
@@ -4544,7 +4570,7 @@ module.exports = function codeSession({
           const picked = await waitStartup(picking, signal);
           signal.throwIfAborted();
           if (picked && !picked.slot) throw fault(429, picked.reason || '没有可用账号');
-          if (picked?.slot) s.slot = picked.slot;
+          useSlot(s, picked?.slot);
         }
       }
 
