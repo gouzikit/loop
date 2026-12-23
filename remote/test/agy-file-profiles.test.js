@@ -221,7 +221,10 @@ test('登录退出但没有文件会持久停用，重登后恢复额度与挑�
   await pick.finish(job);
   assert.equal(pick.inUse('agy', 'two'), '');
   assert.equal(usageCalls, 2); assert.equal(requests, 0);
-  const q = await api.quota('agy', 'two', true); result.push(q, await api.list('agy'));
+  const q = await api.quota('agy', 'two', true), listed = await api.list('agy'); result.push(q);
+  // 账号页要能看出是哪个号：邮箱只许出现在账号列表里，令牌哪里都不许有
+  assert.equal(listed.accounts.find(a => a.slot === 'two').email, data.id_token_email);
+  for (const value of [data.token.access_token, data.token.refresh_token]) assert.ok(!JSON.stringify(listed).includes(value));
   time.mock.restore();
   assert.equal(q.cached, true, '账号页共享挑号的额度缓存，仍能补齐订阅名');
   assert.equal(q.data.five_hour.percent, 30); assert.equal(usageCalls, 2); assert.equal(requests, 1); assert.equal(q.data.plan, 'Pro');

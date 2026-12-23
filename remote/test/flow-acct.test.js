@@ -142,3 +142,24 @@ test('重复添加的号只算留下的那个；指定了账号照用', async (t
   assert.match(r.ranked.find((x) => x.slot === 'dup').reason, /同一个号/);
   assert.equal((await acct.select(job({ account: 'dup' }))).slot, 'dup');
 });
+
+test('Codex 额度窗口按官方时长认：只有周窗口的 Pro 档不当成 5 小时', () => {
+  const { codexWindows } = require('../ai.js'), { quotaWindows } = makeAccounts;
+  const five = { percent: 10, windowMins: 300, resetsAt: now + H }, week = { percent: 40, windowMins: 10080, resetsAt: now + 6 * D };
+  assert.deepEqual(codexWindows(five, week), { five_hour: five, weekly: week });
+  assert.deepEqual(codexWindows(week, null), { five_hour: null, weekly: week });
+  assert.deepEqual(codexWindows(week, five), { five_hour: five, weekly: week });
+  // 旧版本没给时长：照位置
+  assert.deepEqual(codexWindows({ percent: 1 }, { percent: 2 }), { five_hour: { percent: 1 }, weekly: { percent: 2 } });
+  assert.deepEqual(codexWindows(undefined, undefined), { five_hour: null, weekly: null });
+  // 触顶时算到周窗口上，不凭空造一个 5 小时窗口
+  const out = quotaWindows({ ...codexWindows(week, null), reached: 'rate_limit_reached' });
+  assert.equal(out.five, null); assert.equal(out.week.left, 0); assert.equal(out.week.reset, week.resetsAt);
+  assert.equal(quotaWindows({ five_hour: five, weekly: week, reached: 'rate_limit_reached' }).five.left, 0);
+});
+test('只有周窗口的号和有 5 小时窗口的号公平比，周额度不够照样不挑', () => {
+  const pro = row('pro', null, w(100, 7 * D)), plus = row('plus', h(100, 0), w(60, 7 * D));
+  assert.equal(pick([plus, pro]).slot, 'pro');
+  assert.doesNotMatch(pick([pro]).reason, /5 小时/);
+  assert.equal(pick([row('pro', null, w(5, 6 * D)), plus], { wait: true }).slot, 'plus');
+});

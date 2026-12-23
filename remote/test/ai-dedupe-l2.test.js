@@ -82,6 +82,34 @@ test('L2-10：codexRpc 过滤父进程网关环境变量，同时保留 PATH、H
   assert.equal(res[3].account.email, 'a@b.test');
 });
 
+test('Codex Pro 档：周窗口排第一个时进 weekly，套餐代号换成好认的名字', async t => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'ai-pro-'));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const home = path.join(root, 'home'), conf = path.join(home, '.config', 'vpsc'), codexHome = path.join(home, '.codex');
+  for (const d of [conf, codexHome]) fs.mkdirSync(d, { recursive: true });
+  const claims = Buffer.from(JSON.stringify({ email: 'a@b.test', 'https://api.openai.com/auth': { chatgpt_plan_type: 'prolite' } })).toString('base64url');
+  fs.writeFileSync(path.join(codexHome, 'auth.json'), JSON.stringify({ tokens: { access_token: 'x', id_token: 'e30.' + claims + '.x' } }));
+  const resetsAt = Math.floor(Date.now() / 1000) + 7 * 86400;
+  const replies = { 2: { rateLimits: { primary: { usedPercent: 0, windowDurationMins: 10080, resetsAt }, secondary: null, planType: 'prolite' } }, 3: { account: { email: 'a@b.test' } } };
+  const ai = makeAi({
+    HOME: home, CONF_DIR: conf, NAME_RE: /^[A-Za-z0-9_-]{1,32}$/, listSlotNames: () => ['default'], slotPaths: () => ({ dir: path.join(home, '.claude') }), loop: true, log() {}, beat() {},
+    platform: { ...require('../platform/index.js'), accountExecutable: () => process.execPath, accountCommand: (bin, args) => [bin, args] },
+    spawn() {
+      const p = Object.assign(new EventEmitter(), { pid: 0, stdout: new EventEmitter(), kill() {} });
+      p.stdin = Object.assign(new EventEmitter(), { write(line) {
+        const { id } = JSON.parse(line);
+        if (replies[id]) setImmediate(() => p.stdout.emit('data', JSON.stringify({ id, result: replies[id] }) + '\n'));
+      } });
+      return p;
+    },
+  });
+  const { data } = await ai.quota('codex', 'default', true);
+  assert.equal(data.five_hour, null);
+  assert.deepEqual(data.weekly, { percent: 0, windowMins: 10080, resetsAt: resetsAt * 1000 });
+  assert.equal(data.plan, 'Pro 100');
+  assert.equal((await ai.list('codex')).accounts.find((a) => a.slot === 'default').plan, 'Pro 100');
+});
+
 test('L2-11：agy 主控对话占用的账号会被 busyChat 识别；reap 期间切为 current 后 remove 放弃且保留目录', async t => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'ai-l211-'));
   t.after(() => fs.rmSync(root, { recursive: true, force: true }));

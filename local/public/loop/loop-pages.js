@@ -164,7 +164,7 @@
       out.push(['probe-ip', '核验出口 IP', '经该账号专属代理实测出口 IP 与地区']);
     }
     if (!a.current) out.push(['current', '设为当前', '本机终端默认用这个号']);
-    if (a.loggedIn && picking() && ['claude', 'codex', 'agy'].includes(tool) && !cool) out.push(['exhausted', '标记额度用完', tool === 'agy' ? '5 小时内自动挑号不挑它（派单撞上额度会按报错里的恢复时间自动标）' : '到这个号 5 小时窗口重置前，自动挑号不挑它']);
+    if (a.loggedIn && picking() && ['claude', 'codex', 'agy'].includes(tool) && !cool) out.push(['exhausted', '标记额度用完', tool === 'agy' ? '5 小时内自动挑号不挑它（派单撞上额度会按报错里的恢复时间自动标）' : '到这个号的额度重置前（有 5 小时窗口的看 5 小时，没有的看周），自动挑号不挑它']);
     if (cool) out.push(['uncool', '取消「用完」标记']);
     if (typeof accountDedupeOf === 'function' && accountDedupeOf(tool, a.slot)?.removable) out.push(['remove', '移除…']);
     return out;

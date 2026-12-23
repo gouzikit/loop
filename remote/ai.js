@@ -73,7 +73,18 @@ function parseAgyUsage(out) {
   return { five_hour: five && { ...five, windowMins: 300 }, weekly: week && { ...week, windowMins: 7 * 1440 }, groups, plan: null, reached: top.percent >= 100 ? top.name : null };
 }
 
+// Codex 的两个窗口按官方给的时长认，不按位置：Pro 档没有 5 小时窗口，周窗口排在第一个（12-23 实例 primary 10080 分钟、secondary 空）。
+// 没给时长的旧版本才按位置：第一个 5 小时，第二个周
+function codexWindows(primary, secondary) {
+  const week = (w, i) => (w.windowMins ? w.windowMins >= 1440 : i === 1);
+  const rows = [primary, secondary], pick = (want) => rows.find((w, i) => w && week(w, i) === want) || null;
+  return { five_hour: pick(false), weekly: pick(true) };
+}
+// 官方套餐代号换成好认的名字；不认识的原样显示
+const PLAN_NAMES = { prolite: 'Pro 100', pro: 'Pro 200' };
+const planName = (id) => (Object.hasOwn(PLAN_NAMES, id || '') ? PLAN_NAMES[id] : id || null);
 module.exports = ai;
+module.exports.codexWindows = codexWindows;
 module.exports.groupForModel = groupForModel;
 module.exports.AGY_LEGACY_GROUPS = AGY_LEGACY_GROUPS;
 module.exports.parseAgyUsage = parseAgyUsage;
@@ -143,15 +154,16 @@ function ai({ HOME, CONF_DIR, NAME_RE, listSlotNames, slotPaths, flow, busyChat,
         const c = accountDedupe ? accountDedupe.jwtClaims(j.tokens && j.tokens.id_token) : {};
         const a = c['https://api.openai.com/auth'] || {};
         out.loggedIn = Boolean((j.tokens && j.tokens.access_token) || j.OPENAI_API_KEY);
-        out.email = c.email || null; out.plan = a.chatgpt_plan_type || (j.OPENAI_API_KEY ? 'API Key' : null);
+        out.email = c.email || null; out.plan = planName(a.chatgpt_plan_type) || (j.OPENAI_API_KEY ? 'API Key' : null);
       } catch { /* 没登录 */ }
     } else {
       if (importDefault && fileProfiles && slot === 'default') platform.importAgyDefault(HOME, CONF_DIR);
       if (unavailable(tool, slot)) return { ...out, issue: platform.agyUnsupported };
       try {
         const j = JSON.parse(await fsp.readFile(agyLoginFile(slot), 'utf8'));
+        out.email = (typeof j.id_token_email === 'string' && j.id_token_email) || null; // 登录文件里自带，和 Codex 一样只进账号列表
         if (fileProfiles) out.loggedIn = Boolean(j.token?.access_token || j.token?.refresh_token);
-        else { out.loggedIn = Boolean(j.token); out.email = j.id_token_email || null; out.plan = j.auth_method || null; }
+        else { out.loggedIn = Boolean(j.token); out.plan = j.auth_method || null; }
       } catch { /* 没登录 */ }
       if (slot === 'default') out.dir = '~（真实主目录）';
     }
@@ -351,8 +363,8 @@ function ai({ HOME, CONF_DIR, NAME_RE, listSlotNames, slotPaths, flow, busyChat,
           out = {
             at: now,
             data: {
-              five_hour: win(rl.primary), weekly: win(rl.secondary),
-              plan: rl.planType || acc.planType || null, email: acc.email || null,
+              ...codexWindows(win(rl.primary), win(rl.secondary)),
+              plan: planName(rl.planType || acc.planType), email: acc.email || null,
               credits: rl.credits || null, reached: rl.rateLimitReachedType || null,
             },
           };

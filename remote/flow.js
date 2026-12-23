@@ -7575,7 +7575,9 @@ const procCpu = require('./proc-cpu.js');
           const list = b.tool === 'claude' ? await listClaude() : (await getAi().list(b.tool)).accounts;
           if (!list.some(a => a.slot === b.slot)) throw Error('账号不存在');
           // 反重力的 5 小时窗口取各家里最紧的那个（agy usage）；窗口没开始计或查不到就按 5 小时
-          const reset = (await accounts.windows({ executor: b.tool }, b.slot).catch(() => ({}))).five?.reset;
+          // 只有周窗口的号（Codex Pro 档）用完就是周额度用完，冷却到周重置
+          const w = await accounts.windows({ executor: b.tool }, b.slot).catch(() => ({}));
+          const reset = (w.five || w.week)?.reset;
           const until = reset > Date.now() ? reset : Date.now() + 5 * 3600e3;
           await coolSet(b.tool + ':' + b.slot, until, '窗口标记额度用完');
           return [200, { until }];

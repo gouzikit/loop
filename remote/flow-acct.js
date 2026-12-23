@@ -7,7 +7,8 @@ const keys = ['five', 'week'];
 const floor = { five: 5, week: 10 };
 function rank(rows, { cost, current, now, wait = false }) {
   const ranked = rows.map((r) => {
-    let retry = 0, spare = 100, weekly = 0, short = 0;
+    // 只有周窗口的号（Codex Pro 档没有 5 小时限额）：5 小时项按「没开窗、全满」算，免得比有 5 小时限额的号还吃亏
+    let retry = 0, spare = 100, weekly = 0, short = r.week && !r.five ? 25 : 0;
     const why = r.quotaUnknown && !r.disabled ? [r.bad ? '登录已过期，额度查不到' : '额度查不到，按默认估算'] : [];
     for (const k of keys) {
       const win = r[k]; if (!win) continue;

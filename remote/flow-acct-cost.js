@@ -22,7 +22,7 @@ function windowOf(w, hours) {
 function quotaWindows(data = {}) {
   let five = data.five_hour, week = data.weekly || data.seven_day;
   if (data.reached && ![five, week].some(w => w?.percent >= 100)) {
-    if (/week|secondary/i.test(data.reached)) week = { ...week, percent: 100 };
+    if (/week|secondary/i.test(data.reached) || (!five && week)) week = { ...week, percent: 100 };
     else five = { ...five, percent: 100 };
   }
   return { five: windowOf(five, 5), week: windowOf(week, 168) };
