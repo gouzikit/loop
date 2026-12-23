@@ -11,7 +11,7 @@ const { parseLine, answer } = require('../remote/node-output.js');
 const actMod = require('../remote/exec-act.js');
 const { claudeSettings } = require('./node-claude-permission.js');
 const { cleanEnv, hasSlotProxy, executorProxy, boxUpstream, proxyEnv, proxyName } = require('./node-config.js');
-const { openExit, openOrBlock, cliUrl } = require('./exit-bridge.js');
+const { openExit, openOrBlock, cliUrl, attachChild } = require('./exit-bridge.js');
 const { assertProxyReady, assertNoSettingsProxy } = require('./slot-proxy.js');
 
 async function run(bin, args, opts = {}, { boxCommand, limits = platform, launch = spawnRun } = {}) {
@@ -30,10 +30,10 @@ async function run(bin, args, opts = {}, { boxCommand, limits = platform, launch
     if (/\.[cm]?js$/i.test(bin)) { args = [bin, ...args]; bin = process.execPath; }
     if (box.sensitive && [bin, ...args].some(box.sensitive)) throw Error('本机拒绝：命令行含当单凭据');
     const command = boxCommand || require('./linux-box.js').command;
-    const [cmd, a, close] = await command(box, bin, args, { cwd: opts.cwd, verify: box.verify === true });
+    const [cmd, a, close, bridge] = await command(box, bin, args, { cwd: opts.cwd, verify: box.verify === true });
     try {
       const [wrapper, argv] = limits.limitCommand(cmd, a, box.resourceLimits);
-      const result = await launch(wrapper, argv, { ...opts, box: undefined, cwd: '/', env: cleanEnv() });
+      const result = await launch(wrapper, argv, { ...opts, box: undefined, cwd: '/', env: cleanEnv(), bridge });
       const reason = limits.limitFailure(result.code, result.stderr.toString());
       if (reason) throw Object.assign(Error(reason), { nodeLimit: true });
       return result;
@@ -41,7 +41,7 @@ async function run(bin, args, opts = {}, { boxCommand, limits = platform, launch
     finally { await close(); }
   })();
 }
-function spawnRun(bin, args, { cwd, env = cleanEnv(), signal, awake, timeout = 30000, input, line, onText, onSpawn, lowerPriority, activity, drainLines = false, rawCmd = false, box, jobHelper = false, truncate = false, limit = 32 << 20 } = {}) {
+function spawnRun(bin, args, { cwd, bridge, env = cleanEnv(), signal, awake, timeout = 30000, input, line, onText, onSpawn, lowerPriority, activity, drainLines = false, rawCmd = false, box, jobHelper = false, truncate = false, limit = 32 << 20 } = {}) {
   return new Promise((resolve, reject) => {
     if (signal?.aborted) return reject(Error('已取消'));
     // npm 安装的 CLI 也可直接选择其 JS 入口，不经 cmd 转义提示词。
@@ -57,6 +57,8 @@ function spawnRun(bin, args, { cwd, env = cleanEnv(), signal, awake, timeout = 3
     }
     const p = spawn(bin, args, { cwd, env, windowsHide: true, detached: platform.processGroup, windowsVerbatimArguments: rawCmd,
       stdio: ['pipe','pipe','pipe'] });
+    bridge?.attachChild(p);
+    attachChild(p, env.HTTPS_PROXY || env.https_proxy || env.HTTP_PROXY || env.http_proxy || env.ALL_PROXY || env.all_proxy);
     if (lowerPriority && p.pid) {
       try { os.setPriority(p.pid, os.constants.priority.PRIORITY_BELOW_NORMAL); } catch { /* 程序已退出或系统不支持。 */ }
     }
@@ -348,7 +350,11 @@ async function execute({ spec, project, cwd, dir, config, prompt, state, emit, s
     }
     if (box) box = { ...box, includeProxy: true };
     for (const k of Object.keys(env)) if (proxyName.test(k)) delete env[k];
-    Object.assign(env, proxyEnv(await cliUrl(executorProxy(config, spec.executor, spec.accountSlot)), proxySource, gateway));
+    const upstream = boxUpstream(config, spec.executor, spec.accountSlot);
+    if (!upstream && require('./node-config.js').explicitDirect(config, spec.executor, spec.accountSlot)) {
+      require('../remote/security-egress.js').auditDirect(dir, spec.executor, spec.accountSlot);
+    }
+    Object.assign(env, proxyEnv(await cliUrl(upstream), proxySource, gateway));
   }
   let lastSign = now(), pid = 0, cpuPrev = null, busy = null, sampling = false, progress = null;
   const touch = () => { lastSign = now(); cpuPrev = null; busy = null; activity?.(); };

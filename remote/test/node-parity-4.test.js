@@ -24,10 +24,10 @@ test('A1 代理只下发给选定执行者，在回环绕过代理，设置只�
   }
   for (const opts of runs) {
     const env = opts.box ? require('../../local/win-box/account.js').boxEnv(opts.env, opts.box.includeProxy) : opts.env;
-    assert.match(env.HTTPS_PROXY, /^http:\/\/127\.0\.0\.1:\d+$/, '执行者拿到的是本机转接地址');
+    assert.match(env.HTTPS_PROXY, /^http:\/\/bridge:[0-9a-f]{64}@127\.0\.0\.1:\d+$/, '执行者拿到的是本机转接地址');
     assert.ok(!JSON.stringify(env).includes('peer-value'), '代理密码不进执行者的环境变量');
     assert.match(env.NO_PROXY, /127\.0\.0\.1/);
-    assert.match(env.NO_PROXY, /example\.invalid/);
+    assert.doesNotMatch(env.NO_PROXY, /example\.invalid/, '上游模式禁止继承业务域名例外');
     assert.ok(!JSON.stringify(opts.box || {}).includes('peer-value'));
   }
   assert.deepEqual(require('../../local/win-box/account.js').boxEnv({ HTTPS_PROXY: url }, false), {});

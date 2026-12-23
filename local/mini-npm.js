@@ -18,8 +18,25 @@ function findPackage(from) {
   }
 }
 
-// 参数照 npm 的规矩拼到脚本后面：含空格或引号的加双引号
-const quote = (a) => /^[\w@%+=:,./\\-]+$/.test(a) ? a : '"' + String(a).replace(/"/g, '\\"') + '"';
+// package.json 脚本走系统解释器。追加参数作为数据传递，不允许二次展开。
+function quote(arg, platform) {
+  const value = String(arg);
+  if (platform !== 'win32') return "'" + value.replaceAll("'", "'\\''") + "'";
+  if (/["%!\r\n\0]/.test(value)) throw Error('参数包含 cmd 无法安全传递的字符');
+  return '"' + value.replace(/(\\+)$/, '$1$1') + '"';
+}
+
+function spawnScript(line, options, platform = process.platform) {
+  if (platform === 'win32') {
+    return options.spawn(process.env.ComSpec || process.env.COMSPEC || 'cmd.exe', ['/d', '/v:off', '/s', '/c', '"' + line + '"'], {
+      ...options,
+      spawn: undefined,
+      shell: false,
+      windowsVerbatimArguments: true,
+    });
+  }
+  return options.spawn('/bin/sh', ['-c', line], { ...options, spawn: undefined, shell: false });
+}
 
 // npm 的命令行 → { name, args } | { list } | { version } | { unsupported }
 function parse(argv) {
@@ -46,7 +63,7 @@ function binDirs(pkgDir) {
   }
 }
 
-function main(argv = process.argv.slice(2), { cwd = process.cwd(), env = process.env, out = process.stdout, err = process.stderr, spawn = spawnSync } = {}) {
+function main(argv = process.argv.slice(2), { cwd = process.cwd(), env = process.env, out = process.stdout, err = process.stderr, spawn = spawnSync, platform = process.platform } = {}) {
   const p = parse(argv);
   if (p.version) { out.write(VERSION + '\n'); return 0; }
   if (p.help) { out.write('回环自带的简易 npm：npm test | npm start | npm run <脚本> [-- 参数]\n'); return 0; }
@@ -71,10 +88,13 @@ function main(argv = process.argv.slice(2), { cwd = process.cwd(), env = process
   for (const step of [`pre${p.name}`, p.name, `post${p.name}`]) {
     const script = scripts[step];
     if (typeof script !== 'string') continue;
-    const line = step === p.name && p.args.length ? `${script} ${p.args.map(quote).join(' ')}` : script;
-    err.write(`\n> ${json.name || path.basename(pkg.dir)} ${step}\n> ${line}\n\n`);
+    let line = script;
+    try {
+      if (step === p.name && p.args.length) line += ' ' + p.args.map(a => quote(a, platform)).join(' ');
+    } catch (e) { err.write(e.message + '\n'); return 1; }
+    err.write('\n> ' + step + '\n\n');
     // npm 本来就用系统 shell 跑 scripts（Windows 是 cmd，别处是 sh）
-    const r = spawn(line, { cwd: pkg.dir, stdio: 'inherit', shell: true, env: { ...base, npm_lifecycle_event: step, npm_lifecycle_script: script }, windowsHide: true }); // guard:ok npm scripts 本身就是 shell 命令
+    const r = spawnScript(line, { cwd: pkg.dir, stdio: 'inherit', env: { ...base, npm_lifecycle_event: step, npm_lifecycle_script: script }, windowsHide: true, spawn }, platform);
     if (r.error) { err.write(`跑不起来：${r.error.message}\n`); return 1; }
     if (r.status !== 0) return r.status == null ? 1 : r.status;
   }

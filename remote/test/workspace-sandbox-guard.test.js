@@ -52,8 +52,48 @@ test('workspace guard blocks shell expansions, patterns, unknown tools and keeps
     const hook = settings.hooks.PreToolUse.find((x) => x.hooks?.[0]?.args?.includes('/usr/local/lib/claude-defender/workspace-sandbox-guard.mjs'));
     assert.deepEqual(hook.hooks[0].args, ['/usr/local/lib/claude-defender/workspace-sandbox-guard.mjs', '--hook']);
     assert.equal(hook.hooks[0].onFailure, 'block');
+    assert.equal(hook.matcher, '*');
+    assert.equal(call('ReadMcpResourceTool', {}).allow, false);
+    assert.equal(call('WebFetch', { url: 'https://metadata.google.internal/' }).allow, false);
+    assert.equal(call('WebFetch', { url: 'https://0x7f000001/' }).allow, false);
+    assert.equal(call('WebFetch', { url: 'https://api.example.org/' }).allow, true);
     assert.equal(Array.isArray(settings.hooks.PreSkillShellCommand), true);
   } finally {
     fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test('Guard preserves malformed settings and hook checks hosts without local DNS', async t => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'guard-egress-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const { installSandboxHookInSlot } = await import('../workspace-sandbox-guard.mjs');
+  const { spawnSync } = require('node:child_process');
+  const settings = path.join(dir, 'settings.json');
+  const scriptPath = require.resolve('../workspace-sandbox-guard.mjs');
+  const raw = 'private-sentinel{';
+  fs.writeFileSync(settings, raw);
+  const res = installSandboxHookInSlot(dir, { scriptPath, apply: true });
+  assert.equal(res.status, 'error');
+  assert.doesNotMatch(JSON.stringify(res), /private-sentinel/);
+  assert.equal(fs.readFileSync(settings, 'utf8'), raw);
+  const backup = fs.readdirSync(dir).filter(f => f.startsWith('settings.json.corrupt-'));
+  assert.equal(backup.length, 1);
+  assert.equal(fs.readFileSync(path.join(dir, backup[0]), 'utf8'), raw);
+  const preload = path.join(dir, 'block-dns.cjs');
+  fs.writeFileSync(preload, [
+    "const dns = require('node:dns');",
+    "for (const api of [dns, dns.promises]) for (const k of Object.keys(api)) {",
+    "  if (/^(lookup|resolve|reverse)/.test(k)) api[k] = () => process.exit(91);",
+    "}",
+    "require('node:module').syncBuiltinESMExports();",
+  ].join('\n'));
+  for (const [url, status] of [['https://api.example.org/', 0], ['https://metadata.google.internal/', 2], ['https://127.1/', 2]]) {
+    const result = spawnSync(process.execPath, ['--require', preload, scriptPath, '--hook'], {
+      input: JSON.stringify({ tool_name: 'WebFetch', tool_input: { url }, cwd: dir }),
+      env: { ...process.env, HOME: dir, USERPROFILE: dir, CLAUDE_CONFIG_DIR: dir },
+      encoding: 'utf8', windowsHide: true, timeout: 15000,
+    });
+    assert.equal(result.status, status, url);
+    if (status === 2) assert.equal(JSON.parse(result.stdout).hookSpecificOutput.permissionDecision, 'deny');
   }
 });

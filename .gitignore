@@ -1,5 +1,8 @@
 config.json
 .state/
+/.taste-skill/
+/Microsoft/
+/out/
 node_modules/
 dist/
 product/launcher/target/

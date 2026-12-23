@@ -4,6 +4,23 @@ const path = require('path');
 const fs = require('fs');
 const crypto = require('crypto');
 const sys = path.join(process.env.SystemRoot || 'C:\\Windows', 'System32');
+// 跨账号进程已退出时，kill(pid, 0) 仍可能报 EPERM。只有取得完整的进程列表才允许回收旧锁。
+function processListed(pid) {
+  try {
+    const csv = execFileSync(path.join(sys, 'tasklist.exe'), ['/FO', 'CSV', '/NH'], {
+      windowsHide: true, timeout: 3000, stdio: ['ignore', 'pipe', 'ignore'], encoding: 'utf8',
+    });
+    let foundSelf = false;
+    for (const row of csv.split(/\r?\n/)) {
+      if (!row.trim()) continue;
+      const match = /^"(?:""|[^"])*","(\d+)",/.exec(row);
+      if (!match || Number(match[1]) === pid) return true;
+      if (Number(match[1]) === process.pid) foundSelf = true;
+    }
+    return !foundSelf;
+  } catch { return true; }
+}
+
 // 128 = 进程已不存在。/T 枚举后子孙先退出会让 taskkill 报部分失败（机器忙时常见），
 // 稍等再试：第二次看到根进程已不在就算结束成功。
 function killTree(pid, kill = args => execFileSync(path.join(sys, 'taskkill.exe'), args, { windowsHide: true, stdio: 'ignore' })) {
@@ -329,7 +346,7 @@ async function killTreeVerified(pid, startId, { endedAt = Date.now(), run = requ
   return killed;
 }
 module.exports = { killOrphanTrees, processStartId, killTreeVerified, cleanAgyUpdater() { /* ACP close 已按父 PID 清扫本轮子树。 */ },
-  windows: true, antivirusHint, powerStatus, scheduleLogon, jobPower,
+  windows: true, processListed, antivirusHint, powerStatus, scheduleLogon, jobPower,
   // Windows 没有 uid / gid；控制面自己跑单的沙箱只在 Linux 上有，这里给占位值
   ownerIds: () => ({ uid: 0, gid: 0 }),
   // Windows 没有 O_NOFOLLOW 和 /proc：调用方先逐级 lstat、再比对 realpath 和文件编号。

@@ -17,6 +17,7 @@ const RELAY = path.join(__dirname, '..', 'remote', 'flow-relay.js');
 const RUNTIME = path.dirname(path.dirname(process.execPath));
 const SYSTEM = ['/usr', '/bin', '/sbin', '/lib', '/lib64'];
 const AGY_TOKEN = '.gemini/antigravity-cli/antigravity-oauth-token';
+const EGRESS_ALLOWED_HOSTS = String(process.env.VPSC_EGRESS_ALLOWED_HOSTS || '').split(',').map((v) => v.trim()).filter(Boolean);
 
 function supported(hostPlatform = process.platform) {
   return hostPlatform === 'linux' && fs.existsSync(BWRAP);
@@ -133,14 +134,16 @@ async function command(job, bin, args, { cwd, verify = false } = {}) {
   const tmp = await fsp.mkdtemp(path.join(os.tmpdir(), 'vpsc-'));
   const socket = path.join(tmp, 'e.sock');
   const proxy = job.upstream
-    ? outboundProxy(upstreamTarget, (t) => require('./slot-proxy.js').connectThroughProxy(job.upstream, t.host, t.port, 15000))
-    : outboundProxy();
-  try { await proxy.listen(socket); }
+    ? outboundProxy(upstreamTarget, (t) => require('./slot-proxy.js').connectThroughProxy(job.upstream, t.host, t.port, 15000), { requireAuth: true, allowedHosts: EGRESS_ALLOWED_HOSTS })
+    : outboundProxy(undefined, undefined, { requireAuth: true, allowedHosts: EGRESS_ALLOWED_HOSTS });
+  let bound;
+  try { bound = await proxy.listen(socket); }
   catch (e) { await fsp.rm(tmp, { recursive: true, force: true }); throw e; }
   if (job.gatewaySocket) base.push('--ro-bind', job.gatewaySocket, '/run/vpsc-gateway.sock');
-  base.push('--ro-bind', socket, '/run/vpsc-egress.sock', '--ro-bind', RELAY, '/run/vpsc-relay.js');
+  base.push('--ro-bind', socket, '/run/vpsc-egress.sock', '--ro-bind', RELAY, '/run/vpsc-relay.js',
+    '--ro-bind', bound.authFile, '/run/vpsc-egress.auth');
   const [cmd, a] = boxCommand('executor', base, inner, process.execPath, ['/run/vpsc-relay.js', program.command, ...args], job.executor);
-  return [cmd, a, async () => { await proxy.close(); await fsp.rm(tmp, { recursive: true, force: true }); }];
+  return [cmd, a, async () => { await proxy.close(); await fsp.rm(tmp, { recursive: true, force: true }); }, proxy];
 }
 
 // 执行者写回的登录文件：沙箱里的进程此时都已结束，只拒绝链接（含上级目录换成链接）、非普通文件和超大文件。
@@ -226,7 +229,7 @@ async function codeTurn({ state, owner, spec, work, refs, imgDir, bin, resourceL
       }
       mounts.push('--bind', source, path.posix.join(workerHome, part));
     }
-    const [cmd, prefix, cleanup] = await module.exports.command(job, bin.cmd, bin.args, { cwd: work });
+    const [cmd, prefix, cleanup, bridge] = await module.exports.command(job, bin.cmd, bin.args, { cwd: work });
     closeProxy = cleanup;
     const permSocket = protocol === 'claude-stream' ? path.join(jobDir, 'perm.sock') : '';
     const permFile = path.join(jobDir, 'perm.json');
@@ -255,7 +258,9 @@ async function codeTurn({ state, owner, spec, work, refs, imgDir, bin, resourceL
             '--ro-bind', path.join(__dirname, '..', 'remote', 'code-perm-mcp.js'), '/run/vpsc-code-perm.js');
         }
         const [program, argv] = limitCommand(cmd, [...flags, ...args.slice(bin.args.length)], resourceLimits);
-        return run(program, argv, { ...opts, cwd: '/', env: cleanEnv, shell: false });
+        const proc = run(program, argv, { ...opts, cwd: '/', env: cleanEnv, shell: false });
+        bridge?.attachChild(proc);
+        return proc;
       };
     }
     return { close, refDirs, imageDir, sensitive: login.sensitive, driverOptions: {
@@ -287,10 +292,12 @@ async function catalogCheck(state, spec, signal) {
         const headers=Object.entries(opts.headers).flatMap(([k,v])=>['--header',k+': '+v]);
         const args=['--silent','--show-error','--noproxy','','--proto','=https','--max-time','8','--max-filesize','524288',
           '--suppress-connect-headers','--include',...headers,'--data-binary',opts.body,'--',url];
-        const [cmd,argv,close]=await command(job,bin,args,{cwd:work});
+        const [cmd,argv,close,bridge]=await command(job,bin,args,{cwd:work});
         const [exe,flags]=limit(cmd,argv,{memoryMiB:1536,cpuSeconds:12,processes:128});
         try {
-          const {stdout}=await require('node:util').promisify(execFile)(exe,flags,{timeout:9000,signal:opts.signal,maxBuffer:600000});
+          const pending=require('node:util').promisify(execFile)(exe,flags,{timeout:9000,signal:opts.signal,maxBuffer:600000});
+          bridge.attachChild(pending.child);
+          const {stdout}=await pending;
           const split=stdout.indexOf('\r\n\r\n');
           const lines=stdout.slice(0,split).split('\r\n'),status=Number(lines.shift().split(' ')[1]);
           const responseHeaders=new Headers();

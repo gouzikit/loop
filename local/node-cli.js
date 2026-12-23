@@ -38,6 +38,7 @@ async function terminalLogin(bin, args, opts) {
   const [program, argv] = require('../remote/platform/account-cli.js').command(bin, args);
   return new Promise((resolve, reject) => {
     const proc = require('child_process').spawn(program, argv, { ...opts, stdio: 'inherit' });
+    require('./exit-bridge.js').attachChild(proc, opts.env?.HTTPS_PROXY);
     proc.once('error', () => reject(Error('无法启动执行者登录')));
     proc.once('close', code => code === 0 ? resolve() : reject(Error('官方登录未完成')));
   });

@@ -205,7 +205,7 @@ async function queryUsage(slot, generation) {
   else if (o.expiresAt && o.expiresAt < now) out = { at: now, error: 'token_expired', expiresAt: o.expiresAt };
   else {
     let slotProxy = '', bad = '';
-    try { slotProxy = require('./slot-exit.js').bound(CONF_DIR, 'claude', slot).addr; }
+    try { slotProxy = (await require('./slot-exit.js').ready(CONF_DIR, 'claude', slot, { home: HOME })).url || ''; }
     catch (e) { bad = e.message; } // 说不清该走哪个出口：不查，不退回直连
     out = bad ? { at: now, error: 'query_failed', detail: bad } : await require('./claude-quota.js')(o.accessToken, now, { configDir: slotPaths(slot).dir, ...(slotProxy && { proxy: slotProxy }) });
   }

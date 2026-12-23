@@ -294,7 +294,7 @@ module.exports = function flowChat({ HOME, CONF_DIR, NAME_RE, accounts, usage, l
       if (r && !r.slot) throw new Error(r.reason);
       const slot = r?.slot || c?.slot || requested || 'default';
       checkSlot(slot);
-      if (slotExit.bound(CONF_DIR, 'claude', slot).addr) await exitReady({ slot, cwd }); // 放在建对话之前：被拦下时不留一条空对话
+      if (slotExit.requiredBinding(CONF_DIR, 'claude', slot).addr) await exitReady({ slot, cwd }); // 放在建对话之前：被拦下时不留一条空对话
       const old = manualFrom || (c && c.slot !== slot ? c : null);
       if (!c || old) {
         c = { id: 'c' + require('crypto').randomUUID(), title: text.split('\n')[0].slice(0, 40), cwd, slot, createdAt: Date.now(), msgs: [], n: 0, pick: model, effort: b.effort !== undefined ? effort : (old?.effort || ''), fixed: b.fixed ?? old?.fixed };
@@ -477,6 +477,7 @@ module.exports = function flowChat({ HOME, CONF_DIR, NAME_RE, accounts, usage, l
     // conhost 直接托管交互进程；参数数组交给系统，不经过 cmd 展开，监听的是整个窗口的寿命。
     const host = path.join(process.env.SystemRoot || 'C:\\Windows', 'System32', 'conhost.exe');
     const child = spawn(host, [bin, '--resume', c.sid, ...args], { cwd: c.cwd, env, detached: true, windowsHide: false, stdio: 'ignore' });
+    slotExit.attachChild(child, env.HTTPS_PROXY);
     trackTerminal(c, child);
   }
   function trackTerminal(c, child) {
@@ -534,6 +535,7 @@ module.exports = function flowChat({ HOME, CONF_DIR, NAME_RE, accounts, usage, l
     if (c.sid) args.push('--resume', c.sid);
     // Windows 没有进程组：不 detached（否则会弹控制台窗口），停的时候用 taskkill /T 连子进程一起结束
     const p = spawn(bin, args, { cwd: c.cwd, env, stdio: ['ignore', 'pipe', 'pipe'], detached: !WIN, windowsHide: true });
+    slotExit.attachChild(p, env.HTTPS_PROXY);
     procs.set(c.id, p);
     const inputs = [];
     let buf = '', err = '', gotText = false, usedTool = false, dispatched = false, tok = null, cost = 0, costReported = false, isErr = false, errText = '';

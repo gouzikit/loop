@@ -38,9 +38,10 @@ async function upstream(t) {
 // 像 CLI 那样照环境变量找代理去连一个域名，返回对方回的全部内容
 const connect = (proxy, target) => new Promise((resolve, reject) => {
   const u = new URL(proxy), s = net.connect(Number(u.port), u.hostname);
+  const auth = u.username ? `Proxy-Authorization: Basic ${Buffer.from(`${u.username}:${u.password}`).toString('base64')}\r\n` : '';
   let text = '';
   const done = () => { s.destroy(); resolve(text); };
-  s.on('connect', () => s.write(`CONNECT ${target} HTTP/1.1\r\nHost: x\r\n\r\n`));
+  s.on('connect', () => s.write(`CONNECT ${target} HTTP/1.1\r\nHost: x\r\n${auth}\r\n`));
   s.on('data', d => { if (!text) s.write('hello'); text += d; if (/ (?:403|502) |via /.test(text)) done(); });
   s.on('close', done); s.on('error', reject);
 });
@@ -64,7 +65,7 @@ test('socks5h 账密上游变成本机 HTTP 代理：环境里没有账密，继
   const exit = await openExit(config('claude', { 2: up.url }), 'claude', '2');
   t.after(exit.close);
   const env = exit.env({ PATH: 'p', https_proxy: 'http://old', NO_PROXY: 'api.anthropic.com', DISABLE_TELEMETRY: '0' });
-  assert.match(exit.url, /^http:\/\/127\.0\.0\.1:\d+$/);
+  assert.match(exit.url, /^http:\/\/bridge:[0-9a-f]{64}@127\.0\.0\.1:\d+$/);
   for (const k of ['HTTP_PROXY', 'HTTPS_PROXY', 'ALL_PROXY', 'http_proxy', 'https_proxy', 'all_proxy']) assert.equal(env[k], exit.url);
   assert.equal(env.NO_PROXY, 'localhost,127.0.0.1,::1');
   assert.deepEqual([env.PATH, env.DISABLE_TELEMETRY, env.DISABLE_ERROR_REPORTING, env.DISABLE_BUG_COMMAND], ['p', '1', '1', '1']);
@@ -146,7 +147,7 @@ test('Codex 额度：app-server 拿到的是本机临时代理；没配出口就
   const rows = await query(config('codex', { default: up.url }));
   assert.deepEqual(rows.map(r => r.slot), ['default']);
   assert.equal(envs.length, 1);
-  assert.match(envs[0].HTTPS_PROXY, /^http:\/\/127\.0\.0\.1:\d+$/);
+  assert.match(envs[0].HTTPS_PROXY, /^http:\/\/bridge:[0-9a-f]{64}@127\.0\.0\.1:\d+$/);
   assert.equal(envs[0].CODEX_HOME, path.join(home, '.codex'));
   assert.doesNotMatch(JSON.stringify(envs[0]), new RegExp(PASS));
 });
@@ -156,7 +157,7 @@ test('执行机终端登录：写进会话读的账号目录，先报出口 IP�
   t.mock.method(os, 'homedir', () => home);
   const cfg = config('claude', { 2: up.url }), out = [], runs = [];
   const launch = async (bin, args, opts) => { runs.push({ args, env: opts.env }); };
-  const go = (slot, r, c = cfg) => slotLogin(dir, c, 'claude', slot, s => out.push(s), { launch, probeExit: async url => { assert.match(url, /^http:\/\/127\.0\.0\.1:/); return r; } });
+  const go = (slot, r, c = cfg) => slotLogin(dir, c, 'claude', slot, s => out.push(s), { launch, probeExit: async url => { assert.match(url, /^http:\/\/bridge:[0-9a-f]{64}@127\.0\.0\.1:/); return r; } });
   await go('2', { ok: true, ip: '203.0.113.9', city: 'X', country: 'US', org: 'ISP' });
   assert.deepEqual(runs[0].args, ['auth', 'login']);
   assert.equal(runs[0].env.CLAUDE_CONFIG_DIR, path.join(home, '.claude-2'));
@@ -220,7 +221,7 @@ test('非回环版「登录 Claude」的终端带上已配置的代理；没配�
   };
   const ex = proxy => ({ executors: { claude: { bin: process.execPath, ...(proxy && { proxy }) } } });
   await login(ex(up.url));
-  assert.match(opened[0].HTTPS_PROXY, /^http:\/\/127\.0\.0\.1:\d+$/, 'Claude 不认 socks，要给它本机转接');
+  assert.match(opened[0].HTTPS_PROXY, /^http:\/\/bridge:[0-9a-f]{64}@127\.0\.0\.1:\d+$/, 'Claude 不认 socks，要给它本机转接');
   assert.equal(opened[0].NO_PROXY, 'localhost,127.0.0.1,::1');
   assert.doesNotMatch(JSON.stringify(opened[0]), new RegExp(PASS));
   assert.ok(opened[0].CLAUDE_CONFIG_DIR && opened[0].CLAUDE_NODE_BIN);
@@ -230,18 +231,20 @@ test('非回环版「登录 Claude」的终端带上已配置的代理；没配�
   assert.equal(opened.length, 2);
 });
 
-test('带账密的 http 上游经 cliUrl / cliUrlNow 也走本机转接：密码不进子进程环境，无账密 http 原样返回', async () => {
+test('带或不带账密的 HTTP 上游都走认证转接，密码不进子进程环境', async () => {
   const { cliUrl, cliUrlNow } = require('../../local/exit-bridge.js');
   const plain = 'http://127.0.0.1:7898';
-  assert.equal(await cliUrl(plain), plain);
-  assert.equal(cliUrlNow(plain), plain);
+  const url = await cliUrl(plain);
+  assert.match(url, /^http:\/\/bridge:[0-9a-f]{64}@127\.0\.0\.1:\d+$/);
+  assert.equal(cliUrlNow(plain), url);
+  assert.equal(await cliUrl(''), '');
 
   const authUp = `http://user:${PASS}@198.51.100.10:27841`;
   // 转接尚未就绪时同步取应先返回死端口（绝不回落直连，也不回传原带密地址）
   const before = cliUrlNow(authUp);
   assert.equal(before, 'http://127.0.0.1:9');
   const bridged = await cliUrl(authUp);
-  assert.match(bridged, /^http:\/\/127\.0\.0\.1:\d+$/);
+  assert.match(bridged, /^http:\/\/bridge:[0-9a-f]{64}@127\.0\.0\.1:\d+$/);
   assert.doesNotMatch(bridged, new RegExp(PASS + '|user:'));
   assert.equal(cliUrlNow(authUp), bridged);
 });

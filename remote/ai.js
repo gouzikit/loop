@@ -228,6 +228,7 @@ function ai({ HOME, CONF_DIR, NAME_RE, listSlotNames, slotPaths, flow, busyChat,
       const env = exitEnv(dropGatewayEnv({ ...process.env }, true));
       env.CODEX_HOME = home;
       const p = spawnFn(exe, args, { stdio: ['pipe', 'pipe', 'ignore'], env, windowsHide: true }); // 回环在 Windows 上查额度时不弹控制台窗口
+      slotExit.attachChild(p, env.HTTPS_PROXY);
       const got = {}; let buf = '';
       // Windows 上经 codex.cmd 起时 p 是 cmd.exe，只杀它会把 app-server 留成残留进程：整树结束
       const done = (err) => { clearTimeout(timer); try { if (platform.processGroup === false && p.pid) platform.killTree(p.pid); else p.kill(); } catch { /* 已退出 */ } resolve(err ? { error: err } : got); };
@@ -268,6 +269,7 @@ function ai({ HOME, CONF_DIR, NAME_RE, listSlotNames, slotPaths, flow, busyChat,
       const timer = setTimeout(() => done('timeout'), loop ? 60e3 : 30e3);
       try { p = spawn(exe, args, { cwd: require('os').tmpdir(), stdio: ['ignore', 'pipe', 'ignore'], env, windowsHide: true }); }
       catch (e) { return done(String(e.message || e)); }
+      slotExit.attachChild(p, env.HTTPS_PROXY);
       p.on('error', (e) => done(String(e.message || e)));
       p.stdout.on('data', (d) => { out += d; if (out.length > 256e3) done('输出太长'); });
       p.on('close', () => done(null));
@@ -284,7 +286,12 @@ function ai({ HOME, CONF_DIR, NAME_RE, listSlotNames, slotPaths, flow, busyChat,
     try {
       const [command, args] = platform.accountCommand(bin, capsOf('agy').acp.command), cwd = require('os').tmpdir();
       const env = exit.env(agyEnv({ ...process.env }, homeOf('agy', slot), { windows: !!platform.windows }));
-      client = require('./acp-client.js').open({ command, args, cwd, env, spawn: spawnFn, timeout: 45e3, grace: 50 });
+      const spawnWithExit = (...argv) => {
+        const child = spawnFn(...argv);
+        slotExit.attachChild(child, env.HTTPS_PROXY);
+        return child;
+      };
+      client = require('./acp-client.js').open({ command, args, cwd, env, spawn: spawnWithExit, timeout: 45e3, grace: 50 });
       await client.initialize();
       const name = (await client.newSession({ cwd, mcpServers: [] }))?._meta?.antigravity?.tier?.name;
       if (typeof name !== 'string' || !name.trim()) throw Error('反重力没有报套餐名');

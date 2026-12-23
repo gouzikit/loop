@@ -142,6 +142,10 @@
     const k = tool + ':' + slot;
     if (A.ipBusy.has(k) || A.ipBusy.has(tool)) return '<span class="lp-pill">测 IP…</span>';
     const p = A.ipProbe[k], lbl = slotProxyLabel(tool, slot);
+    if (!lbl && !defaultProxyLabel(tool) && !A.nodeCfg?.requireSlotProxy &&
+      (p?.security?.mode === 'direct' || (!p && A.nodeCfg?.executors?.[tool]?.slotModes?.[slot] === 'direct'))) {
+      return '<span class="lp-pill warn" title="已允许使用本机网络，未验证独立代理出口">本机网络</span>';
+    }
     if (p) {
       if (p.ok && p.duplicateWith?.length) {
         return `<span class="lp-pill bad" title="${esc(`与账号 ${p.duplicateWith.join('、')} 出口 IP 相同（${p.ip}），存在串号风险`)}">⚠ 共用 IP · ${esc(p.ip)}</span>`;

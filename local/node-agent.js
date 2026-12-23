@@ -30,7 +30,11 @@ const MAP_EVERY = 10 * 60e3; // 大文件夹的项目地图十分钟增量刷新
 const nextDelay = delay => Math.min(30000, delay * 2);
 function alive(pid) {
   if (!Number.isSafeInteger(pid) || pid < 1) return false;
-  try { process.kill(pid, 0); return true; } catch (e) { return e.code === 'EPERM'; }
+  try { process.kill(pid, 0); return true; }
+  catch (e) {
+    if (e.code !== 'EPERM') return false;
+    return !platform.windows || platform.processListed(pid);
+  }
 }
 function pidOf(dir) { return readJson(path.join(dir, 'node.lock'), null)?.pid; }
 function lock(dir) {

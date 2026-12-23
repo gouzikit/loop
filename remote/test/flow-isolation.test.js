@@ -41,6 +41,7 @@ test -z "\${SSH_AUTH_SOCK:-}\${VPSC_TEST_SECRET:-}"
 test "$(readlink /proc/self/ns/net)" != '${netns}'
 test ! -e /run/user/$(id -u)/bus
 test ! -S /run/vpsc-egress.sock
+test ! -e /run/vpsc-egress.auth
 test -z "\${HTTPS_PROXY:-}"
 echo work-only > check-output
 test "$(cat ../node_modules/dep)" = 'original dependency'
@@ -64,14 +65,21 @@ test -S /run/vpsc-egress.sock
 test "$HTTPS_PROXY" = "$https_proxy"
 test "$HTTP_PROXY" = "$ALL_PROXY"
 test "$NO_PROXY" = "localhost,127.0.0.1,::1"
-case "$HTTPS_PROXY" in http://127.0.0.1:*) ;; *) exit 13 ;; esac
 # 真实回环转发器 → 挂入的 socket → 沙箱外代理。不需要 DNS 或任何公网流量。
 /usr/bin/python3 - <<'CHECK'
-import os, socket, urllib.parse
+import base64, os, re, socket, urllib.parse
 proxy = urllib.parse.urlsplit(os.environ["HTTPS_PROXY"])
-with socket.create_connection((proxy.hostname, proxy.port), timeout=5) as client:
-    client.sendall(b"CONNECT 127.0.0.1:443 HTTP/1.1\\r\\nHost: localhost\\r\\n\\r\\n")
-    assert client.makefile("rb").readline().startswith(b"HTTP/1.1 403 ")
+assert proxy.scheme == "http" and proxy.hostname == "127.0.0.1" and proxy.port
+assert proxy.username == "bridge" and re.fullmatch("[0-9a-f]{64}", proxy.password)
+with open("/run/vpsc-egress.auth") as f:
+    assert f.read() == proxy.password
+def connect(header):
+    with socket.create_connection((proxy.hostname, proxy.port), timeout=5) as client:
+        client.sendall(b"CONNECT 127.0.0.1:443 HTTP/1.1\\r\\nHost: localhost\\r\\n" + header + b"\\r\\n")
+        return client.makefile("rb").readline().split()[1]
+assert connect(b"") == b"407"
+auth = base64.b64encode(("bridge:" + proxy.password).encode())
+assert connect(b"Proxy-Authorization: Basic " + auth + b"\\r\\n") == b"403"
 CHECK
 if [ -f readonly ]; then
   if (echo changed >> readonly) 2>/dev/null; then exit 12; fi

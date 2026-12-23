@@ -38,7 +38,7 @@ test('拒绝解析到回环和混合地址；CONNECT 只拨一次解析过的公
     peer.on('data', (d) => { received += d; });
     process.nextTick(() => client.emit('connect'));
     return client;
-  });
+  }, { requireAuth: false });
   t.after(() => proxy.close());
   async function handshake(target, method = 'CONNECT') {
     const client = wire.connect(proxy.server);
@@ -91,11 +91,19 @@ test('沙箱转发器：给执行者设代理环境变量，退出码原样传�
   await new Promise((resolve) => probe.close(resolve));
   const { execFile } = require('node:child_process');
   const relay = path.join(__dirname, '..', 'flow-relay.js');
-  const run = (code) => new Promise((resolve) => execFile(process.execPath, [relay, process.execPath, '-e', code], (e, out) => resolve({ code: e ? e.code : 0, out })));
+  const dir = require('node:fs').mkdtempSync(path.join(require('node:os').tmpdir(), 'relay-auth-'));
+  const file = path.join(dir, 'auth');
+  t.after(() => require('node:fs').rmSync(dir, { recursive: true, force: true }));
+  require('node:fs').writeFileSync(file, 'a'.repeat(64), { mode: 0o600 });
+  const run = (code) => new Promise((resolve) => execFile(process.execPath, [relay, process.execPath, '-e', code], {
+    env: { ...process.env, VPSC_EGRESS_AUTH_FILE: file },
+  }, (e, out) => resolve({ code: e ? e.code : 0, out })));
   const r = await run('console.log(process.env.HTTPS_PROXY + " " + process.env.no_proxy)');
   assert.equal(r.code, 0);
-  assert.match(r.out, /^http:\/\/127\.0\.0\.1:\d+ localhost,127\.0\.0\.1,::1/);
-  assert.equal((await run('process.exit(7)')).code, 7);
+  assert.match(r.out, /^http:\/\/bridge:a{64}@127\.0\.0\.1:\d+ localhost,127\.0\.0\.1,::1/);
+  assert.equal((await run('process.exit(process.env.VPSC_EGRESS_AUTH_FILE ? 8 : 7)')).code, 7);
+  require('node:fs').writeFileSync(file, '');
+  assert.equal((await run('process.exit(0)')).code, 1);
 });
 
 test('沙箱转发器保留原环境并补齐大小写代理变量', () => {

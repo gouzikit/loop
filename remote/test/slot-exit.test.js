@@ -13,6 +13,32 @@ const slotProxy = require('../../local/slot-proxy.js');
 const slotExit = require('../slot-exit.js');
 
 const NAME_RE = /^[\w-]{1,40}$/;
+const authBridge = /^http:\/\/bridge:[0-9a-f]{64}@127\.0\.0\.1:\d+$/;
+test('显式 direct 仅对指定的本机 Codex 槽位有效，记录审计，不覆盖代理策略', async t => {
+  const h = setup(t, { codex: { slotModes: { '2': 'direct' } } });
+  const cfg = nc.read(h.conf);
+  assert.equal(nc.publicConfig(cfg).executors.codex.slotModes['2'], 'direct');
+  assert.equal(nc.explicitDirect(cfg, 'codex', 'default'), false);
+  assert.equal(nc.explicitDirect(cfg, 'claude', '2'), false);
+  assert.equal(nc.explicitDirect({ ...cfg, isolation: 'bwrap' }, 'codex', '2'), false);
+  const result = await slotExit.ready(h.conf, 'codex', '2');
+  assert.equal(result.security.mode, 'direct');
+  assert.equal(result.security.allowed, true);
+  assert.equal(result.security.status, 'WARN');
+  const env = { HTTPS_PROXY: 'http://system.invalid:1234' };
+  assert.equal(slotExit.childEnv(env, h.conf, 'codex', '2'), env);
+  const audit = JSON.parse(fs.readFileSync(path.join(h.conf, 'flow', 'security-egress.jsonl'), 'utf8').trim());
+  assert.equal(audit.mode, 'direct');
+  assert.equal(audit.status, 'WARN');
+  assert.equal((await slotExit.ready(h.conf, 'codex', 'default')).security.status, 'BLOCK');
+  const mandatory = { ...cfg, requireSlotProxy: true };
+  assert.equal(nc.explicitDirect(mandatory, 'codex', '2'), false);
+  assert.throws(() => nc.boxUpstream(mandatory, 'codex', '2'), /专属代理/);
+  cfg.executors.codex.slotProxies = { '2': 'http://127.0.0.1:9' };
+  assert.equal(nc.explicitDirect(cfg, 'codex', '2'), false);
+  cfg.executors.codex.slotModes['2'] = 'wrong';
+  assert.throws(() => nc.validate(cfg, h.conf), /出口模式/);
+});
 function setup(t, executors = {}) {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'slot-exit-'));
   t.after(() => fs.rmSync(root, { recursive: true, force: true, maxRetries: 5 }));
@@ -32,6 +58,10 @@ async function listener(t, onConn = () => {}) {
   return s.address().port;
 }
 const proxiesOf = env => Object.fromEntries(Object.entries(env || {}).filter(([k]) => /^(https?|all)_proxy$/i.test(k)));
+const proxyAuthHeader = url => {
+  const u = new URL(url);
+  return u.username ? `Proxy-Authorization: Basic ${Buffer.from(`${u.username}:${u.password}`).toString('base64')}\r\n` : '';
+};
 const fakeProc = () => { const p = new EventEmitter(); p.stdout = new EventEmitter(); p.stderr = new EventEmitter(); p.stdin = { on() {}, write() {}, end() {} }; p.kill = () => {}; p.pid = 0; setTimeout(() => p.emit('exit', 0), 30); return p; };
 
 test('node.json 读坏：取出口、写环境、预检都抛错；没有 node.json 照旧放行', async (t) => {
@@ -43,8 +73,21 @@ test('node.json 读坏：取出口、写环境、预检都抛错；没有 node.j
   assert.throws(() => slotExit.bound(h.conf, 'claude', '2'), bad);
   assert.throws(() => slotExit.childEnv({}, h.conf, 'claude', '2'), bad);
   await assert.rejects(slotExit.ready(h.conf, 'claude', '2'), e => bad.test(e.message) && e.status === 503);
+  assert.throws(() => nc.save(h.conf, nc.defaults(h.conf)), /拒绝覆盖/);
+  const backups = fs.readdirSync(h.conf).filter(name => name.startsWith('node.json.corrupt-'));
+  assert.equal(backups.length, 1);
+  assert.deepEqual(fs.readFileSync(path.join(h.conf, backups[0])), fs.readFileSync(path.join(h.conf, 'node.json')));
   fs.rmSync(path.join(h.conf, 'node.json'));
   assert.equal((await slotExit.ready(h.conf, 'claude', '2')).addr, '');
+});
+
+test('requireSlotProxy 没有该账号专属出口时拒绝回落直连', async (t) => {
+  const h = setup(t);
+  const originalRead = nc.read;
+  t.mock.method(nc, 'read', dir => ({ ...originalRead(dir), requireSlotProxy: true }));
+  const bad = /没配专属代理.*降级直连/;
+  assert.throws(() => slotExit.childEnv({}, h.conf, 'claude', '2'), bad);
+  await assert.rejects(slotExit.ready(h.conf, 'claude', '2'), e => e.status === 503 && bad.test(e.message));
 });
 
 test('账号或项目设置里写了别的代理：绑了出口的号拦下；写的就是这条、没绑出口的放行', async (t) => {
@@ -80,13 +123,13 @@ test('socks5 出口：CLI 拿到的是本机 HTTP 转接，连接真的经上游
   });
   const up = 'socks5://127.0.0.1:' + port, h = setup(t, { claude: { slotProxies: { 2: up } } });
   assert.equal(bridge.cliUrlNow('socks5://127.0.0.1:1'), 'http://127.0.0.1:9');
-  assert.equal(await bridge.cliUrl('http://a:1'), 'http://a:1');
+  assert.match(await bridge.cliUrl('http://a:1'), authBridge);
   const { url } = await slotExit.ready(h.conf, 'claude', '2', { home: h.home });
-  assert.match(url, /^http:\/\/127\.0\.0\.1:\d+$/);
+  assert.match(url, /^http:\/\/bridge:[0-9a-f]{64}@127\.0\.0\.1:\d+$/);
   assert.equal(await bridge.cliUrl(up), url, '同一条上游只开一个');
   assert.equal(slotExit.childEnv({}, h.conf, 'claude', '2').HTTPS_PROXY, url);
   const got = await new Promise((resolve, reject) => {
-    const k = net.connect(Number(new URL(url).port), '127.0.0.1', () => k.write('CONNECT api.example.com:443 HTTP/1.1\r\nHost: api.example.com:443\r\n\r\n'));
+    const k = net.connect(Number(new URL(url).port), '127.0.0.1', () => k.write(`CONNECT api.example.com:443 HTTP/1.1\r\nHost: api.example.com:443\r\n${proxyAuthHeader(url)}\r\n`));
     let text = '';
     k.on('error', reject).on('data', d => { text += d; if (/^HTTP\/1\.1 200/.test(text) && !/回:/.test(text)) k.write('hi'); if (/回:hi/.test(text)) { k.destroy(); resolve(text); } });
   });
@@ -95,6 +138,12 @@ test('socks5 出口：CLI 拿到的是本机 HTTP 转接，连接真的经上游
 });
 
 test('回环主进程查 Codex 额度：走该号出口；设置读坏时不起进程', async (t) => {
+  const attached = [];
+  const attach = slotExit.attachChild;
+  t.mock.method(slotExit, 'attachChild', (child, url) => {
+    attached.push(url);
+    return attach(child, url);
+  });
   const h = setup(t, { codex: { slotProxies: { 2: 'http://127.0.0.1:9' } } });
   const id = Buffer.from(JSON.stringify({ email: 'x@example.invalid' })).toString('base64url');
   fs.writeFileSync(path.join(h.home, '.codex-2', 'auth.json'), JSON.stringify({ tokens: { access_token: 'fake', refresh_token: 'fake', id_token: 'a.' + id + '.b' } }));
@@ -103,7 +152,8 @@ test('回环主进程查 Codex 额度：走该号出口；设置读坏时不起�
     spawn: (_b, _a, o) => { envs.push(o.env); return fakeProc(); } });
   await make().quota('codex', '2', true);
   assert.equal(envs.length, 1);
-  assert.match(envs[0].HTTPS_PROXY, /^http:\/\/127\.0\.0\.1:\d+$/);
+  assert.deepEqual(attached, [envs[0].HTTPS_PROXY]);
+  assert.match(envs[0].HTTPS_PROXY, /^http:\/\/bridge:[0-9a-f]{64}@127\.0\.0\.1:\d+$/);
   assert.equal(Object.keys(proxiesOf(envs[0])).length >= 3, true);
   h.breakConfig();
   const q = await make().quota('codex', '2', true);
@@ -135,7 +185,8 @@ test('官方登录：绑了出口的号配套开隔离窗口；旧窗口没关�
     loginConsole: async (_t, _d, _b, _s, opts) => { logins.push(opts?.proxy || ''); } });
   const login = slot => make().handle('/ai/login', 'POST', null, async () => ({ tool: 'claude', slot }));
   assert.deepEqual(await login('2'), [200, { ok: true }]);
-  assert.deepEqual([logins, windows], [['http://127.0.0.1:' + port], ['claude:2']]);
+  assert.deepEqual(windows, ['claude:2']);
+  assert.match(logins[0], authBridge);
   fail = Object.assign(Error('隔离窗口还开着，走的是旧出口'), { status: 409 });
   const again = await login('2');
   assert.equal(again[0], 409, JSON.stringify(again));
@@ -151,13 +202,23 @@ test('官方登录：绑了出口的号配套开隔离窗口；旧窗口没关�
   // 真的那个函数：走绑定的出口，Codex 直接开填设备码的页面
   const chromeExe = path.join(h.root, 'chrome.exe'), runs = [];
   fs.writeFileSync(chromeExe, '');
-  const opts = { chromeExe, launch: (_e, a) => { runs.push(a); return { unref() {} }; } };
+  const opts = { chromeExe, launch: (_e, a) => {
+    const { PassThrough } = require('node:stream');
+    const input = new PassThrough(), output = new PassThrough(), run = { args: a };
+    runs.push(run);
+    input.on('data', chunk => {
+      const msg = JSON.parse(chunk.toString().slice(0, -1));
+      if (msg.method === 'Page.navigate') run.url = msg.params.url;
+    });
+    queueMicrotask(() => output.write(JSON.stringify({ method: 'Target.attachedToTarget', params: { sessionId: 't', targetInfo: { type: 'page' } } }) + '\0'));
+    return { stdio: [null, null, null, input, output], unref() {} };
+  } };
   nc.update(h.conf, c => ({ executors: { ...c.executors, codex: { ...c.executors.codex, slotProxies: { 2: 'http://127.0.0.1:' + port } } } }));
   await slotExit.openWindow(h.conf, 'claude', '2', opts);
   await slotExit.openWindow(h.conf, 'codex', '2', opts);
   assert.equal(await slotExit.openWindow(h.conf, 'claude', '3', opts), null);
-  assert.deepEqual(runs.map(a => a.at(-1)), ['https://claude.ai', 'https://auth.openai.com/codex/device']);
-  assert.ok(runs.every(a => a.includes('--proxy-server=http://127.0.0.1:' + port)));
+  assert.deepEqual(runs.map(r => r.url), ['https://claude.ai', 'https://auth.openai.com/codex/device']);
+  assert.ok(runs.every(r => r.args.some(arg => /^--proxy-server=http:\/\/127\.0\.0\.1:\d+$/.test(arg) && !arg.endsWith(':' + port))));
 });
 
 test('官方登录：绑了出口就不让 CLI 开默认浏览器（PATH 去掉系统目录，Codex 用设备码）；没绑的不变', async () => {
@@ -210,7 +271,7 @@ test('主控对话：带上该号出口；出口断了不起进程，也不留�
   const list = await chat.handle('/flow/chat', 'GET', new URLSearchParams(), async () => ({}));
   assert.equal((list[1].chats || []).length, 0);
   assert.equal((await send('2'))[0], 200);
-  assert.equal(envs[0].HTTPS_PROXY, 'http://127.0.0.1:' + port);
+  assert.match(envs[0].HTTPS_PROXY, authBridge);
   chat.flush?.();
 });
 
@@ -281,7 +342,7 @@ test('反重力套餐名：问反重力自己，走该号出口；额度不等�
   assert.deepEqual(both.map((q) => q.data.plan), ['Google AI Pro', 'Google AI Pro']);
   assert.equal(runs.length, 1, '同时来问只开一次');
   assert.equal(runs[0].args.at(-1), 'acp');
-  assert.match(runs[0].env.HTTPS_PROXY, /^http:\/\/127\.0\.0\.1:\d+$/);
+  assert.match(runs[0].env.HTTPS_PROXY, /^http:\/\/bridge:[0-9a-f]{64}@127\.0\.0\.1:\d+$/);
   assert.deepEqual(calls, ['initialize', 'session/new'], '不发消息，不花额度');
   assert.equal((await ask(false)).data.plan, 'Google AI Pro');
   tier = null; ask = make();

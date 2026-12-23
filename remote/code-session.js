@@ -459,6 +459,10 @@ module.exports = function codeSession({
       return slotExit.childEnv(env, CONF_DIR, executor, slot); // 读不到出口设置会抛错，不退回直连
     },
     warmExit: (executor, slot) => slotExit.warm(CONF_DIR, executor, slot),
+    attachExitChild: (child, env) => slotExit.attachChild(
+      child,
+      env?.HTTPS_PROXY || env?.https_proxy || env?.HTTP_PROXY || env?.http_proxy || env?.ALL_PROXY || env?.all_proxy,
+    ),
     bins,
     cliCaps,
     platformName,
@@ -603,7 +607,16 @@ module.exports = function codeSession({
     }
   }
 
-  async function writeSessionJsonAsync(file, value) {
+  function sessionFileVersion(file) {
+    let stat;
+    try { stat = fs.lstatSync(file, { bigint: true, throwIfNoEntry: false }); }
+    catch { throw fault(503, '无法核对会话文件，已暂停写入'); }
+    if (!stat) return null;
+    if (!stat.isFile()) throw fault(503, '会话路径不是普通文件，已暂停写入');
+    return [stat.dev, stat.ino, stat.size, stat.mtimeNs, stat.ctimeNs].join('/');
+  }
+
+  async function writeSessionJsonAsync(file, value, version) {
     let text;
     try { text = JSON.stringify(value); } catch {
       throw fault(500, '会话序列化失败');
@@ -613,6 +626,8 @@ module.exports = function codeSession({
     try {
       await fsp.writeFile(tmp, text, { mode: 0o600 }); // guard:ok Code 会话单文件原子写（先写临时文件再带异步退避重试改名）
       for (let attempt = 0; ; attempt++) {
+        // 读盘合并、写临时文件或退避时，其他进程可能已经改写或损坏原文件。
+        if (sessionFileVersion(file) !== version) throw fault(503, '会话文件在保存期间已变化，拒绝覆盖，请重新读取');
         try {
           await renameFile(tmp, file);
           return true;
@@ -661,6 +676,7 @@ module.exports = function codeSession({
       }
       const { droppedTurnNums } = compactSession(s, maxTurns);
       const file = sessionFile(s.id);
+      const version = sessionFileVersion(file);
       const { exists, data: onDisk } = await readSessionStrictAsync(file, writeBackoffMs);
       if (requireLive && sessions.get(s.id) !== requireLive) {
         throw fault(404, '会话已删除', { code: 'SESSION_DELETED' });
@@ -692,7 +708,7 @@ module.exports = function codeSession({
           delete merged._pinnedDirty;
           delete merged._queueDirty;
           delete merged._queueHoldDirty;
-          await writeSessionJsonAsync(file, merged);
+          await writeSessionJsonAsync(file, merged, version);
           // merged 只供写盘。排队或改名期间，终端可能已补回对话，连本次字段也可能有更新。
           s.upd = Math.max(Number(s.upd) || 0, merged.upd);
           for (const k of ownedKeys) {
@@ -712,7 +728,7 @@ module.exports = function codeSession({
           delete clean._pinnedDirty;
           delete clean._queueDirty;
           delete clean._queueHoldDirty;
-          await writeSessionJsonAsync(file, clean);
+          await writeSessionJsonAsync(file, clean, version);
         }
       } else {
         const clean = { ...s };
@@ -720,7 +736,7 @@ module.exports = function codeSession({
         delete clean._pinnedDirty;
         delete clean._queueDirty;
         delete clean._queueHoldDirty;
-        await writeSessionJsonAsync(file, clean);
+        await writeSessionJsonAsync(file, clean, version);
       }
       for (const k of ['title', 'pinned', 'queue', 'queueHold']) {
         if (ownedSnap) {

@@ -392,15 +392,31 @@ function controller(dir, getPort, signedPost, direct, { schedule = platform.wind
       const results = {};
       await Promise.all(slots.map(async (slot) => {
         const explicit = settings.hasSlotProxy(effectiveCfg, b.executor, slot);
-        const addr = explicit || settings.executorProxy(effectiveCfg, b.executor, slot);
+        const addr = effectiveCfg.requireSlotProxy ? explicit : settings.executorProxy(effectiveCfg, b.executor, slot);
         if (!addr) {
-          results[slot] = { ok: false, unconfigured: true, explicit: false, label: '', error: '未绑定专属出口（当前走系统默认网络）' };
+          if (settings.explicitDirect(effectiveCfg, b.executor, slot)) {
+            results[slot] = { ok: false, mode: 'direct', explicit: true, label: '本机网络（已允许）', unconfigured: false };
+            return;
+          }
+          results[slot] = { ok: false, unconfigured: true, explicit: false, label: '', error: effectiveCfg.requireSlotProxy ? '缺少专属代理，已拦截' : '未绑定专属出口（当前走系统默认网络）' };
           return;
         }
         const r = await slotProxy.probeExitIp(addr);
         results[slot] = { ...r, explicit: Boolean(explicit) };
       }));
       const duplicates = slotProxy.detectExitIpConflicts(results);
+      const { egressStatus, appendSecurityAudit } = require('../remote/security-egress.js');
+      for (const [slot, result] of Object.entries(results)) {
+        const proxy = result.unconfigured ? '' : settings.executorProxy(effectiveCfg, b.executor, slot);
+        const security = egressStatus({
+          proxy, evidence: result.mode === 'direct' ? null : result, explicitDirect: result.mode === 'direct',
+          blocked: [result.duplicateWith?.length && '多个槽位共用出口', result.regionWarn].filter(Boolean),
+          warnings: [result.ipv6Warn].filter(Boolean),
+        });
+        result.security = security;
+        try { appendSecurityAudit(dir, { event: 'slot-proxy-probe', slot, tool: b.executor, proxy, ...security }); }
+        catch { /* 不把审计写入错误当作探测证据 */ }
+      }
       return { executor: b.executor, results, duplicates, ...(tierSync && { tierSync }), checkedAt: Date.now() };
     }
     if (b.action === 'slot-browser-login') {
@@ -408,7 +424,7 @@ function controller(dir, getPort, signedPost, direct, { schedule = platform.wind
       const slot = String(b.slot || 'default');
       if (!proto.safeSlot(slot)) throw Error('账号名无效');
       const hardened = hardenSlots(b.executor, [slot]);
-      const proxyUrl = settings.executorProxy(cfg, b.executor, slot);
+      const proxyUrl = settings.boxUpstream(cfg, b.executor, slot);
       return { ...await slotProxy.launchIsolatedBrowser({
         dataDir: dir,
         tool: b.executor,

@@ -364,7 +364,7 @@ async function probeExitIp(proxyUrl, { timeoutMs = 10000, fetchJson = httpsGetJs
   try {
     const j = await fetchJson(proxyUrl, 'https://ipinfo.io/json', timeoutMs);
     const ip = String(j?.ip || '').trim();
-    if (!ip) throw new Error('未返回出口 IP');
+    if (!net.isIP(ip)) throw new Error('未返回有效出口 IP');
     const country = String(j?.country || '').toUpperCase();
     const regionWarn = RESTRICTED_COUNTRIES.has(country) ? `地区 ${country} 可能受 AI 服务限制` : '';
     const isIPv6 = net.isIP(ip) === 6;
@@ -377,6 +377,7 @@ async function probeExitIp(proxyUrl, { timeoutMs = 10000, fetchJson = httpsGetJs
       city: String(j?.city || ''),
       org: String(j?.org || ''),
       latencyMs: Date.now() - started,
+      observedAt: new Date().toISOString(),
       label: info.label,
       shortLabel: info.shortLabel,
       ...(isIPv6 && { isIPv6: true, ipv6Warn }),
@@ -387,7 +388,7 @@ async function probeExitIp(proxyUrl, { timeoutMs = 10000, fetchJson = httpsGetJs
     try {
       const j2 = await fetchJson(proxyUrl, 'https://api.ipify.org?format=json', timeoutMs);
       const ip = String(j2?.ip || '').trim();
-      if (!ip) throw firstErr;
+      if (!net.isIP(ip)) throw firstErr;
       const isIPv6 = net.isIP(ip) === 6;
       const ipv6Warn = isIPv6 ? '远端出口返回了 IPv6，建议启用本地 IPv4-Only 守卫以锁定白名单 IPv4' : '';
       return {
@@ -398,6 +399,7 @@ async function probeExitIp(proxyUrl, { timeoutMs = 10000, fetchJson = httpsGetJs
         city: '',
         org: '',
         latencyMs: Date.now() - started,
+        observedAt: new Date().toISOString(),
         label: info.label,
         shortLabel: info.shortLabel,
         ...(isIPv6 && { isIPv6: true, ipv6Warn }),
@@ -614,6 +616,28 @@ function safeSegment(value, kind) {
   return s;
 }
 
+function backupCorruptBrowserJson(file, label) {
+  const backup = `${file}.corrupt-${Date.now()}-${crypto.randomBytes(4).toString('hex')}`;
+  try { fs.copyFileSync(file, backup); }
+  catch (e) { throw Error(`${label} 解析失败且无法创建损坏备份（${e.code || 'backup-failed'}），拒绝覆盖原文件`); }
+  return backup;
+}
+
+function readBrowserJsonStrict(file, label) {
+  if (!fs.existsSync(file)) return {};
+  let value;
+  try { value = JSON.parse(fs.readFileSync(file, 'utf8').replace(/^\uFEFF/, '')); }
+  catch {
+    const backup = backupCorruptBrowserJson(file, label);
+    throw Error(`${label} JSON 解析失败，已备份到 ${backup}，拒绝覆盖原文件`);
+  }
+  if (!value || typeof value !== 'object' || Array.isArray(value)) {
+    const backup = backupCorruptBrowserJson(file, label);
+    throw Error(`${label} JSON 根对象无效，已备份到 ${backup}，拒绝覆盖原文件`);
+  }
+  return value;
+}
+
 // 给账号的设置文件补上隐私开关，其余内容原样留着。
 // 文件在、但读不出来或不是一份正常的设置：抛错，一个字都不改（以前会当成空的，整份写回去，用户的钩子和权限就没了）。
 function hardenAccountSettings(configDir, executor) {
@@ -692,17 +716,17 @@ function ensureIsolatedBrowserProfile(dataDir, tool, slot) {
 
   // 1. Local State：启用 Cloudflare 安全 DoH（防系统默认/中国运营商 DNS 泄露；经代理出网，出口 IP 与 DNS 均为海外）
   const localStateFile = path.join(userDataDir, 'Local State');
-  const localState = readJson(localStateFile, {});
+  const localState = readBrowserJsonStrict(localStateFile, '隔离 Chrome Local State');
+  const prefFile = path.join(defaultDir, 'Preferences');
+  const prefs = readBrowserJsonStrict(prefFile, '隔离 Chrome Preferences');
   const nextLocalState = {
-    ...(localState && typeof localState === 'object' ? localState : {}),
+    ...localState,
     dns_over_https: { mode: 'secure', templates: DEFAULT_DOH_TEMPLATE },
   };
   if (!writeJson(localStateFile, nextLocalState)) throw Error('无法写入隔离浏览器 Local State');
 
   // 2. Default/Preferences：禁用非代理 WebRTC UDP、关闭 DNS 预取/网络预测，并将首选语言对齐海外出口
-  const prefFile = path.join(defaultDir, 'Preferences');
-  const prefs = readJson(prefFile, {});
-  const basePrefs = prefs && typeof prefs === 'object' ? prefs : {};
+  const basePrefs = prefs;
   const nextPrefs = {
     ...basePrefs,
     webrtc: {
@@ -775,14 +799,15 @@ async function launchIsolatedBrowser({ dataDir, tool, slot = 'default', proxyUrl
   if (!chrome) throw Error('未检测到 Chrome 浏览器，请先安装 Google Chrome 后再使用隔离窗口登录');
   // 窗口还开着时再起一次，Chrome 只会在原窗口里开新标签，新的出口参数不生效：出口没变就让它开，变了必须先关窗
   const userDataDir = isolatedProfileDir(dataDir, safeTool, safeSlot), exitFile = path.join(userDataDir, 'loop-exit.json');
-  // 带账密的代理经本机转接：记录里只写转接地址和指纹，不写账密
-  const via = pInfo?.hasAuth ? crypto.createHash('sha256').update(proxyUrl).digest('hex').slice(0, 16) : '';
-  let server = via ? await require('./exit-bridge.js').browserUrl(proxyUrl) : proxyUrl;
-  if (isolatedBrowserOpen(userDataDir)) {
+  // 所有已绑定的代理经本机转接。记录里只写转接地址、脱敏标签和指纹。
+  const bridge = require('./exit-bridge.js');
+  const server = proxyUrl ? await bridge.browserUrl(proxyUrl) : '';
+  const via = server !== proxyUrl ? crypto.createHash('sha256').update(proxyUrl).digest('hex').slice(0, 16) : '';
+  const alreadyOpen = isolatedBrowserOpen(userDataDir);
+  if (alreadyOpen) {
     const last = readJson(exitFile, null);
     if (via && last?.via === via) {
-      if (!(await testProxyTcp(last.proxy)).ok) throw Object.assign(Error(`账号 ${safeSlot} 的隔离窗口是回环上次运行时开的，已经连不上网。请先把那个窗口全部关掉再点。`), { status: 409 });
-      server = last.proxy;
+      if (last.proxy !== server || !(await testProxyTcp(server)).ok) throw Object.assign(Error(`账号 ${safeSlot} 的隔离窗口是回环上次运行时开的，已经连不上网。请先把那个窗口全部关掉再点。`), { status: 409 });
     } else
     if (last?.proxy !== proxyUrl) {
       throw Object.assign(Error(`账号 ${safeSlot} 的隔离窗口还开着，走的是${typeof last?.proxy !== 'string' ? '以前的出口' : last.proxy ? '旧出口 ' + (last.label || proxyLabel(last.proxy)) : '本机网络'}，跟现在绑定的不一样。请先把那个窗口全部关掉再点。`), { status: 409 });
@@ -791,6 +816,7 @@ async function launchIsolatedBrowser({ dataDir, tool, slot = 'default', proxyUrl
     ensureIsolatedBrowserProfile(dataDir, safeTool, safeSlot);
     if (!writeJson(exitFile, { proxy: server, ...(via && { via, label: pInfo.label }) })) throw Error('无法写入隔离浏览器的出口记录');
   }
+  const authenticate = via && !alreadyOpen;
   const args = [
     `--user-data-dir=${userDataDir}`,
     ...(proxyUrl ? [
@@ -800,9 +826,11 @@ async function launchIsolatedBrowser({ dataDir, tool, slot = 'default', proxyUrl
     ] : []),
     '--no-first-run',
     '--no-default-browser-check',
-    targetUrl,
+    ...(authenticate ? ['--remote-debugging-pipe', 'about:blank'] : [targetUrl]),
   ];
-  const child = launch(chrome, args, { detached: true, stdio: 'ignore' }); // guard:ok 启动独立 Chrome 图形窗口
+  const env = Object.fromEntries(Object.entries(process.env).filter(([k]) => !/^(?:(?:https?|all|no)_proxy|DEFENDER_UPSTREAM_PROXY)$/i.test(k)));
+  const child = launch(chrome, args, { detached: true, stdio: authenticate ? ['ignore', 'ignore', 'ignore', 'pipe', 'pipe'] : 'ignore', env }); // guard:ok 启动独立 Chrome 图形窗口
+  if (authenticate) bridge.attachBrowser(child, proxyUrl, targetUrl);
   child?.unref?.();
   return {
     ok: true,

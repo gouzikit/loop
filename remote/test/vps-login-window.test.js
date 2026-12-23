@@ -38,12 +38,17 @@ test('出口和执行机核对的一致才开窗口：走本机端口，每台�
   const s = setup(t);
   assert.deepEqual(await s.w.open('exec-a', 'claude', '2', IP), { ok: true });
   const [c] = s.opened, [l] = s.launched;
-  assert.deepEqual(JSON.parse(c.input), { executor: 'claude', slot: '2', sock: c.sock });
+  const { authToken, ...request } = JSON.parse(c.input);
+  assert.deepEqual(request, { executor: 'claude', slot: '2', sock: c.sock });
+  assert.ok(/^[a-f0-9]{64}$/.test(authToken));
   assert.match(c.sock, /^\/home\/worker\/\.vpsc-node\/login-[a-f0-9]{16}\.sock$/);
-  assert.equal(l.proxyUrl, 'http://127.0.0.1:' + c.port); assert.equal(s.probed, l.proxyUrl);
+  const proxy = new URL(l.proxyUrl);
+  assert.equal(proxy.origin, 'http://127.0.0.1:' + c.port);
+  assert.ok(proxy.username === 'bridge' && proxy.password === authToken && s.probed === l.proxyUrl);
   assert.equal(l.dataDir, path.join(s.dir, 'vps', 'browsers', 'exec-a'), '不能和本机同名的号共用登录资料');
   assert.equal(l.url, 'https://claude.ai');
   await s.w.open('exec-b', 'codex', 'default', IP);
+  assert.ok(JSON.parse(s.opened[1].input).authToken !== authToken);
   assert.equal(s.launched[1].url, 'https://auth.openai.com/codex/device');
   assert.equal(await s.w.open('exec-a', 'opencode', 'default', IP), null, '没有登录网页的程序不开');
   assert.equal(s.opened.length, 2);
@@ -68,6 +73,7 @@ test('断线后窗口还开着就在原端口重连；窗口关了就收线', as
   s.opened[0].p.emit('close', 255);
   s.w._t.tick(); s.w._t.tick(); await tick();
   assert.equal(s.opened.length, 2); assert.equal(s.opened[1].port, s.opened[0].port); assert.notEqual(s.opened[1].sock, s.opened[0].sock);
+  assert.ok(JSON.parse(s.opened[1].input).authToken === JSON.parse(s.opened[0].input).authToken);
   s.windowOpen = false;
   s.w._t.tick();
   assert.equal(s.opened[1].p.killed, false, '刚开的窗口给它时间起来');
@@ -82,6 +88,7 @@ test('再点一次登录：同一个出口沿用这条线；出口换了就换�
   assert.equal(s.opened.length, 1); assert.equal(s.launched.length, 2);
   s.ip = '203.0.113.10';
   await s.w.open('exec-a', 'claude', '2', '203.0.113.10');
+  assert.ok(JSON.parse(s.opened[1].input).authToken !== JSON.parse(s.opened[0].input).authToken);
   assert.equal(s.opened[0].p.killed, true); assert.notEqual(s.opened[1].port, s.opened[0].port);
 });
 
@@ -111,34 +118,43 @@ test('执行机上的转接真跑一遍：经带账密的上游转出去，不�
   const repo = path.join(__dirname, '..', '..').split(path.sep).join('/');
   const js = cp.execFileSync('bash', ['-c', 'printf %s ' + remote.LOGIN_BRIDGE.replace('runuser -u worker -- /opt/node22/bin/node -e ', '')], { encoding: 'utf8', windowsHide: true })
     .split('/opt/vps-console/').join(repo + '/').split('/home/worker/.vpsc-node').join(dir.split(path.sep).join('/'));
-  const start = async (slot, sock) => {
+  const token = require('node:crypto').randomBytes(32).toString('hex');
+  const start = async (slot, sock, authToken = token) => {
     const p = cp.spawn(process.execPath, ['-e', js], { stdio: 'pipe', windowsHide: true });
     t.after(() => p.kill());
     p.text = ''; p.stdout.on('data', (d) => { p.text += d; }); p.stderr.on('data', (d) => { p.text += d; });
     p.gone = once(p, 'close');
-    p.stdin.write(JSON.stringify({ executor: 'claude', slot, sock }) + '\n');
+    p.stdin.write(JSON.stringify({ executor: 'claude', slot, sock, authToken }) + '\n');
     for (let i = 0; i < 400 && !/VPSC_BRIDGE/.test(p.text) && p.exitCode === null; i++) await new Promise((r) => setTimeout(r, 25));
     return p;
   };
   const name = 'vpsc-login-' + process.pid;
   const sock = process.platform === 'win32' ? '\\\\.\\pipe\\' + name : path.join(dir, 'l.sock');
+  const invalid = await start('2', sock, '');
+  await invalid.gone;
+  assert.match(invalid.text, /VPSC_BRIDGE_ERR 缺少有效的会话凭据/);
   const none = await start('9', sock + 'x');
   await none.gone;
   assert.match(none.text, /VPSC_BRIDGE_ERR 这个号没配专属出口/);
   const p = await start('2', sock);
   assert.match(p.text, /VPSC_BRIDGE_UP/);
   if (process.platform !== 'win32') assert.equal(fs.statSync(sock).mode & 0o077, 0, '别的用户连不上');
-  const ask = async (target) => {
+  assert.equal(fs.existsSync(sock + '.auth'), false);
+  const ask = async (target, credential = token) => {
+    const auth = credential ? 'Proxy-Authorization: Basic ' + Buffer.from('bridge:' + credential).toString('base64') + '\r\n' : '';
     const c = net.connect(sock); let got = '';
     c.on('data', (d) => { got += d; if (/200 Conn/.test(got) && !/hello/.test(got)) c.write('hi'); if (/hello/.test(got)) c.end(); });
-    c.write(`CONNECT ${target} HTTP/1.1\r\nHost: ${target}\r\n\r\n`);
+    c.write(`CONNECT ${target} HTTP/1.1\r\nHost: ${target}\r\n${auth}\r\n`);
     await once(c, 'close');
     return got;
   };
+  assert.match(await ask('claude.ai:443', ''), /407/);
+  assert.match(await ask('claude.ai:443', 'wrong'), /407/);
   assert.match(await ask('claude.ai:443'), /200 Connection Established[\s\S]*hello/);
   assert.match(await ask('127.0.0.1:22'), /403/);
   assert.deepEqual(seen, [['claude.ai:443', 'Basic ' + Buffer.from('ua:p1').toString('base64')]]);
   assert.doesNotMatch(p.text, /ua:|p1/);
+  assert.ok(!p.text.includes(token));
   p.stdin.end();
   await p.gone;
   if (process.platform !== 'win32') assert.equal(fs.existsSync(sock), false);

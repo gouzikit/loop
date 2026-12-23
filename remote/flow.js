@@ -654,6 +654,7 @@ const procCpu = require('./proc-cpu.js');
       stdio.push(...(opts.fds || []));
       if (opts.configData) stdio.push('pipe');
       const p = spawn(cmd, args, { windowsHide: true, cwd: opts.cwd, env: opts.clean ? cleanEnv : { ...process.env, ...(opts.env || {}) }, stdio, detached: Boolean(opts.group) });
+      const detachBridge = opts.bridge?.attachChild?.(p);
       let out = '', err = '', done = false, timedOut = false, idled = false, truncated = false;
       if (opts.configData) {
         const pipe = p.stdio[stdio.length - 1];
@@ -671,7 +672,7 @@ const procCpu = require('./proc-cpu.js');
         opts.job.proc = p;
         if (opts.group && p.pid) { opts.job.pid = p.pid; opts.job.pidStart = orphan.procStart(p.pid); save(); }
       }
-      const fin = (code) => { if (done) return; done = true; clearTimeout(t); clearTimeout(idle); if (opts.job) { opts.job.proc = null; opts.job.pid = 0; opts.job.pidStart = ''; } resolve({ code, out, err, timedOut, idled, truncated }); };
+      const fin = (code) => { if (done) return; done = true; detachBridge?.(); clearTimeout(t); clearTimeout(idle); if (opts.job) { opts.job.proc = null; opts.job.pid = 0; opts.job.pidStart = ''; } resolve({ code, out, err, timedOut, idled, truncated }); };
       const t = setTimeout(() => { timedOut = true; err += '\n（超时，已结束）'; kill(p); }, opts.timeout || 60e3);
       // idleMs：连续这么久 stdout / stderr 一个字节都没有就当卡住结束（#83：执行者卡死时别把跑单位置占满一小时）。
       // 文字里带「超时」：失败分诊按网络 / 超时类处理，2 分钟后自动重试一次。
@@ -1313,13 +1314,19 @@ const procCpu = require('./proc-cpu.js');
         const files = executorFiles(j, cmd, fds);
         cmd = files.command; mounts.push(...files.mounts);
         gateway = files.gateway;
-        if (!offlineExecutors) proxy = outboundProxy();
+        if (!offlineExecutors) {
+          const { addr } = require('./slot-exit.js').requiredBinding(CONF_DIR, j.executor, accOf(j) || 'default');
+          const options = { allowedHosts: String(process.env.VPSC_EGRESS_ALLOWED_HOSTS || '').split(',').map((v) => v.trim()).filter(Boolean) };
+          proxy = addr
+            ? outboundProxy(require('./sandbox.js').upstreamTarget, t => require('../local/slot-proxy.js').connectThroughProxy(addr, t.host, t.port, 15000), options)
+            : outboundProxy(publicTarget, undefined, options);
+        }
       }
       if (proxy) {
         const socket = path.join(j.tmp, 'egress.sock');
-        await proxy.listen(socket);
+        const bound = await proxy.listen(socket);
         mounts.push('--ro-bind', socket, '/run/vpsc-egress.sock', '--ro-bind', path.join(__dirname, 'flow-relay.js'), '/run/vpsc-relay.js',
-          '--ro-bind', process.execPath, '/run/vpsc-node');
+          '--ro-bind', process.execPath, '/run/vpsc-node', '--ro-bind', bound.authFile, '/run/vpsc-egress.auth');
         if (gateway?.port) {
           free = freeProxy(gateway.port);
           const socket = path.join(j.tmp, 'freellm.sock');
@@ -1333,7 +1340,7 @@ const procCpu = require('./proc-cpu.js');
       const [program, a] = boxWork(j, proxy ? 'executor' : net, cmd, args, { mounts, ro: executor && j.mode === 'read', executing: executor, cwd: opts.boxCwd });
       const started = Date.now();
       let r;
-      try { r = await sh(program, a, { ...opts, fds, configData: gateway?.data, cwd: '/', clean: true }); }
+      try { r = await sh(program, a, { ...opts, fds, configData: gateway?.data, cwd: '/', clean: true, bridge: proxy }); }
       finally {
         if (executor && opts.job === j) {
           j.ranAt = Date.now();

@@ -2404,6 +2404,15 @@ test('落盘与重启：存盘失败不回填旧态、终态用量跨重启只�
 
 // ---------------------------------------------------------------- 15. 删除：检查中删除、带回中删除 409、删盘失败一致、自动精简跳过
 test('删除：检查中删除中止验收并记 stopped；带回中删除回 409；删盘失败内存与磁盘一致；自动精简跳过单跳', async (t) => {
+  // 进入验收前还要跑 Git。等到目标步骤真的开始，再触发并发删除。
+  const waitForStep = async (checking, ready, step) => {
+    let finished = false;
+    const done = () => { finished = true; };
+    checking.then(done, done);
+    await waitUntil(() => finished || ready(), process.platform === 'win32' ? 30000 : 10000);
+    if (finished) await checking;
+    assert.ok(!finished && ready(), `删除前未进入${step}`);
+  };
   // 15a：检查中删除 -> 中止副本里的验收进程、删副本、记 1 条 stopped 用量、不带回不派单
   {
     const gateDir = temp(t, 'solo-gate-15a-');
@@ -2428,8 +2437,9 @@ test('删除：检查中删除中止验收并记 stopped；带回中删除回 40
     fs.writeFileSync(path.join(fx.wt.cwd, 'app.js'), 'const v = 2;\n');
 
     const checking = a.f.soloTurnEnded({ sessionId: fx.sid, turn: 1, soloTurnId: fx.turnId, status: 'completed' });
-    await waitUntil(() => fs.existsSync(startedFile), 8000);
+    await waitForStep(checking, () => fs.existsSync(startedFile), '可中止的验收');
     const verifyPid = Number(fs.readFileSync(pidFile, 'utf8').trim());
+    assert.ok(Number.isSafeInteger(verifyPid) && verifyPid > 0, '验收进程 PID 无效');
 
     const [cDel] = await cs.handle('/flow/code/session', 'POST', new URLSearchParams(),
       async () => ({ action: 'delete', id: fx.sid }), 'console');
@@ -2483,7 +2493,7 @@ test('删除：检查中删除中止验收并记 stopped；带回中删除回 40
     fs.writeFileSync(path.join(fx.wt.cwd, 'app.js'), 'const v = 2;\n');
 
     const checking = b.f.soloTurnEnded({ sessionId: fx.sid, turn: 1, soloTurnId: fx.turnId, status: 'completed' });
-    await waitUntil(() => pausedBring, 5000);
+    await waitForStep(checking, () => pausedBring, '带回操作');
 
     const [cDel, bDel] = await cs.handle('/flow/code/session', 'POST', new URLSearchParams(),
       async () => ({ action: 'delete', id: fx.sid }), 'console');
@@ -2520,7 +2530,7 @@ test('删除：检查中删除中止验收并记 stopped；带回中删除回 40
     fs.writeFileSync(path.join(fx.wt.cwd, 'app.js'), 'const v = 2;\n');
 
     const checking = c.f.soloTurnEnded({ sessionId: fx.sid, turn: 1, soloTurnId: fx.turnId, status: 'completed' });
-    await waitUntil(() => fs.existsSync(startedFile), 8000);
+    await waitForStep(checking, () => fs.existsSync(startedFile), '删盘失败前的验收');
 
     const [cDel] = await cs.handle('/flow/code/session', 'POST', new URLSearchParams(),
       async () => ({ action: 'delete', id: fx.sid }), 'console');

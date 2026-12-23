@@ -25,13 +25,28 @@ function listenRelay(sock, port, ready) {
     }
     client.pipe(up).pipe(client);
   });
+  relay.maxConnections = 72;
   relay.on('error', (e) => { console.error('沙箱转发器启动失败：' + e.message); process.exit(1); });
   relay.listen(port, '127.0.0.1', () => ready(relay));
 }
 
 function runWithProxy(command, args, sock = SOCK) {
   const launch = () => listenRelay(sock, 0, (relay) => {
-    const child = spawn(command, args, { env: proxyEnv(process.env, 'http://127.0.0.1:' + relay.address().port), stdio: 'inherit' }); // guard:ok 继承调用方终端（stdio inherit）
+    let token;
+    try { token = require('fs').readFileSync(process.env.VPSC_EGRESS_AUTH_FILE || '/run/vpsc-egress.auth', 'utf8'); }
+    catch { /* 读取失败也不启动 */ }
+    if (!/^[0-9a-f]{64}$/i.test(token || '')) {
+      console.error('沙箱转发器缺少有效的本机代理认证令牌');
+      process.exit(1);
+    }
+    const proxy = 'http://bridge:' + token + '@127.0.0.1:' + relay.address().port;
+    const childEnv = proxyEnv(process.env, proxy);
+    delete childEnv.VPSC_EGRESS_AUTH_FILE;
+    delete childEnv.VPSC_EGRESS_PROXY_AUTH;
+    const child = spawn(command, args, { env: childEnv, stdio: 'inherit' }); // guard:ok 继承调用方终端（stdio inherit）
+    const stop = () => { if (child.exitCode == null && child.signalCode == null) child.kill('SIGKILL'); };
+    relay.prependOnceListener('error', stop);
+    relay.once('close', stop);
     child.once('error', (e) => { console.error(e.message); process.exit(1); });
     // 被信号结束的照样用信号结束自己，外面看到的和不经转发器时一样（超时 / 取消靠这个认）
     child.once('exit', (code, signal) => { if (signal) { relay.close(); process.kill(process.pid, signal); } else process.exit(code ?? 1); });

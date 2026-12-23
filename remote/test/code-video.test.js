@@ -11,8 +11,9 @@ const createCodeSession = require('../code-session.js');
 const hybrid = require('../../local/node-hybrid.js');
 
 function mkTemp(t) {
-  // Windows 的临时目录在 AppData（受保护位置），放用户目录下
-  const dir = fs.realpathSync(fs.mkdtempSync(path.join(process.platform === 'win32' ? os.homedir() : os.tmpdir(), 'code-video-')));
+  // 和其他外置存底用例一样，优先使用指定测试盘，避免落在 AppData 或空间不足的系统盘。
+  const base = process.env.VPSC_TEST_TMP || (process.platform === 'win32' ? os.homedir() : os.tmpdir());
+  const dir = fs.realpathSync(fs.mkdtempSync(path.join(base, 'code-video-')));
   t.after(() => fs.promises.rm(dir, { recursive: true, force: true, maxRetries: 30, retryDelay: 100 }));
   return dir;
 }
@@ -138,7 +139,8 @@ test('原片被删掉：轮后说能恢复，撤销这一轮从硬链接恢复�
 
 test('视频文件夹第一次开聊：混合存底建在外置存底（文件夹里没有 .git），原片硬链接在存底旁边，删了能恢复', async (t) => {
   const h = setup(t, { ext: true });
-  const d1 = await h.turn({ text: '看看素材' }, { video: false });
+  // 首轮也会生成成品。等异步收尾写入 outputs 和 mediaLost，再取本轮快照。
+  const d1 = await h.turn({ text: '看看素材' });
   assert.equal(fs.existsSync(path.join(h.vid, '.git')), false, '文件夹里没有 .git');
   const ids = fs.readdirSync(h.stores).filter((n) => /^[0-9a-f]{16}$/.test(n));
   assert.equal(ids.length, 1, '外置存底建好了');

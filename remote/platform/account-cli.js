@@ -74,8 +74,7 @@ function login(tool, dir, bin, win, start = spawn, opts = {}) {
   if (opts && typeof opts.proxy === 'string' && opts.proxy) {
     for (const k of Object.keys(env)) if (/^(?:http_proxy|https_proxy|all_proxy)$/i.test(k)) delete env[k];
     for (const k of ['HTTP_PROXY', 'HTTPS_PROXY', 'ALL_PROXY']) env[k] = env[k.toLowerCase()] = opts.proxy;
-    const bypass = Object.entries(env).filter(([k]) => k.toLowerCase() === 'no_proxy').flatMap(([, v]) => String(v || '').split(','));
-    env.NO_PROXY = env.no_proxy = [...new Set([...bypass, 'localhost', '127.0.0.1', '::1'].filter(Boolean))].join(',');
+    env.NO_PROXY = env.no_proxy = 'localhost,127.0.0.1,::1';
   }
   if (quiet) hideBrowser(env, win);
   const caps = capsOf(tool);
@@ -100,6 +99,7 @@ function login(tool, dir, bin, win, start = spawn, opts = {}) {
     // Windows 上不能把账号目录当工作目录：反重力登录后留下的后台更新进程会继承它，目录被锁住就删不掉号（12-05 实测）
     const cwd = win ? require('os').tmpdir() : dir;
     const child = start(exe, params, { cwd, env, windowsHide: true, stdio: 'ignore' });
+    if (opts.proxy) require('../slot-exit.js').attachChild(child, opts.proxy);
     child.once('error', () => reject(Error('无法打开本机登录窗口')));
     child.once('exit', code => code === 0 ? resolve() : reject(Error('官方 CLI 登录未完成')));
   });

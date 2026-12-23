@@ -64,6 +64,38 @@ test('改名写盘期间从节点终端补回的对话和终端关闭状态，�
   }
 });
 
+test('保存期间原会话损坏，首次替换和退避后重试都返回 503 并保留原文件', async t => {
+  let retries = 0;
+  const h = fixture(t, undefined, {
+    writeBackoffMs: [1],
+    renameFile(src, dst) {
+      if (dst.endsWith('csretryrace.json') && retries++ === 0) {
+        fs.writeFileSync(dst, '{broken-json');
+        throw Object.assign(Error('busy'), { code: 'EBUSY' });
+      }
+      fs.renameSync(src, dst);
+    },
+  });
+  fs.mkdirSync(h.sessions, { recursive: true });
+  const write = fs.promises.writeFile;
+  t.mock.method(fs.promises, 'writeFile', async (file, ...args) => {
+    await write(file, ...args);
+    if (String(file).startsWith(path.join(h.sessions, 'cswriterace.json.'))) {
+      fs.writeFileSync(path.join(h.sessions, 'cswriterace.json'), '{broken-json');
+    }
+  });
+  for (const id of ['cswriterace', 'csretryrace']) {
+    const file = path.join(h.sessions, id + '.json');
+    const s = { id, cwd: h.dir, msgs: [], turns: [] };
+    h.cs._t.sessions.set(id, s);
+    fs.writeFileSync(file, JSON.stringify(s));
+    await assert.rejects(h.cs.soloApi.save(s, null), err => err.status === 503);
+    assert.equal(fs.readFileSync(file, 'utf8'), '{broken-json');
+  }
+  assert.equal(retries, 1);
+  assert.equal(fs.readdirSync(h.sessions).some(name => name.endsWith('.tmp')), false);
+});
+
 test('局部保存保留其他窗口的磁盘字段，也不清掉内存里后改的同名字段、删除操作和待保存标记', async t => {
   const h = fixture(t), id = 'csownedsave';
   const s = { id, cwd: h.dir, title: '本次', _titleDirty: true, beforePlanMode: undefined, msgs: [], turns: [] };

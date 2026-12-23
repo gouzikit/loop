@@ -9,6 +9,7 @@ const fs = require('fs');
 const net = require('net');
 const path = require('path');
 const slotProxy = require('./slot-proxy.js');
+const { redactText } = require('../remote/security-egress.js');
 
 const UP_MS = 30000, TICK_MS = 15000, GRACE_MS = 60000;
 
@@ -41,7 +42,7 @@ function loginWindow({ dir, openBridge, launch = slotProxy.launchIsolatedBrowser
         done = true; clearTimeout(late);
         if (!e) return resolve();
         if (line.proc === p) hangUp(line);
-        reject(e);
+        reject(Error(redactText(e.message)));
       };
       const late = setTimeout(() => finish(Error('连执行机超时')), upMs);
       line.proc = p;
@@ -58,7 +59,7 @@ function loginWindow({ dir, openBridge, launch = slotProxy.launchIsolatedBrowser
         if (line.proc === p) line.proc = null;
         finish(Error(err.trim().split(/\r?\n/).filter(Boolean).pop() || '连接断了'));
       });
-      p.stdin.write(JSON.stringify({ executor: line.tool, slot: line.slot, sock }) + '\n');
+      p.stdin.write(JSON.stringify({ executor: line.tool, slot: line.slot, sock, authToken: line.authToken }) + '\n');
     });
   }
   function drop(key) {
@@ -85,13 +86,15 @@ function loginWindow({ dir, openBridge, launch = slotProxy.launchIsolatedBrowser
     if (lines.get(key)?.job) await lines.get(key).job;
     if (lines.has(key) && lines.get(key).ip !== ip) drop(key);
     let line = lines.get(key);
-    if (!line) lines.set(key, line = { name, tool, slot, ip, port: await port(), proc: null, profile: '', at: now(), job: null });
+    // 同一个窗口重连沿用原令牌。切换出口或收线后重新生成，仅通过 SSH 标准输入交给执行机。
+    if (!line) lines.set(key, line = { name, tool, slot, ip, port: await port(), authToken: crypto.randomBytes(32).toString('hex'),
+      proc: null, profile: '', at: now(), job: null });
     const job = (async () => {
       if (!line.proc) await connect(line);
-      const proxyUrl = 'http://127.0.0.1:' + line.port;
+      const proxyUrl = 'http://bridge:' + line.authToken + '@127.0.0.1:' + line.port;
       const seen = await probe(proxyUrl, { timeoutMs: 15000 });
-      if (!seen.ok) throw Error('经执行机查不到出口：' + String(seen.error || '').slice(0, 200));
-      if (seen.ip !== ip) throw Error(`出口对不上：执行机上是 ${ip}，窗口这边是 ${seen.ip}`);
+      if (!seen.ok) throw Error('经执行机查不到出口：' + redactText(seen.error).slice(0, 200));
+      if (seen.ip !== ip) throw Error('窗口和执行机的出口对不上，已停止登录');
       const r = await launch({ dataDir: path.join(root, name), tool, slot, proxyUrl, url });
       line.profile = r.userDataDir; line.at = now();
     })();

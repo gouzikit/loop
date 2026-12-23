@@ -226,11 +226,19 @@ test('真跑：执行者看得到副本和当单家目录、看不到节点状�
     const r = await run('/bin/sh', ['-c', script], { cwd: work, box: verify ? { ...job, verify: true } : job, timeout: 20000 });
     return { code: r.code, out: r.stdout.toString().trim(), err: r.stderr.toString() };
   };
-  let r = await sh('pwd; cat a.txt; cat ~/login; echo $CODEX_HOME; id -un; echo x > b.txt; test ! -e ' + JSON.stringify(path.join(state, 'node.token')) + ' && echo hidden; echo ${HTTPS_PROXY%:*}');
+  // 在沙箱内核对认证，测试输出只带无凭据的地址。
+  const proxyCheck = [
+    'grep -Eq "^[0-9a-f]{64}$" /run/vpsc-egress.auth || exit 12',
+    'addr=${HTTPS_PROXY##*@}',
+    'test "$HTTPS_PROXY" = "http://bridge:$(cat /run/vpsc-egress.auth)@$addr" || exit 13',
+    'printf "%s\\n" "$addr" | grep -Eq "^127[.]0[.]0[.]1:[1-9][0-9]*$" || exit 14',
+    'echo "http://${addr%:*}"',
+  ].join('; ');
+  let r = await sh('pwd; cat a.txt; cat ~/login; echo $CODEX_HOME; id -un; echo x > b.txt; test ! -e ' + JSON.stringify(path.join(state, 'node.token')) + ' && echo hidden; ' + proxyCheck);
   assert.equal(r.code, 0, r.err);
   assert.deepEqual(r.out.split('\n'), ['/work', 'hello', 'login-file', '/home/worker/codex', 'worker', 'hidden', 'http://127.0.0.1']);
   assert.equal(fs.readFileSync(path.join(work, 'b.txt'), 'utf8'), 'x\n');
-  r = await sh('test -e ~/login && echo seen; echo ${HTTPS_PROXY:-none}; cat a.txt', true);
+  r = await sh('test -e ~/login && echo seen; test ! -e /run/vpsc-egress.auth || exit 15; test -z "${HTTPS_PROXY:-}" || exit 16; echo none; cat a.txt', true);
   assert.equal(r.code, 0, r.err);
   assert.deepEqual(r.out.split('\n'), ['none', 'hello']);
   // 只读单的副本只读挂

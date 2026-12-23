@@ -13,7 +13,7 @@ const path = require('node:path');
 
 const configFile = require('./node-config.js');
 const { assertProxyReady, assertNoSettingsProxy } = require('./slot-proxy.js');
-const { cliUrl, cliUrlNow } = require('./exit-bridge.js');
+const { cliUrl, cliUrlNow, attachChild } = require('./exit-bridge.js');
 const { capsOf } = require('../remote/executor-caps.js');
 const platform = require('../remote/platform/index.js');
 const proto = require('../remote/node-proto.js');
@@ -122,15 +122,16 @@ function createNodeCodeSessions({
   async function prepareExit(cfg, executor, slot, cwd) {
     const own = configFile.hasSlotProxy(cfg, executor, slot);
     if (own && capsOf(executor).settingsPrivacyFile) assertNoSettingsProxy(executor, slot, own, { cwd, configDir: proto.accountHome(owner, executor, slot) });
-    const addr = configFile.executorProxy(cfg, executor, slot);
+    const addr = configFile.boxUpstream(cfg, executor, slot);
     if (addr) await cliUrl(addr);
+    else if (configFile.explicitDirect(cfg, executor, slot)) require('../remote/security-egress.js').auditDirect(dir, executor, slot);
   }
 
   function executorBaseEnv(executor, slot) {
     const cfg = getConfig?.();
     // N2 ④-2 / ②：PATH 最后接上回环自带的 node、简易 npm 和视频工具
     const base = require('./exec-tools.js').extendPath(configFile.cleanEnv(), dir, { platform: hostPlatform });
-    const proxy = configFile.proxyEnv(cliUrlNow(configFile.executorProxy(cfg, executor, slot)), process.env);
+    const proxy = configFile.proxyEnv(cliUrlNow(configFile.boxUpstream(cfg, executor, slot)), process.env);
     const privacy = capsOf(executor).privacyEnv || {};
     return { ...base, ...privacy, ...proxy };
   }
@@ -152,6 +153,10 @@ function createNodeCodeSessions({
     ...(codeAcpRetryDelay !== undefined && { acpRetryDelay: codeAcpRetryDelay }),
     ...(codeAcpTimeout !== undefined && { acpTimeout: codeAcpTimeout }),
     ...(codeAcpMaxTimeout !== undefined && { acpMaxTimeout: codeAcpMaxTimeout }),
+    attachExitChild: (child, env) => attachChild(
+      child,
+      env?.HTTPS_PROXY || env?.https_proxy || env?.HTTP_PROXY || env?.http_proxy || env?.ALL_PROXY || env?.all_proxy,
+    ),
     redact: safeRedact,
     baseEnv: executorBaseEnv,
     now,

@@ -570,6 +570,7 @@ function createCodeDriver({
   acpTimeout,
   acpMaxTimeout,
   baseEnv = null,
+  attachExitChild = null,
   warmExit = null, // 空跑探测前先把默认号出口的本地转接开好（socks5 出口才有）
   permSocket = '', // Linux 执行节点每轮独享的 Unix 套接字，不开放宿主回环网络
   now = Date.now,
@@ -579,6 +580,12 @@ function createCodeDriver({
   const resolveAccountExe = accountExecutable || ((tool, home, conf) => (
     platformName === process.platform ? platform.accountExecutable(tool, home, conf) : accountCliExecutable(tool, home, conf, WIN)
   ));
+  const spawnExecutor = (...args) => {
+    const child = spawn(args[0], args[1], { ...(args[2] || {}), windowsHide: true });
+    try { attachExitChild?.(child, args[2]?.env || {}); }
+    catch (e) { child.kill?.('SIGKILL'); throw e; }
+    return child;
+  };
 
   const probeCache = new Map();
   const acpProbeInflight = new Map();
@@ -1122,7 +1129,7 @@ function createCodeDriver({
       let p;
       try {
         const [exe, argv] = directCommand(bin, ['-p', 'hi', '--output-format', 'stream-json', '--verbose', '--no-session-persistence', '--strict-mcp-config', '--setting-sources', 'user']);
-        p = spawn(exe, argv, { cwd: dirExists(cwd) ? cwd : (dirExists(HOME) ? HOME : os.tmpdir()), env: buildExecutorEnv(executor, 'default'), shell: false, stdio: ['pipe', 'pipe', 'pipe'], detached: platform.processGroup, windowsHide: true });
+        p = spawnExecutor(exe, argv, { cwd: dirExists(cwd) ? cwd : (dirExists(HOME) ? HOME : os.tmpdir()), env: buildExecutorEnv(executor, 'default'), shell: false, stdio: ['pipe', 'pipe', 'pipe'], detached: platform.processGroup, windowsHide: true });
       } catch { return resolve(null); }
       activeProbeProcs.add(p);
       p.stdin?.on('error', () => { /* 可能立即退出 */ });
@@ -1180,7 +1187,7 @@ function createCodeDriver({
       ]);
       let p;
       try {
-        p = spawn(exe, argv, {
+        p = spawnExecutor(exe, argv, {
           cwd: dirExists(HOME) ? HOME : os.tmpdir(),
           env: buildExecutorEnv(executor, 'default'), // 读不到出口设置会抛错，按探测失败算
           shell: false,
@@ -1533,7 +1540,7 @@ function createCodeDriver({
       }
 
       const [exe, argv] = directCommand(bin, cliArgs);
-      const p = spawn(exe, argv, {
+      const p = spawnExecutor(exe, argv, {
         cwd,
         env,
         shell: false,
@@ -1931,7 +1938,7 @@ function createCodeDriver({
     return new Promise((resolve) => {
       let p;
       try {
-        p = spawn(exe, argv, {
+        p = spawnExecutor(exe, argv, {
           cwd,
           env,
           shell: false,

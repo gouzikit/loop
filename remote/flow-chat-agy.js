@@ -79,8 +79,10 @@ function master({ HOME, CONF_DIR, getCfg, local, accounts, recordChat, ledger, s
     // cmd 的 start 行：引号里 % ! ^ 仍会被展开，带这些字符的路径不拼
     if ([dir, command].some(s => /["%!^\r\n]/.test(s))) throw Error('路径里有命令行不支持的字符');
     const line = `"start "${HOST}主控" /WAIT /D "${dir}" "${command}" --conversation ${c.sid}"`;
+    const env = scrubEnv(c.slot);
     const child = spawn(process.env.ComSpec || 'cmd.exe', ['/d', '/s', '/c', line],
-      { cwd: dir, env: scrubEnv(c.slot), windowsVerbatimArguments: true, detached: true, stdio: 'ignore', windowsHide: true });
+      { cwd: dir, env, windowsVerbatimArguments: true, detached: true, stdio: 'ignore', windowsHide: true });
+    slotExit.attachChild(child, env.HTTPS_PROXY);
     child?.unref?.();
     push(c, 'sys', '已在新终端窗口里接着这个会话：那边改文件、跑命令反重力会当面问你；聊完回这里再发');
     return child;

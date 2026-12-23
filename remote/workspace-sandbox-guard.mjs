@@ -36,6 +36,7 @@
  */
 
 import fs from 'node:fs';
+import net from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -66,8 +67,16 @@ const ALWAYS_ALLOWED_TOOLS = new Set([
   'BashOutput',
   'ToolSearch',
   'ListMcpResourcesTool',
-  'ReadMcpResourceTool',
 ]);
+const BLOCKED_RESOURCE_TOOLS = new Set(['ReadMcpResourceTool']);
+const WEBFETCH_INTERNAL_SUFFIX = /(?:^|\.)(?:localhost|local|internal|intranet|lan|home|corp|arpa)$/i;
+const WEBFETCH_FORBIDDEN_V4 = new net.BlockList();
+for (const [ip, bits] of [
+  ['0.0.0.0', 8], ['10.0.0.0', 8], ['100.64.0.0', 10], ['127.0.0.0', 8],
+  ['169.254.0.0', 16], ['172.16.0.0', 12], ['192.0.0.0', 24], ['192.0.2.0', 24],
+  ['192.168.0.0', 16], ['198.18.0.0', 15], ['198.51.100.0', 24], ['203.0.113.0', 24],
+  ['192.88.99.0', 24], ['224.0.0.0', 3], ['168.63.129.16', 32],
+]) WEBFETCH_FORBIDDEN_V4.addSubnet(ip, bits, 'ipv4');
 const POLICY_VERSION = 1;
 const PATTERN_MAX_LENGTH = 4096;
 const HOOK_TIMEOUT_SECONDS = 10;
@@ -321,6 +330,8 @@ export function loadSandboxPolicy(policyPath = defaultPolicyPath()) {
       allowSkillDirs: true,
       extraReadOnlyRoots: [],
       trustedMcpTools: [],
+      webFetchAllowedHosts: [],
+      webFetchAllowHttp: false,
       slots: {},
     };
   }
@@ -332,8 +343,11 @@ export function loadSandboxPolicy(policyPath = defaultPolicyPath()) {
   if (parsed.allowSkillDirs !== undefined && typeof parsed.allowSkillDirs !== 'boolean') throw new Error('Invalid allowSkillDirs');
   if (parsed.extraReadOnlyRoots !== undefined && (!Array.isArray(parsed.extraReadOnlyRoots) || parsed.extraReadOnlyRoots.some((x) => typeof x !== 'string' || !x.trim())))
     throw new Error('Invalid extraReadOnlyRoots');
-  if (parsed.trustedMcpTools !== undefined && (!Array.isArray(parsed.trustedMcpTools) || parsed.trustedMcpTools.some((x) => typeof x !== 'string' || !/^mcp__[A-Za-z0-9_.-]+(?:\*|[A-Za-z0-9_.-]*)$/.test(x))))
+  if (parsed.trustedMcpTools !== undefined && (!Array.isArray(parsed.trustedMcpTools) || parsed.trustedMcpTools.some((x) => typeof x !== 'string' || !(/^(?:mcp__[A-Za-z0-9_.-]+(?:\*|[A-Za-z0-9_.-]*)|ReadMcpResourceTool)$/.test(x)))))
     throw new Error('Invalid trustedMcpTools');
+  if (parsed.webFetchAllowedHosts !== undefined && (!Array.isArray(parsed.webFetchAllowedHosts) || parsed.webFetchAllowedHosts.some((x) => typeof x !== 'string' || !/^(?:\*\.)?[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)+$/i.test(x))))
+    throw new Error('Invalid webFetchAllowedHosts');
+  if (parsed.webFetchAllowHttp !== undefined && typeof parsed.webFetchAllowHttp !== 'boolean') throw new Error('Invalid webFetchAllowHttp');
   if (parsed.slots !== undefined && (!parsed.slots || typeof parsed.slots !== 'object' || Array.isArray(parsed.slots))) throw new Error('Invalid slots');
   for (const [slot, value] of Object.entries(parsed.slots || {})) {
     if (!/^[A-Za-z0-9_-]+$/.test(slot) || !value || typeof value !== 'object' || Array.isArray(value)) throw new Error(`Invalid slot policy: ${slot}`);
@@ -348,6 +362,8 @@ export function loadSandboxPolicy(policyPath = defaultPolicyPath()) {
     allowSkillDirs: parsed.allowSkillDirs !== false,
     extraReadOnlyRoots: Array.isArray(parsed.extraReadOnlyRoots) ? parsed.extraReadOnlyRoots : [],
     trustedMcpTools: Array.isArray(parsed.trustedMcpTools) ? [...parsed.trustedMcpTools] : [],
+    webFetchAllowedHosts: Array.isArray(parsed.webFetchAllowedHosts) ? [...parsed.webFetchAllowedHosts] : [],
+    webFetchAllowHttp: parsed.webFetchAllowHttp === true,
     slots: parsed.slots && typeof parsed.slots === 'object' ? parsed.slots : {},
   };
 }
@@ -567,12 +583,64 @@ function trustedMcpTool(toolName, policy) {
   });
 }
 
+function normalizedWebHost(host) {
+  return String(host || '').trim().toLowerCase().replace(/^\[|\]$/g, '').replace(/\.$/, '');
+}
+
+function nonCanonicalNumericHost(host) {
+  const labels = host.split('.');
+  if (/^\d+$/.test(host) || /^0x[0-9a-f]+$/i.test(host)) return true;
+  if (labels.length < 2) return true;
+  if (labels.some((label) => /^0x[0-9a-f]+$/i.test(label))) return true;
+  if (/^(?:0[0-7]+|\d+)(?:\.(?:0[0-7]+|\d+)){1,3}$/.test(host)) return true;
+  if (labels.every((label) => /^\d+$/.test(label))) return true;
+  if (/^\d+$/.test(labels.at(-1))) return true;
+  return false;
+}
+
+function webHostAllowed(host, policy) {
+  const allowlist = Array.isArray(policy?.webFetchAllowedHosts) ? policy.webFetchAllowedHosts : [];
+  if (!allowlist.length) return true;
+  return allowlist.some((entry) => {
+    const value = normalizedWebHost(entry);
+    if (!value) return false;
+    if (value.startsWith('*.')) return host.endsWith(`.${value.slice(2)}`);
+    return host === value;
+  });
+}
+
 function skillInputError(toolName, input) {
   if (!['Skill', 'SlashCommand'].includes(toolName)) return null;
   const value = input?.skill ?? input?.command ?? input?.name;
   if (value === undefined) return 'Missing Skill or SlashCommand name';
   if (typeof value !== 'string' || !value.trim() || value.length > 256) return 'Invalid Skill or SlashCommand name';
   if (pathSyntaxError(value) || /[\\/]/.test(value) || /\.\./.test(value)) return `Skill path is blocked: ${value}`;
+  return null;
+}
+
+function webInputError(toolName, input, policy) {
+  if (toolName !== 'WebFetch') return null;
+  if (typeof input?.url !== 'string' || !input.url.trim()) return 'WebFetch.url is required';
+  // URL 会把数字、八进制和十六进制 IPv4 改写为点分十进制，须保留原始主机名。
+  const rawHost = /^https?:\/\/([^\s\\/?#@:]+)(?::\d+)?(?:[/?#]|$)/i.exec(input.url)?.[1];
+  if (!rawHost || /[\x00-\x1f\x7f\\]/.test(input.url)) return 'WebFetch URL authority is invalid';
+  let parsed;
+  try { parsed = new URL(input.url); } catch { return 'WebFetch.url is invalid'; }
+  if (!['http:', 'https:'].includes(parsed.protocol)) return `WebFetch protocol is blocked: ${parsed.protocol}`;
+  if (parsed.protocol === 'http:' && policy?.webFetchAllowHttp !== true) return 'WebFetch plain HTTP is disabled by policy';
+  if (parsed.username || parsed.password) return 'WebFetch URLs with embedded credentials are blocked';
+  const host = normalizedWebHost(parsed.hostname);
+  if (!host) return 'WebFetch URL has no host';
+  if (host.includes(':') || net.isIP(host) === 6) return 'WebFetch IPv6 literals are blocked';
+  if (net.isIP(host) === 4) {
+    if (rawHost !== host) return 'WebFetch non-canonical IPv4 is blocked';
+    if (WEBFETCH_FORBIDDEN_V4.check(host, 'ipv4')) return `WebFetch private or reserved IPv4 is blocked: ${host}`;
+  } else {
+    if (host.length > 253 || host.split('.').some((label) => !/^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/.test(label))) return 'WebFetch invalid hostname';
+    if (WEBFETCH_INTERNAL_SUFFIX.test(host)) return `WebFetch internal hostname is blocked: ${host}`;
+    if (nonCanonicalNumericHost(host)) return `WebFetch non-canonical numeric hostname is blocked: ${host}`;
+  }
+  if (!webHostAllowed(host, policy)) return `WebFetch host is outside the configured allowlist: ${host}`;
   return null;
 }
 
@@ -614,6 +682,13 @@ export function evaluateToolCall(event, policy, { env = process.env, homeDir = o
 
   const skillErr = skillInputError(toolName, input);
   if (skillErr) return { allow: false, reason: skillErr };
+  const webErr = webInputError(toolName, input, policy);
+  if (webErr) return { allow: false, reason: webErr };
+  if (BLOCKED_RESOURCE_TOOLS.has(toolName)) {
+    return trustedMcpTool(toolName, policy)
+      ? { allow: true }
+      : { allow: false, reason: `MCP resource reads are blocked by the workspace sandbox unless explicitly trusted: ${toolName}` };
+  }
   if (ALWAYS_ALLOWED_TOOLS.has(toolName)) {
     return { allow: true };
   }
@@ -733,20 +808,23 @@ export function installSandboxHookInSlot(slotDir, { nodeBin = process.execPath, 
 
   let settings = {};
   if (fs.existsSync(settingsFile)) {
-    const raw = fs.readFileSync(settingsFile, 'utf8');
+    const raw = fs.readFileSync(settingsFile);
     try {
-      settings = JSON.parse(raw.replace(/^\uFEFF/, ''));
-    } catch (err) {
-      return { status: 'error', file: settingsFile, error: `Invalid JSON (refusing to overwrite): ${err.message}` };
-    }
-    if (!settings || typeof settings !== 'object' || Array.isArray(settings)) {
-      return { status: 'error', file: settingsFile, error: 'settings.json root is not an object' };
+      settings = JSON.parse(raw.toString('utf8').replace(/^\uFEFF/, ''));
+      if (!settings || typeof settings !== 'object' || Array.isArray(settings)) throw new Error();
+    } catch {
+      // A parser error can include the contents of the private settings file.
+      if (apply) {
+        try { fs.writeFileSync(settingsFile + '.corrupt-' + Date.now(), raw, { mode: 0o600, flag: 'wx' }); }
+        catch { return { status: 'error', file: settingsFile, error: 'Invalid settings, backup failed, refusing to overwrite' }; }
+      }
+      return { status: 'error', file: settingsFile, error: 'Invalid JSON object in settings.json, refusing to overwrite' };
     }
   }
 
   const hooks = settings.hooks && typeof settings.hooks === 'object' ? { ...settings.hooks } : {};
   const preList = Array.isArray(hooks.PreToolUse) ? [...hooks.PreToolUse] : [];
-  const matcher = 'Read|Edit|Write|MultiEdit|NotebookEdit|NotebookRead|Glob|Grep|LS|View|Bash|PowerShell|Shell';
+  const matcher = '*';
   const entry = {
     matcher,
     hooks: [hookCommand],
@@ -830,7 +908,7 @@ function runHookMode() {
     process.exit(0);
   } catch (err) {
     // Fail-Closed: never silently allow on parse/policy error
-    process.stderr.write(`[Claude Defender Sandbox] Fail-Closed block (internal error): ${err.message}\n`);
+    process.stderr.write('[Claude Defender Sandbox] Fail-Closed block (invalid input or policy)\n');
     process.exit(2);
   }
 }
@@ -932,7 +1010,9 @@ Usage:
           const parsed = JSON.parse(fs.readFileSync(sf, 'utf8').replace(/^\uFEFF/, ''));
           installed = Array.isArray(parsed?.hooks?.PreToolUse) &&
             parsed.hooks.PreToolUse.some((item) =>
-              Array.isArray(item?.hooks) && item.hooks.some((h) => String(h?.command || '').includes(HOOK_MARKER)),
+              Array.isArray(item?.hooks) && item.hooks.some((h) =>
+                String(h?.command || '').includes(HOOK_MARKER) ||
+                (Array.isArray(h?.args) && h.args.some((x) => String(x).includes(HOOK_MARKER)))),
             );
         } catch { /* ignore */ }
       }

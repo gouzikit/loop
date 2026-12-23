@@ -1,0 +1,100 @@
+'use strict';
+
+// Shared egress diagnostics. This module deliberately stores only masked proxy
+// labels and short reasons, so audit records cannot become a credential cache.
+const fs = require('fs');
+const path = require('path');
+const net = require('net');
+
+function maskProxy(value) {
+  const raw = String(value || '').trim();
+  if (!raw) return '';
+  try {
+    const url = new URL(raw);
+    if (!['http:', 'https:', 'socks5:', 'socks5h:'].includes(url.protocol) || !url.hostname || url.port === '0') return '<invalid-proxy>';
+    if ((url.pathname && url.pathname !== '/') || url.search || url.hash) return '<invalid-proxy>';
+    const port = url.port || (url.protocol.startsWith('socks') ? '1080' : url.protocol === 'https:' ? '443' : '80');
+    const host = net.isIP(url.hostname.replace(/^\[|\]$/g, '')) ? '<ip>' : url.hostname;
+    return `${url.protocol}//${host}:${port}`;
+  } catch {
+    return '<invalid-proxy>';
+  }
+}
+
+function redactText(value) {
+  return String(value ?? '')
+    .replace(/((?:https?|socks5h?):\/\/)[^\s/?#]*@/gi, '$1***@')
+    .replace(/((?:proxy-)?authorization\s*:\s*)[^\r\n]*/gi, '$1[redacted]')
+    .replace(/\b[0-9a-f]{64}\b/gi, '[redacted]')
+    .replace(/\b((?:api[_-]?key|token|secret|password|passwd)\s*[=:]\s*)[^\s&]+/gi, '$1[redacted]');
+}
+
+function freshEvidence(evidence, { maxAgeMs = 60_000, now = Date.now } = {}) {
+  if (!evidence || evidence.ok !== true || !net.isIP(evidence.ip) || !Number.isFinite(maxAgeMs) || maxAgeMs < 0) return false;
+  const at = Date.parse(String(evidence.observedAt || ''));
+  if (!Number.isFinite(at)) return false;
+  const current = typeof now === 'function' ? now() : Number(now);
+  if (!Number.isFinite(current)) return false;
+  const age = current - at;
+  return age >= -5_000 && age <= maxAgeMs;
+}
+
+function egressStatus({ proxy = '', explicitDirect = false, evidence = null, warnings = [], blocked = [], now = Date.now, maxAgeMs = 60_000 } = {}) {
+  if (explicitDirect === true && !proxy && !blocked.length && !evidence) {
+    return { status: 'WARN', mode: 'direct', allowed: true, reason: '已允许此账号使用本机网络，未验证代理出口' };
+  }
+  if (!String(proxy || '').trim()) return { status: 'BLOCK', reason: '未配置出口代理' };
+  if (maskProxy(proxy) === '<invalid-proxy>') return { status: 'BLOCK', reason: '出口代理格式无效' };
+  if (evidence?.ok === false) return { status: 'BLOCK', reason: '代理探测失败' };
+  if (Array.isArray(blocked) && blocked.length) return { status: 'BLOCK', reason: redactText(blocked[0]) };
+  if (!freshEvidence(evidence, { now, maxAgeMs })) return { status: 'UNKNOWN', reason: '缺少新鲜有效的出口探测证据' };
+  if (Array.isArray(warnings) && warnings.length) return { status: 'WARN', reason: redactText(warnings[0]) };
+  return { status: 'PASS', reason: '出口代理与探测证据均有效' };
+}
+
+function auditText(value) {
+  return redactText(value)
+    .replace(/[a-f\d:.]+/gi, s => s.includes(':') && net.isIPv6(s) ? '<ip>' : s)
+    .replace(/\b(?:\d{1,3}\.){3}\d{1,3}\b/g, '<ip>');
+}
+
+function safeRecord(record = {}, depth = 0) {
+  const out = {};
+  for (const [key, value] of Object.entries(record)) {
+    if (/pass|secret|token|credential|authorization|user(?:name)?|api[-_]?key|cookie|^ip$|__proto__/i.test(key)) continue;
+    if (/proxy|upstream/i.test(key)) out[key] = maskProxy(value);
+    else if (typeof value === 'string') out[key] = auditText(value).slice(0, 1000);
+    else if (Array.isArray(value)) out[key] = depth >= 4 ? '[truncated]' : value.slice(0, 32).map((item) => {
+      if (typeof item === 'string') return auditText(item).slice(0, 500);
+      if (item && typeof item === 'object') return safeRecord(item, depth + 1);
+      return item;
+    });
+    else if (value && typeof value === 'object') out[key] = depth >= 4 ? '[truncated]' : safeRecord(value, depth + 1);
+    else out[key] = value;
+  }
+  return out;
+}
+
+function appendSecurityAudit(confDir, record = {}) {
+  if (!confDir) return '';
+  const file = path.join(confDir, 'flow', 'security-egress.jsonl');
+  const safe = safeRecord({
+    ...record,
+    at: new Date().toISOString(),
+    status: ['PASS', 'WARN', 'BLOCK', 'UNKNOWN'].includes(record.status) ? record.status : 'UNKNOWN',
+  });
+  fs.mkdirSync(path.dirname(file), { recursive: true, mode: 0o700 });
+  // flow 是共享目录，不改变已有目录权限。仅收紧这份日志。
+  const fd = require('./platform/index.js').privateAppendFd(file);
+  try { fs.appendFileSync(fd, JSON.stringify(safe) + '\n', 'utf8'); }
+  finally { fs.closeSync(fd); }
+  return file;
+}
+
+function auditDirect(confDir, tool, slot) {
+  const result = egressStatus({ explicitDirect: true });
+  try { appendSecurityAudit(confDir, { event: 'node-slot-ready', tool, slot: slot || 'default', ...result }); }
+  catch { console.warn('[egress] 直连审计写入失败'); }
+}
+
+module.exports = { maskProxy, freshEvidence, egressStatus, appendSecurityAudit, auditDirect, redactText };

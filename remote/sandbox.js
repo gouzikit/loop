@@ -3,6 +3,7 @@
 const os = require('os');
 const fs = require('fs');
 const path = require('path');
+const crypto = require('crypto');
 // 代理只接受 CONNECT。一次解析并核对全部地址，拨号时直接使用同一批数字 IP。
 const net = require('net');
 const http = require('http');
@@ -40,9 +41,12 @@ async function publicTarget(authority, lookup = dns.lookup.bind(dns), interfaces
   return { host: chosen.address, port: Number(m[3]) };
 }
 
-function jobProxy(server) {
+function jobProxy(server, maxConnections = 64, connectTimeoutMs = 15000) {
   const clients = new Set();
-  server.maxConnections = 64;
+  // 给超额请求留少量连接返回 503，未发完整请求头的连接也限时。
+  server.maxConnections = maxConnections + 8;
+  server.headersTimeout = connectTimeoutMs;
+  server.setTimeout(connectTimeoutMs);
   server.on('connection', (socket) => {
     clients.add(socket);
     socket.on('error', () => socket.destroy());
@@ -53,11 +57,12 @@ function jobProxy(server) {
     listen(socket) {
       return new Promise((resolve, reject) => {
         server.once('error', reject);
-        server.listen(socket, resolve);
+        server.listen(socket, () => { server.removeListener('error', reject); resolve(); });
       });
     },
     close() {
       for (const socket of clients) socket.destroy();
+      if (!server.listening) return Promise.resolve();
       return new Promise((done) => server.close(done));
     },
   };
@@ -66,13 +71,30 @@ function jobProxy(server) {
 // 走上游住宅代理时的目标检查：域名不在本机解析，原样交给上游远端解析（防 DNS 泄露）。
 // 只认规范的 IPv4 字面地址和带点的公网域名；IPv6 一律拒（出网禁 IPv6），内网段、本机名和发信端口也拒。
 const MAIL_PORTS = new Set([25, 465, 587]);
-function upstreamTarget(authority) {
+function authorityHost(authority) {
+  const m = /^(?:\[([a-fA-F0-9:._]+)\]|([a-zA-Z0-9.-]{1,253})):\d{1,5}$/.exec(String(authority || ''));
+  return m ? (m[1] || m[2]).toLowerCase().replace(/\.$/, '') : '';
+}
+
+function allowedHost(host, allowedHosts = []) {
+  if (!Array.isArray(allowedHosts) || !allowedHosts.length) return true;
+  const value = String(host || '').toLowerCase().replace(/\.$/, '');
+  return allowedHosts.some((entry) => {
+    const rule = String(entry || '').trim().toLowerCase().replace(/\.$/, '');
+    if (!rule) return false;
+    if (rule.startsWith('*.')) return value.endsWith('.' + rule.slice(2)) && value !== rule.slice(2);
+    return value === rule;
+  });
+}
+
+function upstreamTarget(authority, { allowedHosts = [] } = {}) {
   const m = /^(?:\[([a-fA-F0-9:._]+)\]|([a-zA-Z0-9.-]{1,253})):(\d{1,5})$/.exec(authority);
   const port = m && Number(m[3]);
   if (!m || port < 1 || port > 65535) throw new Error('目标格式无效');
   if (m[1]) throw new Error('出网不走 IPv6');
   if (MAIL_PORTS.has(port)) throw new Error('不许直接发邮件');
   const host = m[2].toLowerCase().replace(/\.$/, '');
+  if (!allowedHost(host, allowedHosts)) throw new Error('目标不在生产域名白名单');
   if (net.isIPv4(host)) {
     if (forbidden.check(host, 'ipv4')) throw new Error('只允许公网目标');
     return { host, port };
@@ -86,43 +108,170 @@ function upstreamTarget(authority) {
 }
 
 // dial 返回未连上的套接字（等 connect 事件），或返回 Promise（上游代理拨号：交回时已接通，失败就拒，不回落直连）。
-function outboundProxy(resolve = publicTarget, dial = net.connect) {
+function authHeader(token) {
+  return 'Basic ' + Buffer.from(`bridge:${token}`, 'utf8').toString('base64');
+}
+
+function authMatches(value, token) {
+  if (!token || typeof value !== 'string') return false;
+  const want = Buffer.from(authHeader(token));
+  const got = Buffer.from(value.trim());
+  return want.length === got.length && crypto.timingSafeEqual(want, got);
+}
+
+function outboundProxy(resolve = publicTarget, dial = net.connect, options = {}) {
+  const requireAuth = options.requireAuth !== false;
+  const authToken = requireAuth ? String(options.authToken || crypto.randomBytes(32).toString('hex')) : '';
+  const maxConnections = Number.isInteger(Number(options.maxConnections)) && Number(options.maxConnections) > 0 ? Number(options.maxConnections) : 64;
+  const connectTimeoutMs = Number.isInteger(Number(options.connectTimeoutMs)) && Number(options.connectTimeoutMs) > 0 ? Number(options.connectTimeoutMs) : 15000;
+  const idleTimeoutMs = Number.isInteger(Number(options.idleTimeoutMs)) && Number(options.idleTimeoutMs) > 0 ? Number(options.idleTimeoutMs) : 60000;
+  const allowedHosts = Array.isArray(options.allowedHosts) ? options.allowedHosts.filter(Boolean) : [];
+  const resolveTarget = allowedHosts.length
+    ? (authority) => {
+      const host = authorityHost(authority);
+      if (!host || !allowedHost(host, allowedHosts)) throw new Error('目标不在生产域名白名单');
+      return resolve(authority);
+    }
+    : resolve;
+  const active = new Set();
+  const children = new Set();
+  let expectedClose = false, failed = false, authFile;
+  const removeAuthFile = () => {
+    if (!authFile) return;
+    try { fs.unlinkSync(authFile); } catch { /* 临时目录由调用方回收 */ }
+    authFile = undefined;
+  };
+  const killChild = (child) => {
+    if (child.exitCode != null || child.signalCode != null) return;
+    if (Number.isSafeInteger(child.pid) && child.pid > 0) {
+      // Windows 结束整棵子树。Linux 独立进程组随组长一起退出。
+      try { require('./platform/index.js').killTree(child.pid); } catch { /* 仍要结束直接子进程 */ }
+    }
+    try { child.kill?.('SIGKILL'); } catch { /* 已退出 */ }
+  };
+  const fatal = (err) => {
+    if (expectedClose || failed) return;
+    failed = true;
+    removeAuthFile();
+    void job.close();
+    for (const child of children) killChild(child);
+    children.clear();
+    try { options.onFatal?.(err instanceof Error ? err : Error(String(err || 'bridge-closed'))); } catch { /* ignore */ }
+  };
   const server = http.createServer((_req, res) => { res.writeHead(405, { connection: 'close' }); res.end(); });
+  const job = jobProxy(server, maxConnections, connectTimeoutMs);
+  server.on('error', fatal);
+  server.on('close', () => fatal(Error('egress bridge closed unexpectedly')));
   server.on('connect', async (req, client, head) => {
-    client.setTimeout(15000, () => client.destroy());
+    if (failed || expectedClose || active.size >= maxConnections) {
+      client.end('HTTP/1.1 503 Service Unavailable\r\nConnection: close\r\nRetry-After: 1\r\n\r\n');
+      return;
+    }
+    if (requireAuth && !authMatches(req.headers['proxy-authorization'], authToken)) {
+      client.end('HTTP/1.1 407 Proxy Authentication Required\r\nProxy-Authenticate: Basic realm="vps-console-loopback"\r\nConnection: close\r\n\r\n');
+      return;
+    }
+    active.add(client);
+    let up, established = false;
+    const deadline = setTimeout(() => {
+      active.delete(client);
+      if (!client.destroyed) client.end('HTTP/1.1 504 Gateway Timeout\r\nConnection: close\r\n\r\n', () => client.destroy());
+      up?.destroy?.();
+    }, connectTimeoutMs);
+    client.once('close', () => {
+      clearTimeout(deadline);
+      active.delete(client);
+      up?.destroy?.();
+    });
     let target;
-    try { target = await resolve(req.url); }
-    catch { if (!client.destroyed) client.end('HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n'); return; }
-    if (client.destroyed) return;
-    const refuse = () => { if (!client.destroyed) client.end('HTTP/1.1 502 Bad Gateway\r\nConnection: close\r\n\r\n'); };
+    try { target = await resolveTarget(req.url); }
+    catch {
+      clearTimeout(deadline);
+      active.delete(client);
+      if (!client.destroyed && !client.writableEnded) client.end('HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n');
+      return;
+    }
+    if (client.destroyed || client.writableEnded) return;
+    const refuse = () => {
+      clearTimeout(deadline);
+      active.delete(client);
+      if (!client.destroyed && !client.writableEnded) client.end('HTTP/1.1 502 Bad Gateway\r\nConnection: close\r\n\r\n');
+    };
     const open = (up) => {
-      client.setTimeout(0);
+      clearTimeout(deadline);
+      if (client.destroyed || client.writableEnded) return up.destroy();
+      established = true;
+      client.setTimeout(idleTimeoutMs, () => client.destroy());
+      up.setTimeout?.(idleTimeoutMs, () => up.destroy());
       client.write('HTTP/1.1 200 Connection Established\r\n\r\n');
       if (head.length) up.write(head);
       client.pipe(up).pipe(client);
       up.once('close', () => client.destroy());
-    };
-    let up;
-    try { up = dial(target); } catch { return refuse(); }
-    if (typeof up?.then === 'function') {
-      try { up = await up; } catch { return refuse(); }
-      if (client.destroyed) return up.destroy();
-      client.once('close', () => up.destroy());
       up.on('error', () => client.destroy());
-      return open(up);
-    }
-    client.once('close', () => up.destroy());
-    let established = false;
+    };
+    try {
+      const result = dial(target);
+      if (typeof result?.then === 'function') {
+        up = await result;
+        if (!up || typeof up.pipe !== 'function') return refuse();
+        return open(up);
+      }
+      up = result;
+      if (!up || typeof up.once !== 'function') return refuse();
+    } catch { return refuse(); }
     up.on('error', () => {
       if (established) return client.destroy();
       refuse();
     });
-    up.once('connect', () => {
-      established = true;
-      open(up);
-    });
+    up.once('connect', () => open(up));
   });
-  return jobProxy(server);
+  const originalListen = job.listen.bind(job);
+  return {
+    ...job,
+    authToken,
+    maxConnections,
+    connectTimeoutMs,
+    idleTimeoutMs,
+    attachChild(child) {
+      if (!child || typeof child.kill !== 'function') return () => {};
+      if (failed || expectedClose) { killChild(child); return () => {}; }
+      children.add(child);
+      const remove = () => children.delete(child);
+      child.once?.('exit', remove);
+      child.once?.('error', remove);
+      return remove;
+    },
+    async listen(socket) {
+      if (failed || expectedClose) throw Error('本机桥接已关闭');
+      if (typeof socket === 'number' || socket == null) socket = { host: '127.0.0.1', port: socket ?? 0 };
+      if (typeof socket === 'object' && socket.path) socket = socket.path;
+      if (typeof socket === 'string' && !path.isAbsolute(socket)) throw Error('本机桥接套接字必须使用绝对路径');
+      if (typeof socket !== 'string') {
+        if (socket?.host !== '127.0.0.1') throw Error('本机桥接必须绑定回环地址');
+        socket = { host: '127.0.0.1', port: socket.port };
+      }
+      await originalListen(socket);
+      if (typeof socket === 'string' && requireAuth && options.writeAuthFile !== false) {
+        // 每单独立私有目录。bwrap 的 argv 只含只读挂载路径。
+        try { require('./platform/index.js').privateWrite(socket + '.auth', authToken, { exclusive: true }); }
+        catch (e) { await job.close(); throw e; }
+        authFile = socket + '.auth';
+      }
+      const addr = server.address();
+      const host = typeof addr === 'object' && addr ? addr.address : '127.0.0.1';
+      const port = typeof addr === 'object' && addr ? addr.port : 0;
+      const url = 'http://' + host + ':' + port;
+      const authUrl = authToken ? 'http://bridge:' + authToken + '@' + host + ':' + port : url;
+      return { host, port, url, authUrl, authToken, authFile };
+    },
+    close() {
+      expectedClose = true;
+      for (const socket of active) socket.destroy();
+      children.clear();
+      removeAuthFile();
+      return job.close();
+    },
+  };
 }
 
 // 从空的根文件系统开始。验收和检查共用断网配置；执行者只额外得到自己的程序、登录文件和网络。

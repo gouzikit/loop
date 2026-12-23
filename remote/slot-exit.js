@@ -7,6 +7,7 @@ const path = require('path');
 
 const HAS_LOCAL = fs.existsSync(path.join(__dirname, '..', 'local', 'node-config.js'));
 const blocked = (message) => Object.assign(Error(message), { status: 503, slotExit: true });
+const { egressStatus, appendSecurityAudit } = require('./security-egress.js');
 
 /** 这个号的出口：own = 专属代理；addr = 实际用的（专属 > 执行者公共代理）；都没有就是空串 */
 function bound(confDir, tool, slot) {
@@ -19,13 +20,41 @@ function bound(confDir, tool, slot) {
     try { cfg = nc.read(confDir); }
     catch (e) { throw blocked(`读不到账号的出口设置（${e.message}），已拦截启动以防走错出口`); }
   }
-  return { own: nc.hasSlotProxy(cfg, tool, slot || 'default'), addr: nc.executorProxy(cfg, tool, slot || 'default'), cfg };
+  const addr = nc.executorProxy(cfg, tool, slot || 'default');
+  if (addr && !nc.validProxyUrl(addr)) throw blocked('出口代理格式无效，已拦截启动');
+  return { own: nc.hasSlotProxy(cfg, tool, slot || 'default'), addr, cfg };
+}
+
+function enforceRequiredExit(binding, slot) {
+  if (binding?.cfg?.requireSlotProxy === true && !binding.own) {
+    throw blocked(`账号 ${slot || 'default'} 没配专属代理，已拦截启动以防降级直连`);
+  }
+  return binding;
+}
+
+function requiredBinding(confDir, tool, slot) {
+  return enforceRequiredExit(bound(confDir, tool, slot), slot);
+}
+
+function attachChild(child, proxyUrl) {
+  if (HAS_LOCAL && proxyUrl) return require('../local/exit-bridge.js').attachChild(child, proxyUrl);
 }
 
 /** 起进程之前等它：出口端口通、账号设置里没有别的代理会盖过它、socks5 出口的本地转接已经开好 */
 async function ready(confDir, tool, slot, { home = '', cwd = '' } = {}) {
-  const b = bound(confDir, tool, slot);
-  if (!b.addr) return b;
+  let b;
+  const audit = (security) => {
+    try { appendSecurityAudit(confDir, { event: 'slot-exit-ready', slot: slot || 'default', tool, proxy: b?.addr, ...security }); }
+    catch { /* 诊断写入失败不能放开门禁 */ }
+  };
+  try { b = requiredBinding(confDir, tool, slot); }
+  catch (e) { audit({ status: 'BLOCK', reason: '出口配置无效或未绑定专属代理' }); throw e; }
+  if (!b.addr) {
+    const explicitDirect = HAS_LOCAL && require('../local/node-config.js').explicitDirect(b.cfg, tool, slot);
+    const security = egressStatus({ proxy: '', explicitDirect });
+    audit(security);
+    return { ...b, security };
+  }
   const sp = require('../local/slot-proxy.js');
   try {
     if (b.own) {
@@ -34,8 +63,14 @@ async function ready(confDir, tool, slot, { home = '', cwd = '' } = {}) {
         { cwd, configDir: home && require('./node-proto.js').accountHome(home, tool, slot || 'default') });
       await sp.assertProxyReady(b.own, { slot: slot || 'default' });
     }
-    return { ...b, url: await require('../local/exit-bridge.js').cliUrl(b.addr) };
-  } catch (e) { throw blocked(e.message); }
+    const url = await require('../local/exit-bridge.js').cliUrl(b.addr);
+    const security = egressStatus({ proxy: b.addr });
+    audit(security);
+    return { ...b, url, security };
+  } catch (e) {
+    audit({ status: 'BLOCK', reason: '代理不可用或设置冲突' });
+    throw blocked(require('./security-egress.js').redactText(e.message));
+  }
 }
 
 /** 只把 socks5 出口的本地转接开好，不做检查（能力探测用；出不去由 CLI 自己报错） */
@@ -46,7 +81,7 @@ async function warm(confDir, tool, slot) {
 
 /** 把出口写进子进程环境（同步）。没绑出口原样返回；读不到设置抛错 */
 function childEnv(env, confDir, tool, slot) {
-  const { addr } = bound(confDir, tool, slot);
+  const { addr } = enforceRequiredExit(bound(confDir, tool, slot), slot);
   if (!addr) return env;
   const nc = require('../local/node-config.js');
   const out = Object.fromEntries(Object.entries(env).filter(([k]) => !nc.proxyName.test(k)));
@@ -55,7 +90,7 @@ function childEnv(env, confDir, tool, slot) {
 
 /** 查额度用的临时出口：{ addr, env(基础环境), close } */
 async function open(confDir, tool, slot) {
-  const b = bound(confDir, tool, slot);
+  const b = enforceRequiredExit(bound(confDir, tool, slot), slot);
   if (!b.addr) return { addr: '', env: (source) => source, async close() {} };
   const exit = await require('../local/exit-bridge.js').openExit(b.cfg, tool, slot || 'default');
   return { addr: b.addr, env: exit.env, close: exit.close };
@@ -63,7 +98,7 @@ async function open(confDir, tool, slot) {
 
 /** 登录时配套打开这个号的隔离浏览器（走它的出口）。没绑出口、或这家没有网页登录的，不开 */
 async function openWindow(confDir, tool, slot, opts) {
-  const { addr } = bound(confDir, tool, slot);
+  const { addr } = enforceRequiredExit(bound(confDir, tool, slot), slot);
   if (!addr) return null;
   const sp = require('../local/slot-proxy.js');
   if (!sp.DEFAULT_LOGIN_URLS[tool]) return null;
@@ -77,4 +112,4 @@ function retire(confDir, tool, slot, opts) {
 /** 上面挪走的浏览器资料放在哪（过期清理用），没有就是空串 */
 const retiredDir = (confDir) => HAS_LOCAL && confDir ? path.join(confDir, 'browser-profiles', require('../local/slot-proxy.js').RETIRED_DIR) : '';
 
-module.exports = { bound, ready, warm, childEnv, open, openWindow, retire, retiredDir };
+module.exports = { bound, requiredBinding, attachChild, ready, warm, childEnv, open, openWindow, retire, retiredDir };

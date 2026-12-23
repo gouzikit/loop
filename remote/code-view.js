@@ -649,6 +649,12 @@ async function skipExcludes(git, skips) {
 
 // 在独立临时索引里把当前工作目录写成 Git tree，保留真实索引的 stat 缓存，绝不改用户索引。
 async function writeSnapshotTree(ctx, opts, startedAt) {
+  // 临时索引各自独立，但同时写同一 Git 对象在 Windows 上会遇到共享冲突。
+  // 只串行化同一个外置存底的写树过程，和工作目录的撤销锁使用不同的键。
+  if (ctx.ext && process.platform === 'win32') {
+    const key = 'store-tree:' + dirLockKey(storeOfEnv(opts.env).gitDir);
+    return withDirLock(key, () => writeStoreTree(ctx, opts), { rawKey: true });
+  }
   if (ctx.ext) return writeStoreTree(ctx, opts);
   const quick = await snapShadow.snap(ctx, opts); // 常驻索引建好了就用它（K）；没建好、不适用返回 null，照下面的做法
   if (quick) return { tree: quick.tree, head: ctx.head, gitTop: ctx.gitTop, prefix: ctx.prefix, skips: quick.skips };

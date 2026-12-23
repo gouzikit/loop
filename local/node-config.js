@@ -67,8 +67,10 @@ function cleanEnv() {
 const proxyName = /^(http_proxy|https_proxy|all_proxy|no_proxy)$/i;
 function validProxyUrl(proxy) {
   try {
-    return typeof proxy === 'string' && proxy.length > 0 && proxy.length <= 2048 && !/[\s\x00]/.test(proxy) &&
-      ['http:', 'https:', 'socks5:', 'socks5h:'].includes(new URL(proxy).protocol);
+    if (typeof proxy !== 'string' || !proxy || proxy.length > 2048 || /[\s\x00\\]/.test(proxy)) return false;
+    const u = new URL(proxy);
+    return ['http:', 'https:', 'socks5:', 'socks5h:'].includes(u.protocol) && Boolean(u.hostname) &&
+      u.port !== '0' && (!u.pathname || u.pathname === '/') && !u.search && !u.hash;
   } catch { return false; }
 }
 function hasSlotProxy(config, id, slot) {
@@ -82,10 +84,17 @@ function executorProxy(config, id, slot) {
   if (!ex) return '';
   return hasSlotProxy(config, id, slot) || ex.proxy || '';
 }
+// direct 仅标明本机 Codex 允许沿用当前网络。专属出口、公共出口和强制代理策略始终优先。
+function explicitDirect(config, id, slot) {
+  return id === 'codex' && config?.isolation !== 'bwrap' && config?.requireSlotProxy !== true &&
+    !executorProxy(config, id, slot) && config?.executors?.codex?.slotModes?.[slot || 'default'] === 'direct';
+}
 // Linux 沙箱（bwrap）出网的上游代理。节点设了 requireSlotProxy 时只认该号自己的专属代理：没配就拦截启动，
 // 不回落执行者公共代理，更不回落机房直连（一号一住宅 IP）。没设时与本人身份运行一致：专属代理 > 执行者代理 > 直连。
 function boxUpstream(config, id, slot) {
-  if (config?.requireSlotProxy !== true) return executorProxy(config, id, slot);
+  const addr = executorProxy(config, id, slot);
+  if (addr && !validProxyUrl(addr)) throw Error('出口代理格式无效，已拦截启动');
+  if (config?.requireSlotProxy !== true) return addr;
   const own = hasSlotProxy(config, id, slot);
   if (!own) throw Error(`账号 ${slot || 'default'} 没配专属代理；本节点要求一号一住宅 IP，已拦截启动`);
   return own;
@@ -113,7 +122,7 @@ function executorProxyUrls(config, id) {
 function proxyEnv(address, source, gateway) {
   const env = Object.fromEntries(Object.entries(source).filter(([k]) => proxyName.test(k)));
   if (address) {
-    for (const k of Object.keys(env)) if (k.toLowerCase() !== 'no_proxy') delete env[k];
+    for (const k of Object.keys(env)) delete env[k];
     for (const k of ['HTTP_PROXY','HTTPS_PROXY','ALL_PROXY']) env[k] = env[k.toLowerCase()] = address;
   }
   if (gateway || address) {
@@ -150,7 +159,7 @@ function proxyGuard(proxy) {
 }
 function publicConfig(config) {
   return { ...config, executors: Object.fromEntries(ids.map(id => {
-    const { bin, proxy, whitelistProxy, slotProxies } = config.executors[id];
+    const { bin, proxy, whitelistProxy, slotProxies, slotModes } = config.executors[id];
     const slotEntries = slotProxies && typeof slotProxies === 'object' ? Object.entries(slotProxies) : [];
     const slotCount = slotEntries.length;
     const slotProxiesLabels = slotCount > 0 ? Object.fromEntries(slotEntries.map(([k, v]) => [k, proxySummary(v)])) : undefined;
@@ -161,6 +170,7 @@ function publicConfig(config) {
       ...(proxy && { proxyConfigured: true, ...(proxyLabel && { proxyLabel }) }),
       ...(whitelistProxy && { whitelistProxyConfigured: true, ...(whitelistProxyLabel && { whitelistProxyLabel }) }),
       ...(slotCount > 0 && { slotProxiesConfigured: slotCount, slotProxiesLabels }),
+      ...(slotModes && { slotModes }),
     }];
   })) };
 }
@@ -285,7 +295,13 @@ function validate(value, dir, profiles, keepPaths = false) {
       }
       if (Object.keys(cleaned).length) slotProxies = cleaned;
     }
-    executors[id] = { bin, ...(proxy && { proxy }), ...(whitelistProxy && { whitelistProxy }), ...(slotProxies && { slotProxies }) };
+    const modes = value.executors[id].slotModes;
+    if (modes !== undefined && (id !== 'codex' || !modes || typeof modes !== 'object' || Array.isArray(modes) ||
+        Object.entries(modes).some(([slot, mode]) => !proto.safeSlot(slot) || mode !== 'direct'))) {
+      throw Error('按账号出口模式配置无效');
+    }
+    executors[id] = { bin, ...(proxy && { proxy }), ...(whitelistProxy && { whitelistProxy }), ...(slotProxies && { slotProxies }),
+      ...(modes && { slotModes: { ...modes } }) };
   }
   const seen = new Set();
   if (!Array.isArray(value.projects)) throw Error('项目列表格式无效');
@@ -311,13 +327,27 @@ function validate(value, dir, profiles, keepPaths = false) {
     ...(value.diskGiB !== undefined && { diskGiB: value.diskGiB }),
     ...(isolation === 'bwrap' && value.resourceLimits && { resourceLimits: platform.resourceLimits(value.resourceLimits) }),
     ...(value.preventIdleSleep === false && { preventIdleSleep: false }),
-    ...(isolation === 'bwrap' && value.requireSlotProxy === true && { requireSlotProxy: true }),
+    ...(value.requireSlotProxy === true && { requireSlotProxy: true }),
     isolation, name: value.name, concurrency: value.concurrency, executors, projects };
 }
 function read(dir) {
-  let cfg;
-  try { cfg = { isolation: 'off', ...JSON.parse(platform.privateRead(path.join(dir, 'node.json'))) }; }
+  const file = path.join(dir, 'node.json');
+  let raw;
+  try { raw = platform.privateRead(file); }
   catch (e) { if (e.code === 'ENOENT') return defaults(dir); throw Error('节点配置读取失败，请检查文件和权限'); }
+  let cfg;
+  try {
+    const parsed = JSON.parse(raw.replace(/^\uFEFF/, ''));
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed) ||
+        (parsed.requireSlotProxy !== undefined && typeof parsed.requireSlotProxy !== 'boolean')) throw Error();
+    cfg = { isolation: 'off', ...parsed };
+  } catch {
+    // 同一份损坏内容只备份一次，避免自动轮询反复写盘。
+    const backup = file + '.corrupt-' + require('crypto').createHash('sha256').update(raw).digest('hex').slice(0, 16);
+    try { if (!fs.existsSync(backup)) platform.privateWrite(backup, raw); }
+    catch { throw Error('节点配置读取失败，备份失败，拒绝覆盖'); }
+    throw Error('节点配置读取失败，已备份损坏内容，拒绝覆盖');
+  }
   return withOpencode(cfg, dir);
 }
 function revision(dir) {
@@ -325,7 +355,11 @@ function revision(dir) {
   const cfg = stat('node.json'), check = stat('node-check');
   return cfg && [cfg.ino, cfg.mtimeMs, cfg.size, check?.ino, check?.mtimeMs].join('/');
 }
-function save(dir, cfg) { platform.privateWrite(path.join(dir, 'node.json'), JSON.stringify(validate(cfg, dir), null, 2)); }
+function save(dir, cfg) {
+  const file = path.join(dir, 'node.json');
+  if (fs.existsSync(file)) read(dir);
+  platform.privateWrite(file, JSON.stringify(validate(cfg, dir), null, 2));
+}
 function update(dir, changes, profiles) {
   const file = path.join(dir, 'node.json');
   const { withLock, replaceJson } = require('../remote/file-update.js');
@@ -371,4 +405,4 @@ function trustedStart(cfg, project) {
   const root = project?.parent ? cfg.projects.find(p => p.id === project.parent) : project;
   return root?.trusted === true;
 }
-module.exports = { trustedStart, autoCap, capOf, MAX_RUN, nameOK, minimumDisk, searchDirs, extraBins, validProxyUrl, hasSlotProxy, executorProxy, boxUpstream, executorProxyUrls, proxySummary, proxyEnv, proxyGuard, publicConfig, proxyName, helloProject, ids, defaults, validate, read, revision, save, update, cleanEnv, gitBinary, useOwnGit, projectRoot, projectInfo, folderRoot };
+module.exports = { trustedStart, autoCap, capOf, MAX_RUN, nameOK, minimumDisk, searchDirs, extraBins, validProxyUrl, hasSlotProxy, executorProxy, explicitDirect, boxUpstream, executorProxyUrls, proxySummary, proxyEnv, proxyGuard, publicConfig, proxyName, helloProject, ids, defaults, validate, read, revision, save, update, cleanEnv, gitBinary, useOwnGit, projectRoot, projectInfo, folderRoot };

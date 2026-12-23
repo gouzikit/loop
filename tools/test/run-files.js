@@ -6,7 +6,7 @@
 //   ③ 最慢的先跑：记下每个文件上次的用时（.state/test-times.json），慢的排前面，免得 20 分钟的文件最后才开跑、拖长总时间；
 //      没记过的文件排最前（可能是新的慢文件）。
 // 真断言失败、文件本身报错、对不上文件的失败一律照常算失败，不复跑。Linux 行为不变（不限并发、不复跑、不调顺序）。
-// 另：设了 VPSC_TEST_TMP 时，测试子进程的临时目录（TMP / TEMP / TMPDIR）指到那里，方便给杀毒软件单独排除；不设照旧。
+// VPSC_TEST_TMP 指定测试盘。Windows 默认临时目录常在 AppData，不能在那里登记测试项目。
 const os = require('os');
 const fs = require('fs');
 const path = require('path');
@@ -97,9 +97,24 @@ function testEnv(env) {
   return { ...env, TMP: dir, TEMP: dir, TMPDIR: dir };
 }
 
+// 仅重定向测试子进程。每次独立建目录，只清理空目录，保留失败现场。
+function run(files, options = {}) {
+  const { env = process.env, platform = process.platform } = options;
+  const base = env.VPSC_TEST_TMP || env.TEMP || env.TMP || '';
+  if (platform !== 'win32' || !/(?:^|[\\/])appdata(?:[\\/]|$)/i.test(base)) return runFiles(files, options);
+  const dir = fs.mkdtempSync(path.join(os.homedir(), 'vpsc-test-'));
+  try {
+    const result = runFiles(files, { ...options, env: { ...env, VPSC_TEST_TMP: dir } });
+    result.out = '# AppData 受保护，本轮使用用户目录内的独立测试目录。可通过 VPSC_TEST_TMP 指定其他测试盘。\n' + result.out;
+    return result;
+  } finally {
+    try { fs.rmdirSync(dir); } catch { /* 测试留下的文件不递归删除 */ }
+  }
+}
+
 // 同步跑：返回 { status, out, sum, retried }。status 0 = 全过（含复跑后过）。
 // timesAt：用时记录文件，默认 <cwd>/.state/test-times.json；传 null 不调顺序也不记。
-function run(files, { cwd = process.cwd(), env = process.env, extra = [], platform = process.platform, spawn = spawnSync,
+function runFiles(files, { cwd = process.cwd(), env = process.env, extra = [], platform = process.platform, spawn = spawnSync,
   major = Number(process.versions.node.split('.')[0]), timesAt = timesFile(cwd) } = {}) {
   const childEnv = testEnv(env);
   const go = (args) => spawn(process.execPath, ['--test', ...args], { cwd, env: childEnv, encoding: 'utf8', maxBuffer: 512 << 20, windowsHide: true });

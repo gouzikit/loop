@@ -137,6 +137,31 @@ test('Windows 跑完记下用时、下次慢的排前面；timesAt 为 null 或 
   } finally { fs.rmSync(dir, { recursive: true, force: true }); }
 });
 
+test('Windows 项目测试避开 AppData，只改子进程，保留有效的指定测试盘', () => {
+  const from = 'C:\\Users\\tester\\AppData\\Local\\Temp';
+  const other = fs.mkdtempSync(path.join(os.homedir(), 'vpsc-runner-'));
+  try {
+    for (const selected of [undefined, from, other]) {
+      const env = { TEMP: from, VPSC_TEST_TMP: selected };
+      let used;
+      const result = run(['a.test.js'], { platform: 'win32', timesAt: null, env, spawn: (_, args, opts) => {
+        used = opts.env.VPSC_TEST_TMP;
+        assert.deepEqual([opts.env.TEMP, opts.env.TMP, opts.env.TMPDIR], [used, used, used]);
+        assert.ok(fs.statSync(used).isDirectory());
+        return { status: 0, stdout: '' };
+      } });
+      assert.equal(result.status, 0);
+      assert.deepEqual(env, { TEMP: from, VPSC_TEST_TMP: selected });
+      if (selected === other) assert.equal(used, other);
+      else {
+        assert.equal(path.dirname(used), os.homedir());
+        assert.equal(fs.existsSync(used), false);
+        assert.match(result.out, /AppData/);
+      }
+    }
+  } finally { fs.rmdirSync(other); }
+});
+
 test('VPSC_TEST_TMP：设了就把子进程 TMP / TEMP / TMPDIR 指过去并建好目录，不设原样', () => {
   const env = { PATH: 'x', TEMP: 'old' };
   assert.strictEqual(testEnv(env), env);

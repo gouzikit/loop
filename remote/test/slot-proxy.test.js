@@ -209,6 +209,28 @@ test('ensureIsolatedBrowserProfile hardens DoH and WebRTC without clobbering exi
   assert.throws(() => slotProxy.ensureIsolatedBrowserProfile(dir, 'claude', '../evil'), /名称无效/);
 });
 
+test('ensureIsolatedBrowserProfile refuses corrupt Chrome JSON without empty overwrite', (t) => {
+  const dir = tmpDir(t);
+  const profile = path.join(dir, 'browser-profiles', 'claude-2');
+  fs.mkdirSync(path.join(profile, 'Default'), { recursive: true });
+  const localState = path.join(profile, 'Local State');
+  fs.writeFileSync(localState, '{broken local state', 'utf8');
+  assert.throws(() => slotProxy.ensureIsolatedBrowserProfile(dir, 'claude', '2'), /拒绝覆盖原文件/);
+  assert.equal(fs.readFileSync(localState, 'utf8'), '{broken local state');
+  assert.ok(fs.readdirSync(profile).some((name) => name.startsWith('Local State.corrupt-')));
+
+  fs.writeFileSync(localState, '{}', 'utf8');
+  const prefs = path.join(profile, 'Default', 'Preferences');
+  fs.writeFileSync(prefs, '{broken preferences', 'utf8');
+  assert.throws(() => slotProxy.ensureIsolatedBrowserProfile(dir, 'claude', '2'), /拒绝覆盖原文件/);
+  assert.equal(fs.readFileSync(prefs, 'utf8'), '{broken preferences');
+  assert.ok(fs.readdirSync(path.dirname(prefs)).some((name) => name.startsWith('Preferences.corrupt-')));
+});
+
+function fakeBrowserPipes() {
+  const { PassThrough } = require('node:stream');
+  return { stdio: [null, null, null, new PassThrough(), new PassThrough()], unref() {} };
+}
 test('launchIsolatedBrowser binds proxy args and enforces Fail-Closed', async (t) => {
   const dir = tmpDir(t);
   const fakeChrome = path.join(dir, 'chrome.exe');
@@ -230,16 +252,17 @@ test('launchIsolatedBrowser binds proxy args and enforces Fail-Closed', async (t
     chromeExe: fakeChrome,
     launch: (exe, args, opts) => {
       launched = { exe, args, opts };
-      return { unref() {} };
+      return fakeBrowserPipes();
     },
   });
   assert.equal(res.ok, true);
   assert.equal(res.proxyLabel, `127.0.0.1:${openPort}`);
   assert.equal(launched.exe, fakeChrome);
   assert.ok(launched.args.some((a) => a.startsWith('--user-data-dir=') && a.includes('claude-2')));
-  assert.ok(launched.args.includes(`--proxy-server=http://127.0.0.1:${openPort}`));
+  assert.ok(launched.args.some(a => /^--proxy-server=http:\/\/127\.0\.0\.1:\d+$/.test(a) && !a.endsWith(':' + openPort)));
   assert.ok(launched.args.includes('--host-resolver-rules=MAP * ~NOTFOUND , EXCLUDE 127.0.0.1, EXCLUDE localhost'));
-  assert.ok(launched.args.includes('https://claude.ai'));
+  assert.ok(launched.args.includes('--remote-debugging-pipe'));
+  assert.equal(launched.args.at(-1), 'about:blank');
 });
 
 test('向导：第 5 条起避开白名单专线的端口；https 代理带上 TLS', () => {
@@ -258,7 +281,7 @@ test('隔离窗口还开着时：出口没变可以再开，出口变了要求�
   fs.writeFileSync(chromeExe, '');
   const [a, b] = [(await freePortServer(t)).port, (await freePortServer(t)).port];
   let n = 0;
-  const open = (proxyUrl) => slotProxy.launchIsolatedBrowser({ dataDir: dir, tool: 'claude', slot: '2', proxyUrl, chromeExe, launch: () => { n++; return { unref() {} }; } });
+  const open = (proxyUrl) => slotProxy.launchIsolatedBrowser({ dataDir: dir, tool: 'claude', slot: '2', proxyUrl, chromeExe, launch: () => { n++; return fakeBrowserPipes(); } });
   const profile = path.join(dir, 'browser-profiles', 'claude-2');
   await open(`http://127.0.0.1:${a}`);
   assert.equal(slotProxy.isolatedBrowserOpen(profile), false);
@@ -334,6 +357,11 @@ test('node-console slot-proxy actions save, redact labels, and generate Clash sc
 
   const r3 = await ctrl.action({ action: 'slot-proxy-probe', executor: 'codex', slots: ['default'] });
   assert.equal(r3.results.default.unconfigured, true);
+  assert.equal(r3.results.default.security.status, 'BLOCK');
+  t.mock.method(slotProxy, 'probeExitIp', async () => ({ ok: true, ip: '203.0.113.11', observedAt: new Date().toISOString() }));
+  const check = slots => ctrl.action({ action: 'slot-proxy-probe', executor: 'claude', slots });
+  assert.equal((await check(['2'])).results['2'].security.status, 'PASS');
+  assert.equal((await check(['2', 'default'])).results['2'].security.status, 'BLOCK');
 
   const r4 = await ctrl.action({ action: 'clash-script-generate', text: 'http://u:p@1.2.3.4:8080', startPort: 7898 });
   assert.equal(r4.mappings.length, 1);
@@ -570,14 +598,35 @@ test('隔离窗口：带账密的 SOCKS5 经本机转接真连到上游，账密
   t.after(() => up.close());
   const proxyUrl = `socks5://user:pa-ss@127.0.0.1:${up.address().port}`;
   let args;
-  const open = () => slotProxy.launchIsolatedBrowser({ dataDir: dir, tool: 'claude', slot: '2', proxyUrl, chromeExe, launch: (_e, a) => { args = a; return { unref() {} }; } });
+  const { PassThrough } = require('node:stream');
+  const pipeIn = new PassThrough(), pipeOut = new PassThrough();
+  const messages = [];
+  pipeIn.on('data', b => messages.push(JSON.parse(b.toString().slice(0, -1))));
+  const open = () => slotProxy.launchIsolatedBrowser({ dataDir: dir, tool: 'claude', slot: '2', proxyUrl, chromeExe, launch: (_e, a) => {
+    args = a;
+    return { stdio: [null, null, null, pipeIn, pipeOut], unref() {} };
+  } });
   const r = await open();
   const server = args.find((a) => a.startsWith('--proxy-server=')).slice(15);
   assert.match(server, /^http:\/\/127\.0\.0\.1:\d+$/);
+  assert.ok(args.includes('--remote-debugging-pipe'));
   assert.ok(args.some((a) => a.startsWith('--host-resolver-rules=MAP * ~NOTFOUND')), '域名不在本机解析');
   const profile = path.join(dir, 'browser-profiles', 'claude-2'), record = path.join(profile, 'loop-exit.json');
   assert.ok(!(JSON.stringify([args, r]) + fs.readFileSync(record, 'utf8')).includes('pa-ss'));
-  const sock = await new Promise((resolve, reject) => http.request({ host: '127.0.0.1', port: new URL(server).port, method: 'CONNECT', path: 'claude.ai:443' }).on('connect', (res, sk) => { assert.equal(res.statusCode, 200); resolve(sk); }).on('error', reject).end());
+  const challenge = (source, origin) => {
+    pipeOut.write(JSON.stringify({ method: 'Fetch.authRequired', sessionId: 'page', params: {
+      requestId: 'req', authChallenge: { source, origin, scheme: 'basic', realm: 'vps-console-loopback' },
+    } }) + '\0');
+    return messages.at(-1).params.authChallengeResponse;
+  };
+  assert.deepEqual(challenge('Server', server), { response: 'Default' });
+  assert.deepEqual(challenge('Proxy', 'http://127.0.0.1:9'), { response: 'CancelAuth' });
+  const answer = challenge('Proxy', server);
+  assert.equal(answer.response, 'ProvideCredentials');
+  assert.equal(answer.password.length, 64);
+  assert.ok(!(JSON.stringify([args, r]) + fs.readFileSync(record, 'utf8')).includes(answer.password));
+  const auth = { 'Proxy-Authorization': 'Basic ' + Buffer.from(answer.username + ':' + answer.password).toString('base64') };
+  const sock = await new Promise((resolve, reject) => http.request({ host: '127.0.0.1', port: new URL(server).port, method: 'CONNECT', path: 'claude.ai:443', headers: auth }).on('connect', (res, sk) => { assert.equal(res.statusCode, 200); resolve(sk); }).on('error', reject).end());
   sock.destroy();
   assert.deepEqual(seen, ['claude.ai']);
   const release = holdProfile(profile);
