@@ -258,3 +258,41 @@ test('官方登录接口：noBrowser 只认布尔真；带上体检记下的版�
     assert.deepEqual(seen, [['agy', version ? { version } : {}]]);
   }
 });
+
+test('反重力套餐名：问反重力自己，走该号出口；额度不等它；没报或起不来记原因、10 分钟内不重试；出口设置读坏不起进程', async (t) => {
+  const { agyAcp } = require('./agy-acp-fake.js');
+  const h = setup(t, { agy: { slotProxies: { two: 'http://127.0.0.1:9' } } });
+  const file = path.join(h.home, '.agy-homes', 'two', '.gemini', 'antigravity-cli', 'antigravity-oauth-token');
+  fs.mkdirSync(path.dirname(file), { recursive: true });
+  fs.writeFileSync(file, JSON.stringify({ token: { access_token: 'fixture-tok', refresh_token: 'r' } }));
+  const direct = t.mock.method(globalThis, 'fetch', async () => { throw Error('不该自己发请求'); });
+  const usage = JSON.stringify({ status: 'SUCCESS', command: { name: 'usage', data: { groups: [{ name: 'Gemini Models', buckets: [{ window: '5h', remaining_fraction: 0.8 }] }] } } });
+  let tier = { id: 'g1-pro-tier', name: ' Google AI Pro ' };
+  const runs = [], calls = [], logs = [];
+  const make = () => {
+    const ai = require('../ai.js')({ HOME: h.home, CONF_DIR: h.conf, NAME_RE, listSlotNames: () => ['default'], slotPaths: () => ({ dir: h.home }), log: (s) => logs.push(s), beat() {},
+      agyUsageCmd: async () => ({ out: usage }), spawn: (_exe, args, o) => { runs.push({ args, env: o.env }); return agyAcp(tier, { onCall: (m) => calls.push(m) }); } });
+    return (waitPlan) => ai.quota('agy', 'two', false, true, { waitPlan });
+  };
+  let ask = make();
+  const first = await ask(false);
+  assert.equal(first.data.plan, null); assert.equal(first.data.five_hour.percent, 20); assert.equal(runs.length, 0);
+  const both = await Promise.all([ask(true), ask(true)]);
+  assert.deepEqual(both.map((q) => q.data.plan), ['Google AI Pro', 'Google AI Pro']);
+  assert.equal(runs.length, 1, '同时来问只开一次');
+  assert.equal(runs[0].args.at(-1), 'acp');
+  assert.match(runs[0].env.HTTPS_PROXY, /^http:\/\/127\.0\.0\.1:\d+$/);
+  assert.deepEqual(calls, ['initialize', 'session/new'], '不发消息，不花额度');
+  assert.equal((await ask(false)).data.plan, 'Google AI Pro');
+  tier = null; ask = make();
+  assert.equal((await ask(true)).data.plan, null);
+  assert.equal((await ask(true)).data.five_hour.percent, 20);
+  assert.equal(runs.length, 2);
+  assert.match(logs.at(-1), /反重力套餐名没查到（two）：反重力没有报套餐名/);
+  ask = make(); await ask(false); // 额度先进缓存，再弄坏设置
+  h.breakConfig();
+  assert.equal((await ask(true)).data.plan, null);
+  assert.equal(runs.length, 2, '说不清走哪个出口就不起进程');
+  assert.match(logs.at(-1), /已拦截启动/);
+  assert.equal(direct.mock.callCount(), 0);
+});

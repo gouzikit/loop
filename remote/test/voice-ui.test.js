@@ -212,7 +212,7 @@ test('语音模式：念完不自动听（设置关掉）就退出；本机朗�
 test('页面接线：Code 页挂听写 + 语音模式、会话刷新通知语音模式；Flow 对话框换成同一套，旧按钮只做兜底', () => {
   const code = fs.readFileSync(path.join(PUB, 'loop/loop-code.js'), 'utf8');
   assert.match(code, /<span id="cm-voice" hidden><\/span>/);
-  assert.match(code, /window\.LPV\?\.mount\(\$id\('cm-voice'\), \{[\s\S]*?mode: \{ send: voiceSend, stop: voiceStop, add: voiceAdd, approve: voiceApprove, sess: S0, active: onCode \}/);
+  assert.match(code, /window\.LPV\?\.mount\(\$id\('cm-voice'\), \{[\s\S]*?mode: \{ send: voiceSend, stop: voiceStop, add: voiceAdd, approve: voiceApprove, why: voiceWhy, sess: S0, active: onCode \}/);
   assert.match(code, /CM\.sess = d; CM\.err = '';\s*CM\.voice\?\.vm\?\.onSess\(d\);/);
   const flow = fs.readFileSync(path.join(PUB, 'flow.js'), 'utf8');
   assert.match(flow, /window\.LPV && window\.LPV\.mount\(\$\('#fc-voice'\), \{ input: \(\) => \$\('#fc-text'\), onSync:/);

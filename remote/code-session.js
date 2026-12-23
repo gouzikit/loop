@@ -26,6 +26,7 @@ const writeGate = require('./code-write-gate.js'); // 存底不卡对话 B：先
 const { readJson: readJsonFile, writeJson: writeJsonFile } = require('./jsonfile.js');
 const snapStore = require('./snap-store.js'); // 存底不卡对话 F：外置存底（会话记在 s.store）
 const snapBig = require('./snap-big.js'); // 存底不卡对话 J3 / J4：大文件硬链接兜底、按文件记原样
+const snapShadow = require('./snap-shadow.js'); // 自带 Git 的项目：后台建 / 刷新常驻索引（K）
 const snapIdle = require('./snap-idle.js'); // 存底不卡对话 D：预存、空闲刷新（后台队列，全局同时最多 1 个）
 const slotExit = require('./slot-exit.js');
 const codeFork = require('./code-fork.js');
@@ -538,6 +539,7 @@ module.exports = function codeSession({
     const procs = [];
     for (const job of baseJobs.values()) job.ctrl.abort(Error('回环已关闭'));
     idleStore.close();
+    idleShadow.close();
     bgQueue.close();
     for (const [, run] of [...runs.entries()]) {
       // 已经派给节点的轮次在那台机器上接着跑，这里不喊停；下次打开再接回来（relinkNodeRun）
@@ -1288,7 +1290,14 @@ module.exports = function codeSession({
     return msg;
   }
 
-  function noteGitWarning(s, text) {
+  function noteGitWarning(s, text, big = null) {
+    if (big?.length) { // 太大没存的（K3）：每一处只说一次，后来又多了别的再说
+      const key = (x) => s.cwd + '|' + x.path, shown = s.bigSkipShown || [], fresh = big.filter((x) => !shown.includes(key(x)));
+      if (!fresh.length) return;
+      pushMsg(s, 'sys', snapShadow.skipNote(fresh));
+      s.bigSkipShown = [...shown, ...fresh.map(key)].slice(-400);
+      return;
+    }
     if (!text || s.gitWarningShown) return;
     pushMsg(s, 'sys', text);
     s.gitWarningShown = true;
@@ -2303,7 +2312,7 @@ module.exports = function codeSession({
             message: `turn ${turn.n} end`,
             ...gitOf(s),
           });
-          noteGitWarning(s, endSnap?.gitWarning);
+          noteGitWarning(s, endSnap?.gitWarning, endSnap?.bigSkipped);
           if (endSnap?.commit) {
             turn.endCommit = endSnap.commit;
             if (run.startTree && run.startTree === endSnap.tree) {
@@ -2418,7 +2427,7 @@ module.exports = function codeSession({
         s.queue?.length && (run.forceDequeue || run.steer || (!run.stopped && !s.queueHold))
       );
       // 存底不卡对话 D：这一轮结束、会话空下来，过一会儿在后台把外置存底的索引刷到最新（下一轮的轮前快照只处理之后变了的文件）
-      if (!willDequeue && !closed) idleStore.schedule(s.store);
+      if (!willDequeue && !closed) { idleStore.schedule(s.store); scheduleShadow(s); }
       if (!willDequeue && dMeta.protocol === 'claude-stream' && turn.status === 'completed' && s.sid && !run.stopped && !closed) {
         const expectedSid = s.sid;
         void driver.fetchClaudeContextBreakdown({
@@ -3229,7 +3238,28 @@ module.exports = function codeSession({
     queue: bgQueue, delayMs: snapIdleMs, busy: storeBusy, bin: gitBin,
     log: (what, store, r) => { if (what === 'refresh-failed') console.error('[code] 空闲刷新存底失败', store?.id, r?.message); },
   });
+  // 自带 Git 的项目（K2）：常驻索引也在同一条后台队列里建和刷。独立副本用完就删，不给它建
+  const idleShadow = snapIdle.createIdleRefresher({
+    queue: bgQueue, delayMs: snapIdleMs, accept: () => true, bin: gitBin,
+    busy: (st) => [...runs.keys()].some((id) => dirKeyOf(sessions.get(id)?.cwd) === dirKeyOf(st.cwd)),
+    refresh: (st, { bin, signal, guard }) => snapShadow.refresh(st.cwd, { bin, signal, guard }),
+    log: (what, st, r) => { if (what === 'refresh-failed' || r?.why === 'failed') console.error('[code] 后台刷新快照索引失败', r?.error || r?.message); },
+  });
+  const shadowStore = (cwd) => ({ cwd, gitDir: path.join(cwd, '.git', 'loop-snap') });
+  const wantsShadow = (s) => Boolean(s?.cwd && s.isGit && !snapStore.isExt(s.store) && !isNodeSession(s) && !s.forkOf?.root && !folderNoSnap(s.cwd));
+  function scheduleShadow(s, wait) { if (!closed && wantsShadow(s) && dirExists(s.cwd)) idleShadow.schedule(shadowStore(s.cwd), wait); }
+  const SHADOW_EVERY = 10 * 60e3, shadowOpened = new Map(); // 打开会话时也刷一次，同一个文件夹 10 分钟内只做一次
+  function shadowOnOpen(s) {
+    if (closed || !wantsShadow(s)) return;
+    const key = dirKeyOf(s.cwd);
+    if (now() - (shadowOpened.get(key) ?? -Infinity) < SHADOW_EVERY) return;
+    shadowOpened.delete(key);
+    shadowOpened.set(key, now());
+    if (shadowOpened.size > 200) shadowOpened.delete(shadowOpened.keys().next().value);
+    scheduleShadow(s);
+  }
   function gitOf(s, extra) {
+    if (wantsShadow(s)) idleShadow.touch(shadowStore(s.cwd));
     // 要用这个外置存底了：正在跑的空闲刷新中止（只写临时索引，不留痕），没到点的往后推
     if (snapStore.isExt(s?.store)) idleStore.touch(s.store);
     const env = snapStore.isExt(s?.store) ? snapStore.gitOpts(s.store).env : undefined;
@@ -3257,7 +3287,7 @@ module.exports = function codeSession({
   async function takeBaseSnapshotStrict(cwd, id, store) {
     try {
       const snap = await codeView.takeSnapshot(cwd, id, 'base', { message: 'session base', ...gitOf({ store }) });
-      return { isGit: Boolean(snap?.isGit), commit: snap?.commit || null, gitWarning: snap?.gitWarning };
+      return { isGit: Boolean(snap?.isGit), commit: snap?.commit || null, gitWarning: snap?.gitWarning, ...(snap?.bigSkipped && { bigSkipped: snap.bigSkipped }) };
     } catch (err) {
       throw fault(err?.status || 500, '创建 Git 快照失败：' + (err?.message || '未知错误'));
     }
@@ -3466,6 +3496,7 @@ module.exports = function codeSession({
     run.gate = g;
     run.gateTurnN = turnN;
     run.gateStep = step; // 开跑前把进度写进启动阶段；开跑后置空
+    if (s.cwd) idleShadow.touch(shadowStore(s.cwd), { cancel: true });
     if (snapStore.isExt(s.store)) idleStore.touch(s.store, { cancel: true }); // 新的一轮开始：没到点的空闲刷新取消、在跑的中止
     const onStart = () => g.abort('本轮已停止');
     if (signal?.aborted) onStart(); else signal?.addEventListener('abort', onStart, { once: true });
@@ -3529,7 +3560,7 @@ module.exports = function codeSession({
       } catch (e) {
         if (g.signal.aborted) return;
         g.snapError = e;
-        g.fail('拍轮前快照失败：' + (e?.message || '未知错误'));
+        g.fail(e?.code === 'snap_too_big' ? e.message : '拍轮前快照失败：' + (e?.message || '未知错误'));
       }
     })();
     return g;
@@ -3547,8 +3578,8 @@ module.exports = function codeSession({
       turn.startCommit = snap.commit || null;
       run.startTree = snap.tree;
     }
-    noteGitWarning(s, snap.gitWarning);
-    if (run.starting === false) void queueTurnSave(s, run, ['turns', 'isGit', 'baseCommit', 'msgs', 'n', 'gitWarningShown', 'upd']);
+    noteGitWarning(s, snap.gitWarning, snap.bigSkipped);
+    if (run.starting === false) void queueTurnSave(s, run, ['turns', 'isGit', 'baseCommit', 'msgs', 'n', 'gitWarningShown', 'bigSkipShown', 'upd']);
     return true;
   }
 
@@ -3768,6 +3799,7 @@ module.exports = function codeSession({
     if (folderNoSnap(dir)) return { state: 'nosnap' };
     const cur = prestoreView(dir);
     if (cur && PRESTORE_BUSY.includes(cur.state)) return cur;
+    if (fs.existsSync(path.join(dir, '.git')) && !shadowOpened.has(key)) shadowOnOpen({ cwd: dir, isGit: true });
     if (fs.existsSync(path.join(dir, '.git')) || snapStore.find(dir, snapStoreOpts)) return pickView(setPrestore(key, dir, { state: 'ready', phase: '', done: 0, total: 0, reason: '' }));
     bgQueue.cancel((t) => t.kind === 'prestore' && t.key !== 'pre:' + key, '换了文件夹');
     setPrestore(key, dir, { state: 'queued', phase: '', done: 0, total: 0, reason: '' });
@@ -4007,7 +4039,7 @@ module.exports = function codeSession({
         createdAt: ts,
         upd: ts,
       };
-      noteGitWarning(s, snap.gitWarning);
+      noteGitWarning(s, snap.gitWarning, snap.bigSkipped);
       if (internal?.baseDir) s.baseWanted = true; // 存底挪到第一轮的写闸门里做（存底不卡对话 B1）
     }
     for (const note of baseNotes) pushMsg(s, 'sys', note);
@@ -4603,7 +4635,8 @@ module.exports = function codeSession({
       if (!parallel && gate.snapError) {
         const snapErr = gate.snapError;
         if (opts.soloMeta) throw fault(400, `开跑前拿不到这一轮的起始快照（${snapErr?.message || '未知错误'}），不能走单跳，请改用 dispatch 派单`);
-        throw snapErr;
+        // 文件太大、超时放宽后还是拍不完：再等也一样，话照常发出去，这一轮记「不能一键恢复」（和闸门到点放行同一条规矩）。别的错照旧退回
+        if (snapErr?.code !== 'snap_too_big' && snapErr?.status !== 504) throw snapErr;
       }
       if (baseDir && !gate.pending) {
         if (gate.baseNote) { gate.baseNoted = true; pushMsg(s, 'sys', gate.baseNote); }
@@ -4640,7 +4673,7 @@ module.exports = function codeSession({
       signal.throwIfAborted();
       run.images = imgRefs.map((r) => ({ path: imageFile(s, r), mime: r.mime, name: r.name }));
       step('记下消息');
-      noteGitWarning(s, startSnap?.gitWarning);
+      noteGitWarning(s, startSnap?.gitWarning, startSnap?.bigSkipped);
       const soloTurnId = opts.soloMeta && s.solo ? (s.solo.turnId || ('st-' + crypto.randomUUID())) : '';
       if (soloTurnId) s.solo.turnId = soloTurnId;
       const userMsg = pushMsg(s, 'user', text, { turnN, ...(soloTurnId && { soloTurnId }), ...(phoneKey && { messageKey: phoneKey }), ...(imgRefs.length && { images: imgRefs }) });
@@ -6599,6 +6632,7 @@ module.exports = function codeSession({
           return [200, start ? { id: start.id, label: start.label, startedAt: start.startedAt, stopped: start.controller.signal.aborted } : {}];
         }
         const s = await loadSessionByIdAsync(q.get('id'));
+        shadowOnOpen(s);
         const after = Number(q.get('after')) || 0;
         const limit = Number(q.get('limit')) || 0;
         const detail = sessionDetail(s, { after, limit, phone: Boolean(phone), browser: Boolean(phone && (phone.browser || browserPhone(phone.phoneId))) });
@@ -7063,8 +7097,8 @@ module.exports = function codeSession({
               const oldStore = s.store;
               if (snapStore.isExt(store)) s.store = store; else delete s.store;
               for (const note of notes) pushMsg(s, 'sys', note);
-              noteGitWarning(s, snap.gitWarning);
               s.cwd = dir;
+              noteGitWarning(s, snap.gitWarning, snap.bigSkipped);
               s.isGit = Boolean(snap.isGit);
               s.baseCommit = snap.commit || null;
               if (baseOpts.baseDir) s.baseWanted = true; else delete s.baseWanted;

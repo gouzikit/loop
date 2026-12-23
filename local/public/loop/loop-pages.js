@@ -109,7 +109,15 @@
     if (S.features?.quotaProbe) for (const { tool } of SUBS) for (const a of (A.lists[tool].accounts || []).filter((x) => x.loggedIn)) {
       const k = tool + ':' + a.slot;
       jobs.push(vps(tool === 'claude' ? `/usage?slot=${enc(a.slot)}${f}` : `/ai/quota?tool=${tool}&slot=${enc(a.slot)}${f}`)
-        .catch((e) => ({ error: 'query_failed', detail: err(e) })).then((q) => { if (gen === A.gen) { A.q[k] = wins(tool, q); paint(); } }));
+        .catch((e) => ({ error: 'query_failed', detail: err(e) })).then((q) => {
+          if (gen !== A.gen) return;
+          const was = A.q[k]?.plan;
+          A.q[k] = wins(tool, q); paint();
+          // 反重力的套餐名要另外问，十几秒才回来：额度先显示，名称到了再补（不拖住这次刷新）
+          if (tool !== 'agy' || !q.data || q.data.plan) return;
+          if (was) { A.q[k].plan = was; paint(); }
+          vps(`/ai/quota?tool=agy&slot=${enc(a.slot)}&plan=1`).then((r) => { if (gen === A.gen && r.data?.plan && A.q[k]) { A.q[k].plan = r.data.plan; paint(); } }).catch(() => { /* 只是少显示一个名称 */ });
+        }));
     }
     if (picking()) for (const tool of ['codex', 'claude']) {
       jobs.push(vps('/flow/account-rank?executor=' + tool).then((r) => { if (gen === A.gen) { A.next[tool] = r; paint(); } }).catch(() => { if (gen === A.gen) delete A.next[tool]; }));

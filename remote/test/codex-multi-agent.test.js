@@ -35,13 +35,14 @@ async function replay(t, events) {
   t.after(() => driver.close());
   const cwd = fs.mkdtempSync(path.join(os.tmpdir(), 'codex-ma-'));
   t.after(() => fs.rmSync(cwd, { recursive: true, force: true }));
-  const texts = [], starts = [], ends = [];
+  const texts = [], starts = [], ends = [], ctxs = [];
   let settled = false;
   const turn = driver.runCodexTurn({
     sessionId: 's', turnN: 1, executor: 'codex', cwd, run: {}, promptText: 'hi',
     permMode: 'auto', permCap: { native: 'on-request', sandbox: 'workspace-write', sandboxPolicyType: 'workspaceWrite' },
     requestApproval: async () => ({ decision: 'reject' }),
     onText: (s) => texts.push(s),
+    onContext: (p) => ctxs.push(p),
     onStepStart: (st) => starts.push(st),
     onStepEnd: (id, status) => ends.push([id, status]),
   }).then((r) => { settled = true; assert.ok(lastMainDone, '主线程 turn/completed 之前就结束了本轮'); return r; });
@@ -54,7 +55,7 @@ async function replay(t, events) {
     await new Promise((r) => setImmediate(r));
   }
   const keep = setInterval(() => {}, 60000); // 假子进程没有真句柄，事件循环会提前空掉
-  try { const res = await turn; assert.ok(!closedEarly, '主线程还没结束就关了 app-server'); return { res, texts, starts, ends }; } finally { clearInterval(keep); }
+  try { const res = await turn; assert.ok(!closedEarly, '主线程还没结束就关了 app-server'); return { res, texts, starts, ends, ctxs }; } finally { clearInterval(keep); }
 }
 
 test('实录：子代理先结束不提前收主回合；它的回答不进主对话；成「子代理」父步骤', async (t) => {
@@ -93,4 +94,14 @@ test('子代理线程里的命令收到父步骤底下；派出子代理的调�
   assert.equal(b.starts.find((s) => s.id === 'codex-agent:thr-v2').title, '子代理 thr-v2 · gpt-x');
   assert.deepEqual(b.ends.filter(([id]) => id.startsWith('codex-agent:')), [['codex-agent:thr-v2', 'error']]);
   assert.deepEqual(b.texts, ['完成']);
+});
+
+test('Codex 上下文：按最近一次请求算，不拿整条线程的累计；缓存和思考不重复加；子代理的不算进主会话', async (t) => {
+  const { ctxs } = await replay(t, rows);
+  const used = ctxs.filter((p) => p.ctx).map((p) => p.ctx);
+  assert.deepEqual(used.slice(0, 3), [14293, 14422, 14463]);
+  const first = ctxs.find((p) => p.ctx);
+  assert.equal(first.ctxMax, 258400);
+  assert.deepEqual(first.ctxByType, { input: 14238 - 12032, cacheRead: 12032, output: 55, thinking: 0 });
+  for (const p of ctxs.filter((x) => x.ctx)) assert.equal(Object.values(p.ctxByType).reduce((a, b) => a + b, 0), p.ctx, '分项加起来就是合计');
 });

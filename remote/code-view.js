@@ -19,6 +19,7 @@ const flowFile = require('./flow-file.js');
 const actions = require('./actions.js');
 const sandbox = require('./sandbox.js');
 const snapStore = require('./snap-store.js');
+const snapShadow = require('./snap-shadow.js');
 const { redactStyle } = require('./flow-private-output.js');
 
 const CODE_REF_PREFIX = 'refs/vpsc/code/';
@@ -275,7 +276,8 @@ function resolveGitCmd(bin, args) {
   return [bin || 'git', args];
 }
 
-function makeGit(root, { bin = 'git', env, indexFile, timeout = 25000, onGitSpawn = null, signal } = {}) {
+const snapIdle = () => require('./snap-idle.js'); // 只有后台建索引才用到（降低优先级）
+function makeGit(root, { bin = 'git', env, indexFile, timeout = 25000, onGitSpawn = null, signal, low = false } = {}) {
   const baseEnv = gitEnvOf(env);
   if (indexFile) baseEnv.GIT_INDEX_FILE = indexFile;
   // 外置存底（env 带 GIT_DIR，见 snap-store.gitOpts）是回环自己的仓库：fsmonitor 按存底配置走；用户自己的仓库一律关掉
@@ -306,6 +308,7 @@ function makeGit(root, { bin = 'git', env, indexFile, timeout = 25000, onGitSpaw
     if (input !== undefined) {
       return new Promise((resolve, reject) => {
         const p = spawn(exe, argv, { cwd: root, env: baseEnv, windowsHide: true, signal, stdio: ['pipe', 'pipe', 'pipe'] });
+        if (low) snapIdle().lower(p.pid);
         let settled = false;
         const timer = timeout > 0 ? setTimeout(() => {
           if (settled) return;
@@ -335,7 +338,9 @@ function makeGit(root, { bin = 'git', env, indexFile, timeout = 25000, onGitSpaw
       });
     }
     try {
-      const { stdout } = await exec(exe, argv, { ...opts, windowsHide: true });
+      const job = exec(exe, argv, { ...opts, windowsHide: true });
+      if (low) snapIdle().lower(job.child?.pid);
+      const { stdout } = await job;
       return stdout;
     } catch (e) {
       signal?.throwIfAborted();
@@ -479,10 +484,10 @@ function snapshotStat(st, seenAt) {
 
 // -t 的 ? 是新文件，C / R 是工作区改动 / 删除，其余索引行也保留模式。
 // --exclude 只排除未跟踪文件。依赖目录内已有跟踪项时，照旧补齐这个目录中的新文件。
-async function snapshotPaths(git, prefix) {
+async function snapshotPaths(git, prefix, skips = []) {
   const scope = prefix ? ':(top,literal)' + prefix : '.';
   const deps = sandbox.DEP_DIRS.map(d => toRepoRel(d, prefix));
-  const excludes = deps.map(d => '--exclude=/' + d.replace(/[*?\\[]/g, '\\$&'));
+  const excludes = [...deps.map(d => '--exclude=/' + d.replace(/[*?\\[]/g, '\\$&')), ...skips.map(d => '--exclude=' + d)];
   const raw = await git(['ls-files', '-t', '--stage', '--cached', '--modified', '--deleted',
     '--others', '--exclude-standard', ...excludes, '-z', '--', scope]);
   const trackedMode = new Map(), candidates = new Set();
@@ -569,6 +574,25 @@ async function checkSnapshotObjects(git, oids) {
   return found;
 }
 
+// 要重新存的内容太多就不硬拍：12-23 实例，项目里一个没忽略的 out/ 有 4.7 万个文件、18 GB，每次发消息都卡三分多钟再超时退回。
+// 报最占地方的那个文件夹，用户才知道该忽略谁
+const SNAP_MAX_BYTES = 8 * 1024 ** 3;
+function checkSnapshotLoad(entries, max = SNAP_MAX_BYTES) {
+  let total = 0;
+  const dirs = new Map();
+  for (const e of entries) {
+    if (e.oid) continue;
+    total += e.size;
+    const top = e.repoRel.includes('/') ? e.repoRel.slice(0, e.repoRel.indexOf('/') + 1) : '';
+    const d = dirs.get(top) || { n: 0, bytes: 0 };
+    d.n++; d.bytes += e.size; dirs.set(top, d);
+  }
+  if (total <= max) return;
+  const [top, d] = [...dirs].reduce((a, b) => (b[1].bytes > a[1].bytes ? b : a));
+  const size = (d.bytes / 1024 ** 3).toFixed(1) + ' GB';
+  throw fault(413, `文件太大，存底跑不完：${top || '项目根目录'} 里有 ${d.n} 个要存的文件，共 ${size}。不用恢复的文件夹写进 .gitignore，下一轮就能照常存底`, { code: 'snap_too_big' });
+}
+
 async function hashSnapshotFiles(git, entries) {
   const batchable = [], special = [];
   for (const entry of entries) {
@@ -602,10 +626,19 @@ async function snapshotTree(root, opts = {}) {
   return writeSnapshotTree(ctx, opts, startedAt);
 }
 
+// 跳过名单里没有已跟踪文件的那些，列文件时直接不走进去
+async function skipExcludes(git, skips) {
+  const tracked = (await git(['ls-files', '-z', '--', ...skips.map((x) => ':(top,literal)' + x.path)])).toString('utf8').split('\0').filter(Boolean);
+  return snapShadow.skipPatterns(skips, new Set(tracked));
+}
+
 // 在独立临时索引里把当前工作目录写成 Git tree，保留真实索引的 stat 缓存，绝不改用户索引。
 async function writeSnapshotTree(ctx, opts, startedAt) {
   if (ctx.ext) return writeStoreTree(ctx, opts);
+  const quick = await snapShadow.snap(ctx, opts); // 常驻索引建好了就用它（K）；没建好、不适用返回 null，照下面的做法
+  if (quick) return { tree: quick.tree, head: ctx.head, gitTop: ctx.gitTop, prefix: ctx.prefix, skips: quick.skips };
   const { realRoot, gitTop, prefix, head, realIndex } = ctx;
+  let skips = snapShadow.loadSkips(ctx);
   const cacheKey = JSON.stringify([gitTop, prefix, opts.sessionId || '']);
   const cached = snapshotCache.get(cacheKey);
   const tmpIndex = path.join(os.tmpdir(), `vpsc-code-idx-${process.pid}-${crypto.randomUUID()}`);
@@ -622,11 +655,13 @@ async function writeSnapshotTree(ctx, opts, startedAt) {
     } else {
       await git(['read-tree', head || '--empty']);
     }
-    const paths = await snapshotPaths(git, prefix);
+    const paths = await snapshotPaths(git, prefix, skips.length ? await skipExcludes(git, skips) : []);
     const { trackedMode, candidates: candidateSet, oidLength } = paths;
+    if (skips.length) for (const name of candidateSet) if (!trackedMode.has(name) && snapShadow.isSkipped(skips, name)) candidateSet.delete(name);
     const clean = await checkRawFiles(git, gitTop, paths, cached?.indexKey === indexKey ? cached.clean : null, startedAt, opts.signal);
 
-    const deleted = [], entries = [];
+    const deleted = [];
+    let entries = [];
     const candidates = await runPool([...candidateSet], 8, async (repoName) => {
       opts.signal?.throwIfAborted();
       if (!repoName || repoName.endsWith('/')) return;
@@ -689,9 +724,16 @@ async function writeSnapshotTree(ctx, opts, startedAt) {
       cached.clean = clean;
       // 已经按字节重算过的文件也记下这次检查时间，否则刚检出的文件会一直重复读盘。
       for (const { entry } of recheck) cached.files.set(entry.repoRel, entry);
-      return { tree: cached.tree, head, gitTop, prefix };
+      return { tree: cached.tree, head, gitTop, prefix, skips };
     }
     for (const entry of entries) if (!found.has(entry.oid)) delete entry.oid;
+    // 太大的文件夹只跳过它自己（K3）；跳过之后还是太大才整轮放弃
+    const more = await snapShadow.decideSkips(ctx, makeGit(gitTop, opts), entries.filter((e) => !e.oid && !trackedMode.has(e.repoRel)), { known: [trackedMode], limit: opts.skipBytes });
+    if (more.length) {
+      skips = [...skips, ...more];
+      entries = entries.filter((e) => trackedMode.has(e.repoRel) || !snapShadow.isSkipped(more, e.repoRel));
+    }
+    checkSnapshotLoad(entries, opts.maxBytes);
     await hashSnapshotFiles(git, entries);
 
     // --index-info 的零模式表示删除，删除排在增加之前，文件与目录互换也只需一个进程。
@@ -701,7 +743,7 @@ async function writeSnapshotTree(ctx, opts, startedAt) {
     const tree = (await git(['write-tree'])).toString('utf8').trim();
     if (!SHA_RE.test(tree)) throw fault(500, 'Git 写入快照树失败');
     cacheSnapshot(cacheKey, { tree, indexKey, deleted, clean, files: new Map(entries.map((e) => [e.repoRel, e])) });
-    return { tree, head, gitTop, prefix };
+    return { tree, head, gitTop, prefix, skips };
   } finally {
     await fsp.rm(tmpIndex, { force: true }).catch(() => { /* 临时索引已清理 */ });
   }
@@ -753,7 +795,7 @@ async function dropStoreTmp(gitDir, tmp) {
 
 // 首次存底期间 AI 已经改了的文件：拍到的是改过的样子。用改之前备份的原文把快照树里的这些条目换回去，
 // 这样改动清单、撤销、「回到这里」都以真正的原样为准。被忽略的文件不在快照里，不放进去（会被当成「后来删了」）。
-async function withOriginals(ctx, tree, opts) {
+async function withOriginals(ctx, tree, opts, skips = []) {
   const list = opts.originals().map((x) => ({ ...x, repoRel: toRepoRel(x.rel, ctx.prefix) }));
   if (!list.length) return { tree, used: [] };
   const names = Buffer.from(list.map((x) => x.repoRel).join('\0') + '\0');
@@ -768,6 +810,7 @@ async function withOriginals(ctx, tree, opts) {
     for (const x of use) {
       if (!x.file) { lines.push(`0 ${zero}\t${x.repoRel}`); continue; }
       const old = (await git(['ls-files', '-s', '-z', '--', ':(top,literal)' + x.repoRel])).toString('utf8').slice(0, 6);
+      if (!old && snapShadow.isSkipped(skips, x.repoRel)) continue; // 没进存底的也不放原文进去，不然结尾看着像被删了
       const oid = (await git(['hash-object', '--no-filters', '-w', '--', x.file])).toString('utf8').trim();
       lines.push(`${/^100/.test(old) ? old : '100644'} ${oid}\t${x.repoRel}`);
     }
@@ -809,7 +852,7 @@ async function takeSnapshotOnce(root, sessionId, tag, opts) {
     }
   }
   const shot = await writeSnapshotTree(ctx, { ...opts, sessionId }, startedAt), { head } = shot;
-  const { tree, used } = opts.originals ? await withOriginals(ctx, shot.tree, opts) : { tree: shot.tree, used: [] };
+  const { tree, used } = opts.originals ? await withOriginals(ctx, shot.tree, opts, shot.skips) : { tree: shot.tree, used: [] };
   const git = makeGit(ctx.gitTop, opts);
   const commitTree = async (parent, msg) => {
     const args = ['-c', 'user.name=vpsc-code', '-c', 'user.email=code@vpsc.local', 'commit-tree', tree];
@@ -827,7 +870,8 @@ async function takeSnapshotOnce(root, sessionId, tag, opts) {
     await git(['update-ref', '--no-deref', '--stdin'], Buffer.from(`update ${baseRef} ${baseCommit}\nupdate ${ref} ${commit}\n`));
   } else await git(['update-ref', '--no-deref', ref, commit]);
   return { isGit: true, ref, commit, tree, ...(baseCommit && { baseCommit }), ...(used.length && { originals: used }),
-    ...(shot.skipped?.length && { skipped: shot.skipped, gitWarning: snapStore.skippedNote(shot.skipped) }) };
+    ...(shot.skipped?.length && { skipped: shot.skipped, gitWarning: snapStore.skippedNote(shot.skipped) }),
+    ...(shot.skips?.length && { bigSkipped: shot.skips, gitWarning: snapShadow.skipNote(shot.skips) }) };
 }
 
 async function promoteUndoRef(root, sessionId, tempTag, commitSha, opts = {}) {
@@ -2069,7 +2113,9 @@ async function diffCommitToWorktree(ctx, gitBase, commitSha, opts = {}) {
       const fullDep = ctx.prefix ? ctx.prefix + '/' + d : d;
       return !trackedRaw.some((f) => f === fullDep || f.startsWith(fullDep + '/'));
     });
-    const pathArgs = ['--', ctx.prefix || '.', ...deps.map((d) => ':(top,exclude,literal)' + (ctx.prefix ? ctx.prefix + '/' + d : d))];
+    // 太大没存进去的（K3）不是「改动过」，不拦恢复
+    const skips = ctx.ext ? [] : snapShadow.loadSkips(ctx).map((x) => x.path);
+    const pathArgs = ['--', ctx.prefix || '.', ...[...deps.map((d) => toRepoRel(d, ctx.prefix)), ...skips].map((d) => ':(top,exclude,literal)' + d)];
     const othersRaw = (await tmpGit(['ls-files', '--others', '--exclude-standard', '-z', ...pathArgs])).toString('utf8').split('\0').filter(Boolean);
     for (const repoRel of othersRaw) {
       const rel = fromRepoRel(repoRel, ctx.prefix);
@@ -3540,6 +3586,8 @@ module.exports = {
   buildFileTree,
   sessionTrackedFiles,
   lstatStrict,
+  runPool,
+  checkSnapshotLoad,
   sameRealPath,
   isInsideCanonical,
   withDirLock,

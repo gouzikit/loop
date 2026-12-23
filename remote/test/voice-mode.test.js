@@ -887,3 +887,18 @@ test('按住说话：语音模式开着时只提示不录；弹窗开着不插�
   assert.equal(KEYS.filter((x) => /(^|\s)Alt\+V\b/i.test(x.keys)).length, 1, 'Alt+V 只这一处用');
   assert.match(SRC, /aria-keyshortcuts="Alt\+V"/);
 });
+
+test('听懂了但没发出去：状态条写真实原因并说明话还在输入框；说不出原因才让再说一次', async () => {
+  for (const [why, note] of [[() => '先选一个可用的文件夹', '听到了，但没发出去：先选一个可用的文件夹（这句话在输入框里）'], [() => '', '没发出去，再说一次'], [undefined, '没发出去，再说一次']]) {
+    const r = modeRig();
+    r.host.sendOk = false; r.host.why = why;
+    const m = r.V.voiceMode(r.host, () => {});
+    await m.enter();
+    r.listenQ.push({ speech: false, texts: ['跑一下测试'] });
+    r.mics[0].sink(loud());
+    await r.settle(m);
+    await until(() => r.sent.length === 1 && m.state === 'listening');
+    assert.equal(m.note, note);
+    m.exit();
+  }
+});

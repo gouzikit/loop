@@ -26,6 +26,7 @@ const hostPlatform = require('./platform/index.js');
 
 const TOOLS = new Set(['codex', 'agy']);
 const QUOTA_MIN = 60e3, QUOTA_FORCE = 15e3;
+const PLAN_KEEP = 12 * 3600e3, PLAN_RETRY = 10 * 60e3; // 套餐名：查到的留半天，没查到的 10 分钟后才再试
 const KEEP_MS = 31 * 864e5;          // 统计最多看 30 天
 const AGY_LINKS = ['.gitconfig', '.ssh', '.local', 'bin', '.config', '.npm', '.cache', '.bashrc', '.profile', 'vps-console'];
 
@@ -252,8 +253,6 @@ function ai({ HOME, CONF_DIR, NAME_RE, listSlotNames, slotPaths, flow, busyChat,
   }
   const win = (w) => w && { percent: w.usedPercent, windowMins: w.windowDurationMins, resetsAt: w.resetsAt ? w.resetsAt * 1000 : null };
   // 反重力额度：跑 `agy usage --json`（账号环境和派单时一样：Linux 换 HOME，Windows 换 USERPROFILE + 文件令牌）
-  const AGY_API = 'https://cloudcode-pa.googleapis.com/v1internal:';
-  const agyProj = new Map();
   function agyUsage(slot, exitEnv) {
     return new Promise((resolve) => {
       const bin = loop ? cli('agy') : AGY;
@@ -274,23 +273,40 @@ function ai({ HOME, CONF_DIR, NAME_RE, listSlotNames, slotPaths, flow, busyChat,
       p.on('close', () => done(null));
     });
   }
-  // 订阅档位（只显示用）：loadCodeAssist，拿不到就不显示；agy usage 刚续过令牌
-  async function agyTier(slot, cacheable) {
-    if (agyProj.has(slot + ':tier')) return agyProj.get(slot + ':tier');
-    let tok; try { tok = JSON.parse(await fsp.readFile(agyLoginFile(slot), 'utf8')).token; } catch { return null; }
-    if (!tok?.access_token) return null;
-    // 这一步是主进程自己发请求，套不上这个号的出口：配了出口（或说不清配没配）就不查，只是少显示一个档位名称
-    try { if (slotExit.bound(CONF_DIR, 'agy', slot).addr) return null; } catch { return null; }
-    const ac = new AbortController(), t = setTimeout(() => ac.abort(), 10e3);
+  // 订阅档位（只显示用）：问反重力自己。它新建会话的结果里带档位名（_meta.antigravity.tier），不发消息、不花额度，也不碰令牌。
+  // 出口和环境跟查额度时一样；查不到只是不显示，原因记日志。新建会话要 6–17 秒，额度不等它：页面拿到额度后带 plan=1 再来要一次
+  const agyPlans = new Map(); // 号 → { at, name, running }
+  async function askAgyPlan(slot) {
+    const bin = loop ? cli('agy') : AGY;
+    if (!bin) throw Error('本机找不到反重力');
+    const exit = quotaEnv ? { env: quotaEnv, async close() {} } : await slotExit.open(CONF_DIR, 'agy', slot);
+    let client;
     try {
-      const r = await fetch(AGY_API + 'loadCodeAssist', { method: 'POST', signal: ac.signal,
-        headers: { authorization: 'Bearer ' + tok.access_token, 'content-type': 'application/json', 'user-agent': 'antigravity' },
-        body: JSON.stringify({ metadata: { ideType: 'ANTIGRAVITY', platform: 'PLATFORM_UNSPECIFIED', pluginType: 'GEMINI' } }) });
-      if (!r.ok) return null;
-      const j = await r.json(), tier = (j.currentTier && (j.currentTier.name || j.currentTier.id)) || null;
-      if (cacheable()) agyProj.set(slot + ':tier', tier);
-      return tier;
-    } catch { return null; } finally { clearTimeout(t); }
+      const [command, args] = platform.accountCommand(bin, capsOf('agy').acp.command), cwd = require('os').tmpdir();
+      const env = exit.env(agyEnv({ ...process.env }, homeOf('agy', slot), { windows: !!platform.windows }));
+      client = require('./acp-client.js').open({ command, args, cwd, env, spawn: spawnFn, timeout: 45e3, grace: 50 });
+      await client.initialize();
+      const name = (await client.newSession({ cwd, mcpServers: [] }))?._meta?.antigravity?.tier?.name;
+      if (typeof name !== 'string' || !name.trim()) throw Error('反重力没有报套餐名');
+      return name.trim().slice(0, 60);
+    } finally {
+      await client?.close().catch(() => { /* 尽力结束 */ });
+      await exit.close();
+    }
+  }
+  async function agyPlan(slot, wait) {
+    let p = agyPlans.get(slot);
+    const fresh = p && (p.running || Date.now() - p.at < (p.name ? PLAN_KEEP : PLAN_RETRY));
+    if (!wait) return (fresh && p.name) || null;
+    if (!fresh) {
+      p = { at: 0, name: null, running: null };
+      agyPlans.set(slot, p);
+      const mine = p;
+      p.running = askAgyPlan(slot).then((name) => { mine.name = name; }, (e) => log(`反重力套餐名没查到（${slot}）：${String(e.message || e).slice(0, 200)}`))
+        .finally(() => { mine.at = Date.now(); mine.running = null; });
+    }
+    await p.running;
+    return agyPlans.get(slot) === p ? p.name : null; // 中途重新登录或移除了：旧结果不算
   }
   async function agyQuota(slot, now, exitEnv) {
     const r = await (agyUsageCmd ? agyUsageCmd(slot, homeOf('agy', slot)) : agyUsage(slot, exitEnv)); // 测试可注入
@@ -300,7 +316,6 @@ function ai({ HOME, CONF_DIR, NAME_RE, listSlotNames, slotPaths, flow, busyChat,
       if (/not (logged|signed) in|log ?in|authenticat|unauthori[sz]ed|\b401\b/i.test(r.out)) return { at: now, error: 'token_expired' };
       return { at: now, error: 'query_failed', detail: '接口没有返回额度' };
     }
-    delete data.plan; // 解析器的 null 是占位。缓存里缺这个字段，才表示还没查过名称。
     return { at: now, data };
   }
 
@@ -308,7 +323,7 @@ function ai({ HOME, CONF_DIR, NAME_RE, listSlotNames, slotPaths, flow, busyChat,
   // 后到的调用方共用已在跑的那次，结果标 shared：读数是对方开查那一刻（at）的，测量用量时不能当成「结束之后」的读数。
   const qRunning = new Map();
   // stale：挑号可接受的缓存年龄。缓存超过常规时限但没超过它时，先拿缓存回去、后台重查（查失败的缓存不这样用）。
-  async function quota(tool, slot, force, importDefault = true, { includePlan = true, stale = 0 } = {}) {
+  async function quota(tool, slot, force, importDefault = true, { includePlan = true, waitPlan = false, stale = 0 } = {}) {
     if (!okTool(tool) || !okSlot(slot)) throw Object.assign(new Error('参数不对'), { status: 400 });
     const viaAgy = tool === 'agy';
     const notice = loop && accountProfileIssue(tool);
@@ -316,12 +331,10 @@ function ai({ HOME, CONF_DIR, NAME_RE, listSlotNames, slotPaths, flow, busyChat,
     if (unavailable(tool, slot)) return { at: Date.now(), error: 'unsupported', detail: platform.agyUnsupported };
     const key = tool + ':' + slot, now = Date.now(), c = qCache.get(key);
     const generation = quotaGeneration.get(key), cacheable = () => quotaGeneration.get(key) === generation;
-    // 挑号、记用量只需额度。先缓存窗口，账号页读到这份缓存时再补订阅名称。
+    // 挑号、记用量只需额度；套餐名另存（agyPlans），不进额度缓存
     async function withPlan(q) {
-      if (!viaAgy || !includePlan || !q.data || Object.hasOwn(q.data, 'plan')) return q;
-      const out = { ...q, data: { ...q.data, plan: await agyTier(slot, cacheable) } };
-      if (cacheable() && qCache.get(key) === q) qCache.set(key, out);
-      return out;
+      if (!viaAgy || !includePlan || !q.data) return q;
+      return { ...q, data: { ...q.data, plan: await agyPlan(slot, waitPlan) } };
     }
     if (c && now - c.at < (force ? QUOTA_FORCE : QUOTA_MIN)) return { ...await withPlan(c), cached: true };
     const running = qRunning.get(key);
@@ -525,7 +538,7 @@ function ai({ HOME, CONF_DIR, NAME_RE, listSlotNames, slotPaths, flow, busyChat,
       const key = tool + ':' + slot;
       qCache.delete(key);
       quotaGeneration.set(key, Symbol());
-      if (tool === 'agy') { agyProj.delete(slot); agyProj.delete(slot + ':tier'); }
+      if (tool === 'agy') agyPlans.delete(slot);
       if (tool === 'claude') clearClaudeQuota?.(slot);
       else if (storedCurrent(tool) === slot && !writeText(curFile(tool), 'default\n')) throw new Error('当前账号重置失败');
       flow?.clearAccount(tool, slot);
@@ -581,7 +594,7 @@ function ai({ HOME, CONF_DIR, NAME_RE, listSlotNames, slotPaths, flow, busyChat,
       Promise.resolve().then(() => loginConsole(tool, dir, cli(tool), undefined, opts)).then(async () => {
         if (fileProfiles && caps.accounts.homeEnv === 'profile-dir') {
           qCache.delete(key); quotaGeneration.set(key, Symbol());
-          agyProj.delete(slot); agyProj.delete(slot + ':tier');
+          agyPlans.delete(slot);
           const marker = platform.agyMarker(dir);
           // 默认号：官方窗口把登录存进系统凭据，登完再导入一次（启动时那次可能早于登录）；旧的「不支持」标记也作废
           if (slot === 'default') { fs.rmSync(marker, { force: true }); platform.importAgyDefault?.(HOME, CONF_DIR, undefined, undefined, { again: true }); }
@@ -640,7 +653,7 @@ function ai({ HOME, CONF_DIR, NAME_RE, listSlotNames, slotPaths, flow, busyChat,
       if (!Object.hasOwn(presets, provider) || (!providerCards && provider !== 'deepseek')) return [400, { error: 'unsupported_provider' }];
       return [200, await balance(provider, q.get('fresh') === '1')];
     }
-    if (p === '/ai/quota' && M === 'GET') return [200, await quota(q.get('tool'), q.get('slot') || 'default', q.get('force') === '1')];
+    if (p === '/ai/quota' && M === 'GET') return [200, await quota(q.get('tool'), q.get('slot') || 'default', q.get('force') === '1', true, { waitPlan: q.get('plan') === '1' })];
     if (p === '/ai/stats' && M === 'GET') return [200, await stats(q.get('tool'), q.get('range') || 'today', q.get('slot') || 'all', Number(q.get('tzo')))];
     return null;
   }

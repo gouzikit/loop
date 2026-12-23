@@ -22,6 +22,17 @@ const { isPrivatePath } = require('./actions.js');
 const { accountHome } = require('./node-proto.js');
 const { agyEnv, executable: accountCliExecutable } = require('./platform/account-cli.js');
 const { open: openAcp, connect: connectAcp } = require('./acp-client.js');
+
+// Codex 的用量 → 上下文占用。它的 inputTokens 已含命中缓存 / 写缓存的部分，outputTokens 已含思考（实录 totalTokens = input + output）：
+// 合计不能再加一遍，分项要拆开
+function codexCtx(u) {
+  const num = (a, b) => Math.max(0, Number(u?.[a] ?? u?.[b]) || 0);
+  const inAll = num('inputTokens', 'input_tokens'), outAll = num('outputTokens', 'output_tokens');
+  const cacheRead = Math.min(inAll, num('cachedInputTokens', 'cached_input_tokens'));
+  const cacheWrite = Math.min(inAll - cacheRead, num('cacheWriteInputTokens', 'cache_write_input_tokens'));
+  const thinking = Math.min(outAll, num('reasoningOutputTokens', 'reasoning_output_tokens'));
+  return { used: inAll + outAll, byType: { input: inAll - cacheRead - cacheWrite, cacheRead, ...(cacheWrite > 0 && { cacheWrite }), output: outAll - thinking, thinking } };
+}
 const acpElicitation = require('./acp-elicitation.js');
 const agySwarm = require('./agy-swarm.js');
 // 主流里这些工具调用说明在跑蜂群（agy 1.6.1 内置技能 native_swarm）
@@ -32,6 +43,11 @@ const { redactStyle } = require('./flow-private-output.js');
 const { readJson, writeJson } = require('./jsonfile.js');
 const writeGate = require('./code-write-gate.js');
 
+// 断线后重连：执行者说「正在重连」以后这么久一点动静都没有，就是连上了却没人回话。Codex 要干等 5 分钟才试下一次、
+// Claude 要 10 分钟（12-23 用真程序实测），所以由回环关掉它重开、续上同一个会话接着做。一轮最多重开 3 次
+const STALL_MS = 120e3, MAX_RELINK = 3;
+const RELINK_TEXT = '刚才网络断了，已经重新连上。接着上一条消息没做完的继续做，已经做完的不要重做。';
+const RELINK_NOTE = '连接断了一直没有回应，已经重新连上接着做。';
 const NON_CLAUDE_BREAKDOWN_REASON = '这家 CLI 不提供按来源的分项';
 const CLAUDE_TASK_TOOLS = ['TaskCreate', 'TaskUpdate', 'TaskList', 'TaskGet'];
 const CLAUDE_TASK_TOOL_SET = new Set(CLAUDE_TASK_TOOLS);
@@ -535,6 +551,7 @@ async function waitStartup(promise, signal) {
 }
 
 function createCodeDriver({
+  stallMs = STALL_MS, // 说了在重连之后，多久没动静就重开（测试里调短）
   intoWaitMs = 20e3, // 结果出来时还有没回执的补充，最多再等这么久
   HOME = os.homedir(),
   CONF_DIR = '',
@@ -956,7 +973,8 @@ function createCodeDriver({
           } catch { /* --version 不可用时忽略 */ }
         }
         const supportsInto = /--replay-user-messages\b/.test(out); // 一轮中途能再送话进去，而且有回执
-        info = { supportsAuto, supportsPromptTool, supportsSettings, supportsInto, ...(version && { version }), probed: true };
+        const supportsPartial = /--include-partial-messages\b/.test(out); // 边写边报：断线后看得出是真连上了还是没人回话
+        info = { supportsAuto, supportsPromptTool, supportsSettings, supportsInto, supportsPartial, ...(version && { version }), probed: true };
       } else if (driver.protocol === 'codex-app-server') {
         info = { appServer: true, probed: true };
       } else if (driver.protocol === 'acp') {
@@ -1356,6 +1374,12 @@ function createCodeDriver({
   }
 
   // ---------------------------------------------------------------- 三家执行轮次
+  const sumTok = (a, b) => {
+    const out = { ...(a || {}) };
+    for (const [k, v] of Object.entries(b || {})) out[k] = typeof v === 'number' ? (Number(out[k]) || 0) + v : v;
+    return a || b ? out : null;
+  };
+
   async function runClaudeTurn(ctx) {
     const {
       sessionId, turnN, executor, cwd, refDirs = [], slot = 'default', pick = '', effort = '',
@@ -1368,7 +1392,7 @@ function createCodeDriver({
 
     const { bin, reason } = resolveBinInfo(executor);
     if (!bin) throw fault(400, reason || '本机未找到 Claude Code，请先安装并登录');
-    const turnImages = loadTurnImages(images);
+    let turnImages = loadTurnImages(images);
     let cbUrl, toolsProbe;
     try {
       cbUrl = await waitStartup(ensurePermServer(), ctx.startupSignal);
@@ -1477,6 +1501,8 @@ function createCodeDriver({
 
     // 这一轮中途能不能再送话进去。命令和 @ 引用照旧走原来的输入方式，免得解析不一样
     const into = Boolean((probeExecutorCli(executor, bin) || {}).supportsInto) && !/^\s*\/|@/.test(promptText);
+    const partial = Boolean((probeExecutorCli(executor, bin) || {}).supportsPartial);
+    let relinks = 0;
     const runOnce = (resumeSid, allowFallback) => new Promise((resolve) => {
       const env = buildExecutorEnv(executor, slot, permSocket ? {
         VPSC_CODE_PERM_URL: cbUrl,
@@ -1494,6 +1520,7 @@ function createCodeDriver({
       ];
       if (turnImages.length || into) cliArgs.push('--input-format', 'stream-json');
       if (into) cliArgs.push('--replay-user-messages');
+      if (partial) cliArgs.push('--include-partial-messages');
       if (hook?.settingsFile) cliArgs.push('--settings', hook.settingsFile);
       if (toolsProbe?.ok && Array.isArray(toolsProbe.tools) && toolsProbe.tools.length) {
         cliArgs.push('--tools', toolsProbe.tools.join(','));
@@ -1562,14 +1589,50 @@ function createCodeDriver({
         return true;
       };
 
+      // 说了在重连、之后一点动静都没有：关掉它，外面续上同一个会话。有步骤（子代理、命令）还在跑就不动它
+      let stallTimer = null, retrying = false, stalled = false, seenSid = resumeSid || '';
+      const openSteps = new Set();
+      const armStall = (ms) => {
+        clearTimeout(stallTimer);
+        if (!partial || !seenSid || relinks >= MAX_RELINK) return;
+        stallTimer = setTimeout(() => {
+          if (run.stopped || !retrying) return;
+          if (openSteps.size) { armStall(stallMs); return; }
+          stalled = true;
+          killProc(p);
+        }, ms);
+        stallTimer.unref?.();
+      };
+      const alive = () => {
+        if (!retrying) return;
+        retrying = false;
+        clearTimeout(stallTimer);
+        onActivity?.('thinking', '思考中');
+      };
+
       const onLine = (line) => {
         try {
           let e;
           try { e = JSON.parse(line); } catch { return; }
           if (!e || typeof e !== 'object') return;
+          if (e.type === 'stream_event') { // 只用来看连接活没活；子代理的不算
+            if (!e.parent_tool_use_id && e.event?.type !== 'message_stop') alive();
+            return;
+          }
           if (typeof e.session_id === 'string' && e.session_id) {
+            seenSid = e.session_id;
             onSid?.(e.session_id);
           }
+          if (e.type === 'system' && e.subtype === 'api_retry') {
+            if (e.parent_tool_use_id) return;
+            const nth = Number(e.attempt) > 0 ? ` ${Number(e.attempt)}${Number(e.max_retries) > 0 ? '/' + Number(e.max_retries) : ''}` : '';
+            const code = Number(e.error_status) || 0;
+            retrying = true;
+            onActivity?.('thinking', (code ? (code === 429 || code >= 500 ? `服务忙（${code}），正在重试` : `请求没成功（${code}），正在重试`) : '连接断了，正在重连') + nth);
+            armStall(stallMs + (Number(e.retry_delay_ms) || 0));
+            return;
+          }
+          if ((e.type === 'assistant' && !e.parent_tool_use_id) || e.type === 'result') alive();
           if (into && e.type === 'user' && e.isReplay) {
             const c = e.message?.content, said = typeof c === 'string' ? c : (Array.isArray(c) ? c : []).map((x) => x?.text || '').join('');
             const i = waiting.findIndex((w) => w.text === said);
@@ -1628,6 +1691,7 @@ function createCodeDriver({
                 gotText = true;
               } else if (block.type === 'tool_use') {
                 stepCount++;
+                if (block.id) openSteps.add(block.id);
                 if (hook && block.id && writeGate.needsGate(block.name, block.input)) {
                   hook.expect.set(block.id, { name: String(block.name || ''), pending: gate.pending });
                 }
@@ -1680,6 +1744,7 @@ function createCodeDriver({
           if (e.type === 'user' && e.message && Array.isArray(e.message.content)) {
             for (const block of e.message.content) {
               if (block.type === 'tool_result' && block.tool_use_id) {
+                openSteps.delete(block.tool_use_id);
                 if (hook?.expect.has(block.tool_use_id)) checkHook(block);
                 onStepEnd?.(block.tool_use_id, block.is_error ? 'error' : 'done', { output: toolOutputText(block.content) });
                 if (pendingTaskCreates.has(block.tool_use_id)) {
@@ -1775,7 +1840,9 @@ function createCodeDriver({
         finished = true;
         flush();
         clearTimeout(inputTimer); inputOpen = false; run.addInput = null;
+        clearTimeout(stallTimer);
         stderrText += stderrDecoder.end();
+        if (stalled && !run.stopped) return resolve({ ok: false, failed: false, relink: seenSid, cost, tok, errText: '' });
         const failed = !run.stopped && (isErr || (Boolean(code) && !gotText));
         const combinedErr = errText || stderrText;
         if (failed && allowFallback && !gotText && stepCount === 0 && isSessionMissingError(combinedErr)) {
@@ -1814,7 +1881,24 @@ function createCodeDriver({
         }
       }
       const canFallback = Boolean(allowFreshOnMissing && ctx.sid);
-      const res = await runOnce(ctx.sid || '', canFallback);
+      let res = await runOnce(ctx.sid || '', canFallback);
+      const before = { cost: 0, tok: null };
+      while (res.relink && !run.stopped) {
+        relinks++;
+        before.cost += res.cost || 0;
+        if (res.tok) before.tok = sumTok(before.tok, res.tok);
+        onSys?.(RELINK_NOTE);
+        onActivity?.('thinking', '重新连上，接着做');
+        const first = { promptText, turnImages };
+        promptText = RELINK_TEXT; turnImages = [];
+        res = await runOnce(res.relink, true);
+        if (res.sessionMissing && !run.stopped) { // 断得太早，那句话还没记进会话：原样再发一次
+          ({ promptText, turnImages } = first);
+          res = await runOnce(ctx.sid || '', canFallback);
+        }
+      }
+      if (res.relink) res = { ok: false, failed: false, cost: res.cost, tok: res.tok, errText: '' };
+      if (relinks) res = { ...res, cost: (res.cost || 0) + before.cost, tok: before.tok ? sumTok(before.tok, res.tok) : res.tok };
       if (res.sessionMissing && !run.stopped) {
         onContextLost?.();
         promptText = ctx.freshPrompt?.() || promptText; // 新会话没有历史：调用方给了带前文的提示就用它
@@ -1960,7 +2044,7 @@ function createCodeDriver({
     let curModel = ctx.model || '';
     let curInit = ctx.init || null;
     let contextLost = false;
-    let swarmTimer = null, swarmClose = () => {};
+    let swarmTimer = null, swarmClose = () => {}, quietTimer = null;
     const connectAbort = new AbortController();
     run.abortConnect = connectAbort;
     run.abortForSaveError = (err) => {
@@ -2220,11 +2304,29 @@ function createCodeDriver({
         else if (!swarmReader) swarmReader = agySwarm.createSwarmReader({ home, sid });
         if (!swarmTimer) { swarmTimer = setInterval(teamPoll, 3000); swarmTimer.unref?.(); }
       };
+      // 反重力断线会自己重连（12-23 掐断实测：约 40 秒换一次连接，恢复后接着答），只是一声不吭：很久没动静就说一句，不替它重开
+      const acpOpen = new Set();
+      let quiet = false;
+      const listen = () => {
+        clearTimeout(quietTimer);
+        if (quiet) { quiet = false; onActivity?.('thinking', '思考中'); }
+        quietTimer = setTimeout(() => {
+          if (run.stopped) return;
+          if (acpOpen.size || swarmOpen.size) { listen(); return; } // 命令、子代理还在跑，没动静是正常的
+          quiet = true;
+          onActivity?.('thinking', '有一会儿没回应了，可能断了线，它会自己重连');
+        }, stallMs);
+        quietTimer.unref?.();
+      };
+      listen();
       const result = await client.prompt(sid, finalPrompt, {
         ...(turnImages.length && { images: turnImages.map((im) => ({ mimeType: im.mime, data: im.data })) }),
         onUpdate(u) {
           try {
             if (!u || typeof u !== 'object') return;
+            listen();
+            if (u.sessionUpdate === 'tool_call' && u.toolCallId) acpOpen.add(u.toolCallId);
+            else if (u.sessionUpdate === 'tool_call_update' && ['completed', 'failed'].includes(u.status)) acpOpen.delete(u.toolCallId);
             if (u.sessionUpdate === 'available_commands_update' && Array.isArray(u.availableCommands)) {
               curInit = {
                 ...(curInit || { tools: [], mcpServers: [], cwd, model: curModel, executor, at: now() }),
@@ -2384,12 +2486,25 @@ function createCodeDriver({
       if (failed) onSys?.(errText, { err: true });
       return { ok: false, failed, cost: 0, tok, errText, ...(contextLost && { contextLost }) };
     } finally {
+      clearTimeout(quietTimer);
       swarmClose(run.stopped ? 'done' : 'error');
       if (client) await client.close().catch(() => { /* 已关闭 */ });
     }
   }
 
   async function runCodexTurn(ctx) {
+    let next = ctx, lost = false;
+    for (let n = 0; ; n++) {
+      const { relink, ...res } = await runCodexOnce({ ...next, relinkLeft: MAX_RELINK - n });
+      lost ||= Boolean(res.contextLost);
+      if (!relink || ctx.run.stopped) return { ...res, ...(lost && { contextLost: true }) };
+      ctx.onSys?.(RELINK_NOTE);
+      ctx.onActivity?.('thinking', '重新连上，接着做');
+      next = { ...ctx, sid: relink, promptText: RELINK_TEXT, images: [], allowFreshOnMissing: false };
+    }
+  }
+
+  async function runCodexOnce(ctx) {
     const {
       executor, cwd, slot = 'default', pick = '', effort = '', permMode, permCap, images = [],
       run, allowFreshOnMissing = false, onPid, onSid, onModel, onInit, onActivity, onText,
@@ -2406,7 +2521,8 @@ function createCodeDriver({
     if (Number.isSafeInteger(client.pid) && client.pid > 0) {
       onPid?.(client.pid);
     }
-    let tok = null;
+    let tok = null, ctxSeen = false; // ctxSeen：这一轮报过上下文占用
+    let stallTimer = null;
     let textBuf = '';
     let curModel = ctx.model || '';
     let curInit = ctx.init || null;
@@ -2439,7 +2555,9 @@ function createCodeDriver({
       const subStepId = (t) => 'codex-agent:' + String(t).slice(0, 100);
       const subStarted = new Set();
       let subReplies = 0;
+      const openItems = new Set();
       const startItemStep = (it, parent) => {
+        openItems.add(it.id);
         const toolName = it.type === 'mcpToolCall' || it.type === 'mcp_tool_call'
           ? 'mcp__' + (it.server || 'mcp') + '__' + (it.tool || 'call')
           : it.type;
@@ -2454,9 +2572,23 @@ function createCodeDriver({
           status: 'running',
         });
       };
-      const endItemStep = (it) => onStepEnd?.(it.id, it.status === 'failed' || it.status === 'declined' ? 'error' : 'done', {
-        output: toolOutputText(it.aggregatedOutput ?? it.aggregated_output ?? it.result ?? it.error),
-      });
+      const endItemStep = (it) => {
+        openItems.delete(it.id);
+        onStepEnd?.(it.id, it.status === 'failed' || it.status === 'declined' ? 'error' : 'done', {
+          output: toolOutputText(it.aggregatedOutput ?? it.aggregated_output ?? it.result ?? it.error),
+        });
+      };
+      // 说了在重连、之后一点动静都没有：这个程序不等了，外面重开一个续上同一条线程。有命令、子代理还在跑就不动它
+      const armStall = () => {
+        clearTimeout(stallTimer);
+        if (!(ctx.relinkLeft > 0)) return;
+        stallTimer = setTimeout(() => {
+          if (run.stopped) return;
+          if (openItems.size || subStarted.size) { armStall(); return; }
+          turnDoneReject(Object.assign(Error('连接断了一直没有回应'), { stalled: true }));
+        }, stallMs);
+        stallTimer.unref?.();
+      };
       const subAgentStart = (agentTid, agentPath, model) => {
         if (!agentTid || subStarted.has(agentTid)) return;
         subStarted.add(agentTid);
@@ -2491,6 +2623,7 @@ function createCodeDriver({
           try {
             const ntid = typeof params?.threadId === 'string' ? params.threadId : method === 'thread/started' && typeof params?.thread?.id === 'string' ? params.thread.id : '';
             if (ntid && mainTid && ntid !== mainTid) { onSubThread(method, params, ntid); return; }
+            if (stallTimer && /^(?:item|turn)\//.test(method)) { clearTimeout(stallTimer); stallTimer = null; onActivity?.('thinking', '思考中'); }
             if (method === 'thread/started' && params?.thread?.id) {
               if (!mainTid) mainTid = String(params.thread.id);
               onSid?.(String(params.thread.id));
@@ -2554,24 +2687,15 @@ function createCodeDriver({
               }
             } else if (method === 'thread/tokenUsage/updated' && params?.tokenUsage) {
               const u = params.tokenUsage;
-              const src = u.last || u.total || u;
-              const input = Number(src.inputTokens ?? src.input_tokens) || 0;
-              const cacheRead = Number(src.cachedInputTokens ?? src.cached_input_tokens) || 0;
-              const cacheWrite = Number(src.cacheWriteInputTokens ?? src.cache_write_input_tokens) || 0;
-              const output = Number(src.outputTokens ?? src.output_tokens) || 0;
-              const thinking = Number(src.reasoningOutputTokens ?? src.reasoning_output_tokens) || 0;
-              const used = Number(u.total?.inputTokens ?? u.last?.inputTokens ?? u.input_tokens ?? 0) + Number(u.total?.cachedInputTokens ?? u.last?.cachedInputTokens ?? 0);
+              // last = 最近一次请求，就是现在的上下文；total 是整条线程从头累计的，聊几轮就几百万，不能当上下文（12-23 实例 2M / 258k）
+              const { used, byType } = codexCtx(u.last || (u.total ? {} : u));
               const patch = {
                 ctxBreakdown: null,
                 ctxBreakdownSource: null,
                 ctxBreakdownReason: NON_CLAUDE_BREAKDOWN_REASON,
               };
-              if (used > 0) { patch.ctx = used; patch.ctxUpdatedAt = now(); }
+              if (used > 0) { ctxSeen = true; patch.ctx = used; patch.ctxByType = byType; patch.ctxUpdatedAt = now(); }
               if (Number(u.modelContextWindow) > 0) patch.ctxMax = Number(u.modelContextWindow);
-              if (input || cacheRead || cacheWrite || output || thinking) {
-                patch.ctxByType = { input, cacheRead, ...(cacheWrite > 0 && { cacheWrite }), output, thinking };
-                patch.ctxUpdatedAt = now();
-              }
               onContext?.(patch);
             } else if (method === 'turn/completed') {
               flushBuf();
@@ -2584,14 +2708,12 @@ function createCodeDriver({
                 const u = params.usage;
                 const input = Number(u.input_tokens ?? u.inputTokens) || 0;
                 const cacheRead = Number(u.cached_input_tokens ?? u.cachedInputTokens) || 0;
-                const cacheWrite = Number(u.cache_write_input_tokens ?? u.cacheWriteInputTokens) || 0;
                 const output = Number(u.output_tokens ?? u.outputTokens) || 0;
                 const thinking = Number(u.reasoning_output_tokens ?? u.reasoningOutputTokens) || 0;
                 tok = { in: input, out: output, cached: cacheRead, ...(thinking > 0 && { thinking }) };
-                if (input > 0) { patch.ctx = input + cacheRead; patch.ctxUpdatedAt = now(); }
-                if (input || cacheRead || cacheWrite || output || thinking) {
-                  patch.ctxByType = { input, cacheRead, ...(cacheWrite > 0 && { cacheWrite }), output, thinking };
-                }
+                // 这是一整轮的合计；轮里报过上下文就以那个为准
+                const c = codexCtx(u);
+                if (!ctxSeen && c.used > 0) { patch.ctx = c.used; patch.ctxByType = c.byType; patch.ctxUpdatedAt = now(); }
               }
               onContext?.(patch);
               if (params?.turn?.status === 'failed' || params?.error) {
@@ -2604,6 +2726,7 @@ function createCodeDriver({
               // 断线了它会自己重连，这一轮还在；没说完的半句话重连后会从头再说。真连不上时会再发一条不重试的
               textBuf = '';
               onActivity?.('thinking', ('连接断了，正在重连 ' + (/\d+\/\d+/.exec(params.error?.message || '') || [''])[0]).trim());
+              armStall();
             } else if (method === 'error' || method === 'turn/failed') {
               turnDoneReject(Error(params?.error?.message || params?.message || 'Codex 执行失败'));
             }
@@ -2748,11 +2871,13 @@ function createCodeDriver({
       return { ok: !run.stopped, failed: false, cost: 0, tok, errText: '', ...(run.turnId && { turnId: run.turnId }), ...(contextLost && { contextLost }) };
     } catch (e) {
       flushBuf();
+      if (e?.stalled && !run.stopped) return { ok: false, failed: false, cost: 0, tok, errText: '', relink: run.threadId, ...(contextLost && { contextLost }) };
       failed = !run.stopped;
       errText = e.message || 'Codex 执行失败';
       if (failed) onSys?.(errText, { err: true });
       return { ok: false, failed, cost: 0, tok, errText, ...(contextLost && { contextLost }) };
     } finally {
+      clearTimeout(stallTimer);
       run.addInput = null;
       if (client) await client.close().catch(() => { /* 已关闭 */ });
     }

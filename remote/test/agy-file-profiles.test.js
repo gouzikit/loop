@@ -20,6 +20,7 @@ function temp(t) {
 const fakeHost = () => ({ ...win, windows: true, privateDir() {}, importAgyDefault() {},
   accountExecutable: () => process.execPath, accountProcess: () => '' });
 const secret = () => crypto.randomBytes(24).toString('hex');
+const { agyAcp } = require('./agy-acp-fake.js');
 const auth = () => ({ token: { access_token: secret(), refresh_token: secret() }, id_token_email: secret() + '@example.invalid' });
 const put = (home, slot, data) => fs.writeFileSync(win.agyFile(home, slot, true), JSON.stringify(data));
 const query = slot => new URLSearchParams({ tool: 'agy', slot });
@@ -174,11 +175,13 @@ test('登录退出但没有文件会持久停用，重登后恢复额度与挑�
   const home = temp(t), logs = [], beats = [], slots = [], data = auth(), host = fakeHost();
   let success = false;
   let usageCalls = 0;
+  const plans = [];
   const usageOut = JSON.stringify({ status: 'SUCCESS', command: { name: 'usage', data: { groups: [{ name: 'Gemini Models', buckets: [
     { window: 'weekly', remaining_fraction: 0.9, reset_time: new Date(Date.now() + 86400000).toISOString() },
     { window: '5h', remaining_fraction: 0.7, reset_time: new Date(Date.now() + 60000).toISOString() }] }] } } });
   const make = () => createAi({ HOME: home, CONF_DIR: home, NAME_RE: /^[\w-]+$/, loop: true, platform: host,
     agyUsageCmd: async () => { usageCalls++; return { out: usageOut }; },
+    spawn: (_exe, args, o) => { plans.push({ args, env: o.env }); return agyAcp({ name: 'Google AI Pro', id: 'g1-pro-tier' }); },
     log: s => logs.push(s), beat: (...args) => beats.push(args), loginConsole: async (_tool, dir) => {
       slots.push(dir);
       if (success) put(home, 'two', data);
@@ -199,35 +202,35 @@ test('登录退出但没有文件会持久停用，重登后恢复额度与挑�
   put(home, 'two', data); // 外部出现文件仍不能抹掉失败记录。
   const info = (await api.list('agy')).accounts.find(a => a.slot === 'two');
   assert.equal(info.issue, win.agyUnsupported); assert.ok(!info.loggedIn);
-  let requests = 0;
-  t.mock.method(globalThis, 'fetch', async url => {
-    requests++;
-    return { status: 200, ok: true, json: async () => (url.endsWith('loadCodeAssist') ? { currentTier: { name: 'Pro' } } : {}) };
-  });
+  t.mock.method(globalThis, 'fetch', async () => { throw Error('查额度和套餐名都不该自己发请求'); });
   const pick = require('../flow-acct-cost.js')({ file: path.join(home, 'cost'), getAi: () => api, beat() {} });
   assert.ok(!(await pick.select({ executor: 'agy' })).slot);
   assert.equal((await api.quota('agy', 'two', true)).error, 'unsupported');
-  assert.equal(requests, 0); assert.equal(usageCalls, 0);
+  assert.equal(plans.length, 0); assert.equal(usageCalls, 0);
   success = true;
   assert.ok((await login()).ok);
   assert.deepEqual(slots, Array(2).fill(path.join(home, '.agy-homes', 'two')));
-  // 开始和结束一轮都要核对额度，不必等只用于显示订阅名的网络请求。
+  // 开始和结束一轮都要核对额度，不必为了只用于显示的订阅名去开会话。
   const job = { executor: 'agy' };
   assert.equal((await pick.select(job, { claim: true })).slot, 'two');
-  assert.equal(usageCalls, 1); assert.equal(requests, 0);
+  assert.equal(usageCalls, 1); assert.equal(plans.length, 0);
   assert.ok(pick.inUse('agy', 'two'));
   const later = Date.now() + 16000; // 跨过 15 秒强制刷新缓存，确保结算也真的查了第二次额度。
   const time = t.mock.method(Date, 'now', () => later);
   await pick.finish(job);
   assert.equal(pick.inUse('agy', 'two'), '');
-  assert.equal(usageCalls, 2); assert.equal(requests, 0);
-  const q = await api.quota('agy', 'two', true), listed = await api.list('agy'); result.push(q);
+  assert.equal(usageCalls, 2); assert.equal(plans.length, 0);
+  assert.equal((await api.quota('agy', 'two', true)).data.plan, null, '没查过名称：先回额度，不等');
+  assert.equal(plans.length, 0);
+  const q = await api.quota('agy', 'two', true, true, { waitPlan: true }), listed = await api.list('agy'); result.push(q);
   // 账号页要能看出是哪个号：邮箱只许出现在账号列表里，令牌哪里都不许有
   assert.equal(listed.accounts.find(a => a.slot === 'two').email, data.id_token_email);
   for (const value of [data.token.access_token, data.token.refresh_token]) assert.ok(!JSON.stringify(listed).includes(value));
   time.mock.restore();
   assert.equal(q.cached, true, '账号页共享挑号的额度缓存，仍能补齐订阅名');
-  assert.equal(q.data.five_hour.percent, 30); assert.equal(usageCalls, 2); assert.equal(requests, 1); assert.equal(q.data.plan, 'Pro');
+  assert.equal(q.data.five_hour.percent, 30); assert.equal(usageCalls, 2); assert.equal(plans.length, 1); assert.equal(q.data.plan, 'Google AI Pro');
+  assert.equal((await api.quota('agy', 'two', true)).data.plan, 'Google AI Pro', '查到过就直接带上');
+  assert.equal(plans.length, 1);
   assert.equal((await pick.select({ executor: 'agy' })).slot, 'two');
   await post(api, 'current', { slot: 'two' }); assert.equal(api.current('agy'), 'two');
   await post(api, 'current', { slot: 'default' });

@@ -283,3 +283,37 @@ test('空闲刷新接进会话：一轮结束空下来刷新外置存底；两�
   assert.equal(rc, 200, rr.error);
   assert.equal(fs.readFileSync(path.join(h.proj, 'hand.txt'), 'utf8'), '手改\n', '手改的文件还在');
 });
+
+test('自带 Git 的项目（K2、K3）：打开会话后台建常驻索引、一轮结束再刷；太大没存的只说一次', async (t) => {
+  const snapShadow = require('../snap-shadow.js');
+  const h = sessionHarness(t, { idleMs: 200 });
+  plain(h.proj, 'init', '-q'); plain(h.proj, 'add', '-A');
+  plain(h.proj, '-c', 'user.name=t', '-c', 'user.email=t@example.com', 'commit', '-qm', 'base');
+  fs.mkdirSync(path.join(h.proj, 'media'));
+  fs.writeFileSync(path.join(h.proj, 'media', 'movie.bin'), '');
+  fs.truncateSync(path.join(h.proj, 'media', 'movie.bin'), Math.round(2.1 * 1024 ** 3)); // 只占个大小，不会真去读
+  const real = fs.realpathSync.native(h.proj);
+  const ctx = { realRoot: real, gitCommonDir: path.join(real, '.git') };
+  const [c, s] = await h.post('/flow/code/session', { action: 'create', executor: 'claude', cwd: h.proj, permMode: 'auto-edit' });
+  assert.equal(c, 200, s.error);
+  await h.detail(s.id);
+  await waitFor(() => snapShadow.isReady(ctx), { timeout: 60000, message: '打开会话没建常驻索引' });
+  const index = path.join(snapShadow.dirOf(ctx), 'index');
+  const send = async (text) => {
+    const [code, b] = await h.post('/flow/code/session', { action: 'send', id: s.id, text });
+    assert.equal(code, 200, b.error);
+    return h.idle(s.id);
+  };
+  const notes = (d) => d.msgs.filter((m) => m.role === 'sys' && /太大，没有存进存底/.test(m.text));
+  const one = await send('[WRITE] 改一下');
+  assert.equal(one.turns.at(-1).canRevert, true);
+  assert.equal(notes(one).length, 1, '建会话和第一条消息合起来只说一次');
+  assert.match(notes(one)[0].text, /media/);
+  // 一轮结束后手改的文件，空着的时候就收进索引
+  const was = fs.statSync(index).mtimeMs;
+  fs.writeFileSync(path.join(h.proj, 'hand.txt'), '手改');
+  const two = await send('[WRITE] 再改一下，长一点');
+  assert.equal(notes(two).length, 1, '同一处不重复说');
+  await waitFor(() => fs.statSync(index).mtimeMs > was, { timeout: 30000, message: '一轮结束没刷索引' });
+  assert.match(cp.execFileSync('git', ['status', '--porcelain', '--', 'media'], { cwd: h.proj, encoding: 'utf8' }), /\?\? media/, '用户自己的 Git 不受影响');
+});

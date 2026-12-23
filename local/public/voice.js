@@ -745,7 +745,10 @@
       let ok = false;
       try { ok = await host.send(t); } catch { ok = false; }
       if (!m.on) return;
-      if (ok === false) set('listening', '没发出去，再说一次');
+      if (ok !== false) return;
+      // 听懂了但没发成：说清原因。能说出原因的地方，这句话都还留在输入框里，不用再说一遍
+      const why = host.why ? String(host.why() || '').trim() : '';
+      set('listening', why ? '听到了，但没发出去：' + clip(why, 60) + '（这句话在输入框里）' : '没发出去，再说一次');
     }
     // 活不是从这里发出去的（先跑了才开语音模式、换到正在跑的会话、打字发的、待发里自己开跑的）：
     // 也算在干活，别把旁边的话当新消息发出去。正说到一半的不接：那句是它空着时开始说的，照发
@@ -921,7 +924,7 @@
       paintBar();
     };
     const dict = dictation(opts.input, opts.hints, paint);
-    const vm = opts.mode ? voiceMode({ send: opts.mode.send, stop: opts.mode.stop, add: opts.mode.add, approve: opts.mode.approve, sess: opts.mode.sess, hints: opts.hints, answer: opts.mode.answer || answerByForm, active:() => document.contains(slot) && !slot.hidden && (!opts.mode.active || opts.mode.active()) }, paint) : null;
+    const vm = opts.mode ? voiceMode({ send: opts.mode.send, stop: opts.mode.stop, add: opts.mode.add, approve: opts.mode.approve, why: opts.mode.why, sess: opts.mode.sess, hints: opts.hints, answer: opts.mode.answer || answerByForm, active:() => document.contains(slot) && !slot.hidden && (!opts.mode.active || opts.mode.active()) }, paint) : null;
     const nLive = (bar, on) => bar.classList.toggle('live', Boolean(on));
     // 听写时的临时文字：输入框上方一行，说完就撤；最后插进去的以整段识别为准
     function paintLive(host) {

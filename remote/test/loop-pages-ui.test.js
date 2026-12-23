@@ -821,3 +821,20 @@ test('用量图点选：点一根看那一小时和占比，左右键换小时�
   const n = stopped; key('Tab'); key('ArrowLeft', { ctrlKey: true }); assert.equal(stopped, n); assert.equal(h.A.hour, 3);
   h.A.hour = undefined; key('ArrowLeft'); assert.equal(h.A.hour, 2, '第一下先停在最多的那一小时');
 });
+
+test('反重力套餐名后补：额度先显示，名称到了再贴上；刷新时不闪掉；查不到不影响额度', async () => {
+  let plan = deferred(); const urls = [];
+  const quota = { data: { plan: null, groups: [{ name: 'Gemini', five: { percent: 20 } }] } };
+  const h = page({ vps: async url => { urls.push(url); return url.startsWith('/ai/quota') ? (url.includes('plan=1') ? plan.promise : quota) : url.startsWith('/ai/accounts?tool=agy') ? { accounts: [{ loggedIn: true, slot: 'a' }] } : url === '/flow/status' ? {} : { accounts: [] }; } });
+  h.ctx.S.features.quotaProbe = true;
+  await h.load(false);
+  assert.equal(h.A.q['agy:a'].w[0].left, 80, '名称没回来，额度已经有了');
+  assert.equal(h.A.q['agy:a'].plan, '');
+  plan.resolve({ data: { ...quota.data, plan: 'Google AI Pro' } }); await tick(); await tick();
+  assert.equal(h.A.q['agy:a'].plan, 'Google AI Pro');
+  plan = deferred(); await h.load(true);
+  assert.equal(h.A.q['agy:a'].plan, 'Google AI Pro', '再次刷新先留着上次的名称');
+  plan.reject(Error('断了')); await tick(); await tick();
+  assert.equal(h.A.q['agy:a'].w[0].left, 80);
+  assert.equal(urls.filter(u => u.includes('plan=1')).length, 2);
+});

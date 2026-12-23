@@ -17,7 +17,7 @@ function code(handler, extra = {}, phone = false) {
   if (phone) h.ctx.document.documentElement.dataset.phone = '1';
   h.run('const FL = { nodes: [] }');
   h.store.set(h.ctx.LPUX.GUIDE_KEY, '1');
-  const p = h.load('code', 'CM, P, waitPicks, voiceSend, voiceStop, voiceAdd, voiceApprove, checkRevision, acctPicked, stop, narrowTopHtml, build, usePlayground, changeSession, refresh, loadSess, loadList, loadCaps, projects, envOf, fixDir, dirReady, sideHtml, obBar, paintPad, paintPicks, paintPanels, paintComposer, openMenu, renderMenu, sizeSide, pick, pickDir, streamHtml, guide, guideClose, send, syncDraft, dk, attachments, queueAct, attachFiles, paintImgs, addImg, decide, pendingHtml, sideTab, paintSide, loadView, changesTab, changesHtml, loadFiles, filesTab, readFile, rewind, editSave, rewindUndo, revertFile, revertTurn, viewKey, imgUrl, bigImg, loadModels, fitMenu, fillMenu, setSess, forkAt, bringBack, rowMenu, rowAct, sideAsk, copyContent, download, cmds, plusMenu, paintNarrowList, openFile, mountFile, cmPvHtml, renderSub, openFam, closeMenu, phoneDirEntries, phoneDirBlock, rowMenuTitle, loadSrc, stepBody, loadTools, pluginHtml, plugToggle, cmdList, actHtml, ctxMenu, paintCtxU, paintQuota, paintQBar, qbarRefresh, act, editDrafts, askDrafts');
+  const p = h.load('code', 'CM, P, waitPicks, voiceSend, voiceWhy, voiceStop, voiceAdd, voiceApprove, checkRevision, acctPicked, stop, narrowTopHtml, build, usePlayground, changeSession, refresh, loadSess, loadList, loadCaps, projects, envOf, fixDir, dirReady, sideHtml, obBar, paintPad, paintPicks, paintPanels, paintComposer, openMenu, renderMenu, sizeSide, pick, pickDir, streamHtml, guide, guideClose, send, syncDraft, dk, attachments, queueAct, attachFiles, paintImgs, addImg, decide, pendingHtml, sideTab, paintSide, loadView, changesTab, changesHtml, loadFiles, filesTab, readFile, rewind, editSave, rewindUndo, revertFile, revertTurn, viewKey, imgUrl, bigImg, loadModels, fitMenu, fillMenu, setSess, forkAt, bringBack, rowMenu, rowAct, sideAsk, copyContent, download, cmds, plusMenu, paintNarrowList, openFile, mountFile, cmPvHtml, renderSub, openFam, closeMenu, phoneDirEntries, phoneDirBlock, rowMenuTitle, loadSrc, stepBody, loadTools, pluginHtml, plugToggle, cmdList, actHtml, ctxMenu, paintCtxU, paintQuota, paintQBar, qbarRefresh, act, editDrafts, askDrafts');
   return { ...h, ...p, ux: h.ctx.LPUX };
 }
 
@@ -5461,4 +5461,18 @@ test('侧面板重画后焦点还在原来那个标签上（文件列表、改�
   h.ctx.document.activeElement = { closest: (q) => (q === '#cm-side .cm-tab' ? { dataset: { v: 'side' } } : null) };
   h.paintSide(); assert.match(side.innerHTML, /class="cm-tab"/); assert.equal(focused, 'side');
   focused = ''; h.add('cm-input').focus(); side.dataset.h = ''; h.paintSide(); assert.equal(focused, '');
+});
+
+test('语音这句没发成：能说出接口报的原因，话留在输入框；下一句发成了就不再带旧原因', async () => {
+  let bad = true;
+  const h = code((k, b) => { if (b?.action === 'send') { if (bad) throw Error('创建快照失败'); return { id: s1 }; } return k.startsWith('session?') ? detail(s1) : undefined; });
+  const t = editor(h, s1);
+  assert.equal(await h.voiceSend('说的这句'), false);
+  assert.match(h.voiceWhy(), /创建快照失败/); assert.equal(t.value, '原稿\n说的这句');
+  assert.equal(await h.voiceSend('说的这句'), false); assert.equal(t.value, '原稿\n说的这句', '重说同一句不重复攒');
+  t.value = ''; bad = false;
+  assert.equal(await h.voiceSend('再说一句'), true);
+  assert.equal(h.voiceWhy(), '');
+  t.disabled = true; h.CM.sendErr = '旧的';
+  assert.equal(await h.voiceSend('锁着时说的'), false); assert.equal(h.voiceWhy(), '', '没放进输入框就不说在里面');
 });

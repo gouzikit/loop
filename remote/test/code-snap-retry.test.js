@@ -36,3 +36,17 @@ test('快照的 git 超时：放宽时限自动再拍一次，拍成功、新文
   assert.ok(files.includes('new.txt'));
 });
 
+
+test('没忽略的文件太大：不写对象、不重试，直接说出是哪个文件夹；忽略以后照常拍', async (t) => {
+  const dir = repo(t), sid = 'cs33333333-3333-4333-8333-333333333333', seen = [];
+  fs.mkdirSync(path.join(dir, 'out', 'sub'), { recursive: true });
+  fs.writeFileSync(path.join(dir, 'out', 'a.bin'), Buffer.alloc(3000));
+  fs.writeFileSync(path.join(dir, 'out', 'sub', 'b.bin'), Buffer.alloc(3000));
+  const opts = { maxBytes: 5000, onGitSpawn: (a) => seen.push(a[0]) };
+  await assert.rejects(codeView.takeSnapshot(dir, sid, 'base', opts), (e) => e.code === 'snap_too_big' && /out\/ 里有 2 个要存的文件.*\.gitignore/.test(e.message));
+  assert.ok(!seen.includes('hash-object'), '没有白写对象');
+  assert.equal(seen.filter((x) => x === 'ls-files').length <= 3, true, '没有再拍一遍');
+  fs.writeFileSync(path.join(dir, '.gitignore'), 'out/\n');
+  const snap = await codeView.takeSnapshot(dir, sid, 'base', opts);
+  assert.ok(snap.isGit && /^[0-9a-f]{40}$/.test(snap.commit));
+});

@@ -594,3 +594,25 @@ test('写闸门：git 选项的值不能冒充只读子命令（A9）', () => {
   for (const c of ['git status', 'git --no-pager log -3', 'git diff HEAD~1', 'git show HEAD | head -5']) assert.equal(isReadOnlyCommand(c), true, c);
   for (const c of ['git diff --ext-diff', 'git diff --textconv', 'git -c diff.external=evil diff', 'git --config foo diff']) assert.equal(isReadOnlyCommand(c), false, c);
 });
+
+test('开跑前快照拍不完（文件太大 / 放宽后仍超时）：话照常发出去，这一轮记不能一键恢复和原因；别的错照旧退回', async (t) => {
+  const codeView = require('../code-view.js');
+  for (const [err, note] of [
+    [{ status: 413, code: 'snap_too_big', message: '文件太大，存底跑不完：out/ 里有 2 个要存的文件' }, /不能一键恢复：文件太大，存底跑不完：out\//],
+    [{ status: 504, message: 'Git 命令执行超时' }, /不能一键恢复：拍轮前快照失败：Git 命令执行超时/],
+  ]) {
+    const h = harness(t, { base: 'now', grace: 60000 }); // 宽限内就有结果：走「先存底再开跑」那条路，和 Codex 自动一样
+    const mock = t.mock.method(codeView, 'takeSnapshot', async () => { throw Object.assign(Error(err.message), err); });
+    const [c, b] = await h.post('/flow/code/session', { action: 'send', executor: 'claude', cwd: h.proj, permMode: 'auto-edit', text: '看一下' });
+    assert.equal(c, 200, b.error);
+    const d = await h.idle(b.id);
+    mock.mock.restore();
+    assert.equal(d.turns.at(-1).status, 'completed');
+    assert.equal(d.turns.at(-1).canRevert, false);
+    assert.equal(d.msgs.filter((m) => m.role === 'user').length, 1);
+    assert.equal(d.msgs.filter((m) => m.role === 'sys' && note.test(m.text)).length, 1);
+  }
+  const h = harness(t, { base: 'now', grace: 60000 });
+  t.mock.method(codeView, 'takeSnapshot', async () => { throw Object.assign(Error('读盘出错'), { status: 500 }); });
+  await assert.rejects(async () => { const [c, b] = await h.post('/flow/code/session', { action: 'send', executor: 'claude', cwd: h.proj, permMode: 'auto-edit', text: '看一下' }); if (c !== 200) throw Error(b.error); }, /读盘出错/);
+});

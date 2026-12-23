@@ -149,6 +149,9 @@ async function loadAiQuota(tool, slot, force) {
   const k = tool + ':' + slot;
   try { AI.quota[k] = await vps(`/ai/quota?tool=${tool}&slot=${encodeURIComponent(slot)}${force ? '&force=1' : ''}`); } catch (e) { AI.quota[k] = { error: 'query_failed', detail: friendlyErr(e) }; }
   renderAiList(tool);
+  // 反重力的套餐名要另外问，十几秒才回来：额度先显示，名称到了再补
+  const u = AI.quota[k];
+  if (tool === 'agy' && u.data && !u.data.plan) vps(`/ai/quota?tool=agy&slot=${encodeURIComponent(slot)}&plan=1`).then((r) => { if (AI.quota[k] === u && r.data?.plan) { u.data.plan = r.data.plan; renderAiList(tool); } }).catch(() => { /* 只是少显示一个名称 */ });
 }
 const fmtDay = (ts) => { const d = new Date(ts); return `${d.getMonth() + 1}月${d.getDate()}日`; };
 function aiQuotaHtml(tool, a) {

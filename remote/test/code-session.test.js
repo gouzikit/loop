@@ -2185,7 +2185,8 @@ test('三家执行者收发与续接、工具全开、对话流步骤汇总与�
   assert.equal(xd1.context.connectors[0].name, 'docs');
   assert.equal(xd1.context.breakdown, null);
   assert.equal(xd1.context.breakdownReason, '这家 CLI 不提供按来源的分项');
-  assert.deepEqual(xd1.context.byType, { input: 300, cacheRead: 50, cacheWrite: 20, output: 40, thinking: 15 });
+  assert.deepEqual(xd1.context.byType, { input: 230, cacheRead: 50, cacheWrite: 20, output: 25, thinking: 15 });
+  assert.equal(xd1.context.used, 340, '输入已含缓存、输出已含思考，不重复加');
   const [xc2] = await h.post('/flow/code/session', { action: 'send', id: xb1.id, text: '续接 Codex' });
   assert.equal(xc2, 200);
   const xd2 = await waitUntil(async () => {

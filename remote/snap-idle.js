@@ -165,7 +165,7 @@ async function refreshStore(store, { bin, signal, guard = () => true, looseMax =
  * touch(store) 在每次要用这个存底时调：中止在跑 / 排着的刷新（它只写临时索引，中止不留痕），还没到点的往后推 delayMs；
  * cancel: true 连没到点的也取消（新的一轮开始了：这一轮结束会重新排）。
  */
-function createIdleRefresher({ queue, delayMs = IDLE_MS, busy = () => false, refresh = refreshStore, bin, now = Date.now, log = () => {} } = {}) {
+function createIdleRefresher({ queue, delayMs = IDLE_MS, busy = () => false, refresh = refreshStore, accept = (store) => require('./snap-store.js').isExt(store), bin, now = Date.now, log = () => {} } = {}) {
   const timers = new Map();
   const lastUse = new Map();
   function touch(store, { cancel = false } = {}) {
@@ -177,7 +177,7 @@ function createIdleRefresher({ queue, delayMs = IDLE_MS, busy = () => false, ref
     queue.cancel(task => task.key === key, '存底又要用了');
   }
   function schedule(store, wait = delayMs) {
-    if (!require('./snap-store.js').isExt(store)) return false;
+    if (!accept(store)) return false;
     const key = storeKey(store);
     const old = timers.get(key);
     if (old) clearTimeout(old);
@@ -200,4 +200,4 @@ function createIdleRefresher({ queue, delayMs = IDLE_MS, busy = () => false, ref
   return { touch, schedule, close, pending: store => timers.has(storeKey(store)) };
 }
 
-module.exports = { createQueue, createIdleRefresher, refreshStore, gitRunner, runner, storeKey, IDLE_MS, LOOSE_MAX };
+module.exports = { lower, createQueue, createIdleRefresher, refreshStore, gitRunner, runner, storeKey, IDLE_MS, LOOSE_MAX };

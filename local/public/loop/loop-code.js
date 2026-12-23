@@ -777,7 +777,7 @@
       input: () => $id('cm-input'),
       hints: () => { const d = String(CM.dir || '').replace(/[\\/]+$/, ''); return d ? [d.split(/[\\/]/).pop()] : []; },
       bar: () => $id('cm-voice')?.closest('.lp-composer'),
-      mode: { send: voiceSend, stop: voiceStop, add: voiceAdd, approve: voiceApprove, sess: S0, active: onCode },
+      mode: { send: voiceSend, stop: voiceStop, add: voiceAdd, approve: voiceApprove, why: voiceWhy, sess: S0, active: onCode },
     }) || null;
   }
   // 语音模式里「补充一句」：进待发，后端同时送进正在跑的这一轮（送得进的话）。不碰输入框里的草稿
@@ -799,11 +799,17 @@
     if (!deskStartup() && !S0()?.running || !pCan('POST', '/flow/code/session', 'stop')) return false;
     return await stop() !== null;
   }
+  // 上一句为什么没发出去：接口报的错优先，没有就是输入框旁边那行提示（没选文件夹、图片还在传…）。
+  // 话没留在眼前这个输入框里就不给原因：状态条会说「在输入框里」
+  const voiceWhy = () => (CM.voiceKept ? CM.sendErr || $id('cm-hint')?.textContent || '' : '');
   // 语音模式说完一句：当一条消息发出去，输入框里原来的草稿留着
   async function voiceSend(text) {
     const t = $id('cm-input');
+    CM.sendErr = ''; CM.voiceKept = false;
     if (!t || t.disabled) return false;
     const prev = t.value, key = dk(), fresh = !CM.id;
+    // 没发成：说的这句接在原来的草稿后面，不用重说；重说了同一句也只留一份
+    const keep = (ok, now) => [prev, ok ? now : prev.split('\n').includes(text) ? '' : text].filter(Boolean).join('\n');
     t.value = text;
     await send();
     const cur = $id('cm-input');
@@ -811,12 +817,12 @@
     const made = fresh && CM.id && (S0()?.msgs || []).some((m) => m.role === 'user' && m.text === text);
     if (cur && (dk() === key || made)) {
       const ok = cur.value !== text;
-      if (!ok || prev) { cur.value = [prev, ok ? cur.value : ''].filter(Boolean).join('\n'); UX.draftPut(dk(), cur.value); paintSend(); }
+      if (!ok || prev) { cur.value = keep(ok, cur.value); CM.voiceKept = !ok; UX.draftPut(dk(), cur.value); paintSend(); }
       return ok;
     }
     // 等的时候切走了：只动原来那份草稿，不碰现在这个输入框
     const left = UX.draftGet(key), ok = left !== text;
-    if (!ok || prev) UX.draftPut(key, [prev, ok ? left : ''].filter(Boolean).join('\n'));
+    if (!ok || prev) UX.draftPut(key, keep(ok, left));
     return ok;
   }
   // 草稿：新会话一份、每个会话一份（切过去再回来还在）
@@ -2020,7 +2026,7 @@
     const w = (r) => Math.max(0, Math.min(100, share(r)));
     G.used.forEach((r, i) => { r.col = CTX_COL[i % CTX_COL.length]; });
     // 已用的分项一组，下面灰色的「自动压缩缓冲区 / 可用空间」一组，延后加载的（工具名单之类）写「—」
-    const li = (r) => `<li${r.reserve || r.deferred ? ' class="g"' : ''}><span class="sw" style="--c:${r.reserve ? 'var(--line-2)' : r.deferred ? 'transparent' : r.col}"></span><span class="t">${esc(r.name)}</span><span class="n">${r.deferred ? '—' : esc(kTok1(r.tokens))}</span><span class="p">${r.deferred ? '—' : c.used || r.pct != null ? Math.round(share(r) * 10) / 10 + '%' : '—'}</span></li>`;
+    const li = (r) => `<li${r.reserve || r.deferred ? ' class="g"' : ''}><span class="ck" style="--c:${r.reserve ? 'var(--line-2)' : r.deferred ? 'transparent' : r.col}"></span><span class="t">${esc(r.name)}</span><span class="n">${r.deferred ? '—' : esc(kTok1(r.tokens))}</span><span class="p">${r.deferred ? '—' : c.used || r.pct != null ? Math.round(share(r) * 10) / 10 + '%' : '—'}</span></li>`;
     const rows = G.used.length || G.rest.length ? G.used.map(li).join('') + (G.used.length && G.rest.length ? '<li class="cm-ctx-gap" aria-hidden="true"></li>' : '') + G.rest.map(li).join('') : '';
     // 横条：已用的分项按色排在左边，自动压缩缓冲区灰色贴最右，中间空着的就是可用空间
     const auto = G.rest.find((r) => r.reserve && /压缩|autocompact/i.test(r.name));
@@ -2057,7 +2063,7 @@
     }
     const li = (r) => {
       const srv = r.server || '', nm = r.tool ? r.tool.replace(/^mcp__.+?__/, '') : srv;
-      return `<li title="${esc(r.tool || srv)}"><span class="sw" style="--c:transparent"></span><span class="t">${esc(nm)}${r.tool && srv ? ` <small>${esc(srv)}</small>` : ''}</span><span class="n">${esc(kTok1(r.tokens))}</span><span class="p">${Math.round(r.tokens / den * 1000) / 10}%</span></li>`;
+      return `<li title="${esc(r.tool || srv)}"><span class="ck" style="--c:transparent"></span><span class="t">${esc(nm)}${r.tool && srv ? ` <small>${esc(srv)}</small>` : ''}</span><span class="n">${esc(kTok1(r.tokens))}</span><span class="p">${Math.round(r.tokens / den * 1000) / 10}%</span></li>`;
     };
     return `<details class="cm-ctx-mcp" data-k="ctx-mcp"><summary>MCP 工具 · ${L.length} 个</summary><ul class="cm-ctx-list">${L.map(li).join('')}</ul></details>`;
   }
@@ -3237,6 +3243,7 @@
         const errMsg = e && e.code === 'pc_only' ? (String(e.message || '').trim() || '这一步要到电脑上做') : friendlyErr(e);
         if (here() || (key === dk() && onCode())) { hint('发送失败：' + errMsg); fail(e); } else toast('上一份草稿没发出。' + errMsg, 'err');
       } else {
+        if (!delivered) CM.sendErr = friendlyErr(e);
         if (!delivered) clearPhoneOpt(true); // 撤掉气泡，那句话并回输入框（已经发出去的不放回，免得重发）
         if (here()) { hint(''); fail(e); } else toast('上一份草稿没发出。' + friendlyErr(e), 'err');
       }
