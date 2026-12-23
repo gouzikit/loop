@@ -236,3 +236,13 @@ test('§10 vc：3900 不在时自动连回环 3920；窗口动作退出码 3 且
   assert.equal(sshCalls.length, 1);
   assert.equal(JSON.parse(offStatus.out).nodesOnline, 1);
 });
+
+test('vc 默认到回环真正放令牌的目录去找（和 local/edition.js 的 CONTROL_DIR 一致）', (t) => {
+  const { execFileSync } = require('node:child_process');
+  const dir = temp(t);
+  const code = "process.stdout.write(JSON.stringify([require('./local/edition.js').CONTROL_DIR, require('./bin/vc.js').defaultLoopState()]))";
+  const out = execFileSync(process.execPath, ['-e', code], { cwd: path.resolve(__dirname, '../..'), encoding: 'utf8',
+    env: { ...process.env, VPSC_EDITION: 'loop', VPSC_DATA: dir, VPSC_CONF_DIR: '' } });
+  const [control, used] = JSON.parse(out);
+  assert.equal(used, control);
+});

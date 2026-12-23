@@ -37,6 +37,8 @@ const ROPE = 'systemctl stop flow-fw-undo.timer 2>/dev/null; echo ok';
 // 令牌经 SSH 标准输入交给 worker 导入，不落执行机临时文件；旧登记（接过别的回环）作废。
 // 用 join -（读 fd 0）不用 /dev/stdin：worker 打不开 root 会话的管道
 const JOIN = 'rm -f /home/worker/.vpsc-node/node.token; runuser -u worker -- /opt/node22/bin/node /opt/vps-console/local/node-cli.js join - && systemctl enable --now flow-node && echo VPSC_JOIN_OK';
+// 放好节点程序后装工作区守卫（装机脚本放好的 flow-guard-install）：守卫文件在程序包里，装机那一步还没有
+const GUARD_INSTALL = '/usr/local/sbin/flow-guard-install && echo VPSC_GUARD_OK';
 // 节点上线后装 Claude、Codex（装机脚本放好的更新器，见 tools/worker/install.sh）。官方包从 npm 下载，不碰账号；没装成的定时器接着装
 const CLI_INSTALL = '/usr/local/sbin/flow-cli-update install && echo VPSC_CLI_OK';
 const WIPE = ['.vpsc-node', '.codex', '.codex-*', '.claude', '.claude-*', '.claude.json', '.gemini', '.config/opencode', '.local/share/opencode']
@@ -113,4 +115,4 @@ if(!r.ok)return done({error:'专属出口不通：'+String(r.error||'').slice(0,
 if(r.isIPv6)return done({error:'专属出口是 IPv6，账号要固定在一个 IPv4 住宅出口上'});
 done({ip:r.ip||'',country:r.country||'',city:r.city||'',org:r.org||''});});`);
 
-module.exports = { sshBin, BOOT, UNPACK, ROPE, JOIN, WIPE, doorScript, removeScript, q, EXITS_READ, EXITS_PROBE, EXITS_SAVE, LOGIN_CHECK, CLI_INSTALL };
+module.exports = { sshBin, BOOT, UNPACK, ROPE, JOIN, WIPE, doorScript, removeScript, q, EXITS_READ, EXITS_PROBE, EXITS_SAVE, LOGIN_CHECK, CLI_INSTALL, GUARD_INSTALL };

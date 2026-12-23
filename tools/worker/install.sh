@@ -407,6 +407,12 @@ systemctl is-active --quiet flow-node && systemctl restart flow-node || true
 # Install the workspace guard as a root-owned immutable input for both direct
 # Claude sessions and bwrap sessions. The policy lives outside worker's home so
 # a child process cannot replace it and relaunch with a wider root set.
+# 新机器装机时节点程序还没放上来，守卫文件要等程序包到了才有：做成单独的脚本，回环放好程序后调用，没装成就不登记节点。
+cat > /usr/local/sbin/flow-guard-install <<'EOF'
+#!/bin/bash
+# flow 执行节点（install.sh 生成，重跑会覆盖）
+set -euo pipefail
+WORKER=worker
 GUARD_SRC=/opt/vps-console/remote/workspace-sandbox-guard.mjs
 GUARD_DIR=/usr/local/lib/claude-defender
 GUARD_DST=$GUARD_DIR/workspace-sandbox-guard.mjs
@@ -429,4 +435,8 @@ else
   echo 'workspace guard source missing, refusing to advertise a protected worker'
   exit 1
 fi
+EOF
+chmod 755 /usr/local/sbin/flow-guard-install
+if [ -d /opt/vps-console/remote ]; then /usr/local/sbin/flow-guard-install
+else echo '节点程序还没放上来，工作区守卫等放好程序后再装'; fi
 echo '装机完成。节点登记后 systemctl enable --now flow-node。'

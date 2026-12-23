@@ -46,7 +46,7 @@ function loadConfig(root = ROOT) {
 function defaultLoopState() {
   const appData = process.env.APPDATA || path.join(os.homedir(), 'AppData', 'Roaming');
   const dataDir = process.env.VPSC_DATA || path.join(appData, require('../remote/features.js').loopBrand.data);
-  return path.join(dataDir, 'state');
+  return path.join(dataDir, 'control'); // 回环的控制面在本机，令牌放 control（见 local/server.js 的 callerDir）
 }
 
 function defaultSshRunner(cfg) {
@@ -439,4 +439,4 @@ if (require.main === module) {
   );
 }
 
-module.exports = { runVc, parseActionArgs, formatHelp, probeLocalConsole };
+module.exports = { runVc, parseActionArgs, formatHelp, probeLocalConsole, defaultLoopState };

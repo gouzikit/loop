@@ -44,6 +44,7 @@ function fakeSsh(script = {}) {
       if (/bash \/root\/vpsc-install.sh/.test(command)) return script.install ? script.install(call, finish) : finish('== 1/9 系统包\n== 9/9 节点服务\n');
       if (/flow-fw-undo/.test(command)) return finish('ok\n');
       if (/VPSC_CODE_OK|node -e/.test(command) && !/node-cli/.test(command)) return finish('VPSC_CODE_OK\n');
+      if (/VPSC_GUARD_OK/.test(command)) return script.guard ? script.guard(call, finish) : finish('workspace sandbox guard installed\nVPSC_GUARD_OK\n');
       if (/node-cli.js join/.test(command)) return script.join ? script.join(call, finish) : finish('VPSC_JOIN_OK\n');
       if (/VPSC_CLI_OK/.test(command)) return script.cli ? script.cli(call, finish) : finish('codex：已换到 1.2.3\nVPSC_CLI_OK\n');
       if (/VPSC_DOOR/.test(command)) return script.door === undefined ? finish('VPSC_DOOR keys\n') : script.door ? finish('VPSC_DOOR ' + script.door + '\n') : finish('', 255, 'timed out');
@@ -118,6 +119,22 @@ test('root + 密码：一路走完；密码只给登录那一步的环境，不�
   assert.match(fs.readFileSync(path.join(dir, 'vps', 'known_hosts'), 'utf8'), /^vpsc-exec-a ssh-ed25519 /);
   const [v] = h.view();
   assert.deepEqual([v.name, v.enabled, v.pending, v.online, v.fingerprint], ['exec-a', true, false, true, FP]);
+});
+
+test('工作区守卫在放好节点程序之后、登记之前装；没装成就停下，不登记节点', async (t) => {
+  const ok = setup(t);
+  await ok.h.add({ ...base }, () => {});
+  const order = ok.ssh.calls.map((c) => String(c.args.at(-1)));
+  const at = (re) => order.findIndex((x) => re.test(x));
+  assert.ok(at(/bash \/root\/vpsc-install.sh/) < at(/VPSC_CODE_OK/) && at(/VPSC_CODE_OK/) < at(/VPSC_GUARD_OK/) && at(/VPSC_GUARD_OK/) < at(/node-cli.js join/), order.join('\n').slice(0, 2000));
+  const bad = setup(t, { guard: (call, finish) => finish('', 1, 'workspace guard source missing') });
+  await assert.rejects(bad.h.add({ ...base }, () => {}), /守卫/);
+  assert.deepEqual(bad.posts, []);
+  // 装机脚本自己不能因为程序包还没到就失败
+  const sh = fs.readFileSync(path.join(__dirname, '..', '..', 'tools', 'worker', 'install.sh'), 'utf8').replace(/\r/g, '');
+  const [, script, after] = /flow-guard-install <<'EOF'\n([\s\S]*?)\nEOF\n([\s\S]*)$/.exec(sh);
+  assert.match(script, /refusing to advertise[\s\S]*exit 1/);
+  assert.match(after, /if \[ -d \/opt\/vps-console\/remote \]; then \/usr\/local\/sbin\/flow-guard-install\nelse echo/);
 });
 
 test('主机指纹和人确认的不一致：直接停，不留记录和钥匙', async (t) => {

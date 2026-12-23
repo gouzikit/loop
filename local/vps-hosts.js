@@ -221,6 +221,8 @@ function hosts(dir, { getPort, signedPost, nodeInfo = () => null, spawn = requir
       const pkg = archive();
       const code = await ssh(o.name, '/opt/node22/bin/node -e ' + q(UNPACK) + ' ' + pkg.sha256, { input: pkg.bytes, timeout: 180000 });
       if (!/VPSC_CODE_OK/.test(code.out)) throw Error('放节点程序失败：' + lastLine(code));
+      const guard = await ssh(o.name, remote.GUARD_INSTALL, { timeout: 60000 });
+      if (!/VPSC_GUARD_OK/.test(guard.out)) throw Error('装工作区守卫失败：' + lastLine(guard));
 
       step('登记节点，启动');
       const reg = await signedPost('/flow/nodes', { action: 'add', id: o.name, name: o.name, remote: true });
