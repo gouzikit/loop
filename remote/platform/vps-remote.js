@@ -114,5 +114,13 @@ const r=await require('/opt/vps-console/local/slot-proxy.js').probeExitIp(url,{t
 if(!r.ok)return done({error:'专属出口不通：'+String(r.error||'').slice(0,200)});
 if(r.isIPv6)return done({error:'专属出口是 IPv6，账号要固定在一个 IPv4 住宅出口上'});
 done({ip:r.ip||'',country:r.country||'',city:r.city||'',org:r.org||''});});`);
+// 登录用的临时转接（local/vps-login-window.js）：在 worker 自己的 0700 目录里开一个 socket，只有 SSH 上的 root 连得到，转给这个号的专属出口；
+// 代理账密不离开执行机，连接一断（标准输入结束）就退出并删掉 socket
+const LOGIN_BRIDGE = asWorker(`const c=require('/opt/vps-console/local/node-config.js'),x=require('/opt/vps-console/remote/sandbox.js'),p=require('/opt/vps-console/local/slot-proxy.js');
+process.umask(0o077);const say=s=>process.stdout.write(s+'\\n');let buf='',sock='';
+const bye=()=>{try{if(sock)require('fs').unlinkSync(sock);}catch{}process.exit();};for(const s of ['SIGHUP','SIGTERM'])process.on(s,bye);process.stdin.on('end',bye).on('error',bye);
+process.stdin.on('data',d=>{if(sock)return;buf+=d;const i=buf.indexOf('\\n');if(i<0)return;const b=JSON.parse(buf.slice(0,i));sock=b.sock;
+const url=c.hasSlotProxy(c.read('/home/worker/.vpsc-node'),b.executor,b.slot);if(!url){say('VPSC_BRIDGE_ERR 这个号没配专属出口');return bye();}
+x.outboundProxy(x.upstreamTarget,t=>p.connectThroughProxy(url,t.host,t.port,15000),{requireAuth:false}).listen({path:sock}).then(()=>say('VPSC_BRIDGE_UP'),e=>{say('VPSC_BRIDGE_ERR 转接没开起来：'+(e.code||'未知错误'));bye();});});`);
 
-module.exports = { sshBin, BOOT, UNPACK, ROPE, JOIN, WIPE, doorScript, removeScript, q, EXITS_READ, EXITS_PROBE, EXITS_SAVE, LOGIN_CHECK, CLI_INSTALL, GUARD_INSTALL };
+module.exports = { sshBin, BOOT, UNPACK, ROPE, JOIN, WIPE, doorScript, removeScript, q, EXITS_READ, EXITS_PROBE, EXITS_SAVE, LOGIN_CHECK, LOGIN_BRIDGE, CLI_INSTALL, GUARD_INSTALL };

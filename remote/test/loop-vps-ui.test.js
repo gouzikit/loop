@@ -334,6 +334,11 @@ test('账号出口里登录：存好出口的号才有按钮；拦下时说原�
   await press('claude/2');
   assert.deepEqual(h.calls.filter((c) => c[1]?.action === 'login').at(-1)[1], { action: 'login', name: 'exec-a', executor: 'claude', slot: '2' });
   assert.match(h.html(), /出口已核对：203\.0\.113\.9 · X · US/);
+  for (const [browser, want] of [[{ ok: true }, /复制到刚打开的隔离窗口里打开，别直接点/], [{ ok: false, error: '<出口对不上>' }, /隔离窗口没打开（&lt;出口对不上&gt;）/]]) {
+    h.B.posts.login = () => ({ ok: true, exit: { ip: '203.0.113.9' }, browser });
+    await press('claude/2');
+    assert.match(h.html(), want);
+  }
   // 等的时候别的行改了还没存：读回登录状态不能冲掉
   h.X.rows[at('claude/default')].pick = 'drop';
   cur = { ...cur, loggedIn: { claude: ['default', '2'] } };

@@ -337,9 +337,10 @@
       stopWait();
       X.busy = 'login'; X.wait = { key: rowKey(row) }; X.note = ''; xPaint();
       try {
-        const { exit } = await call({ action: 'login', name, executor: row.ex, slot: row.slot });
+        const { exit, browser } = await call({ action: 'login', name, executor: row.ex, slot: row.slot });
         if (run !== X.run) return;
-        X.note = `出口已核对：${[exit.ip, exit.city, exit.country].filter(Boolean).join(' · ')}。在弹出的黑色窗口里照提示登录 ${EX_NAME[row.ex]} · ${row.slot}，里面的链接请用这个号平时用的浏览器打开。`;
+        X.note = `出口已核对：${[exit.ip, exit.city, exit.country].filter(Boolean).join(' · ')}。在弹出的黑色窗口里照提示登录 ${EX_NAME[row.ex]} · ${row.slot}，${browser?.ok ? '里面的链接复制到刚打开的隔离窗口里打开，别直接点：直接点会用你平时的浏览器，走的不是这个出口。'
+          : browser ? `隔离窗口没打开（${browser.error}）。用平时的浏览器打开链接，走的是你电脑自己的网络。` : '里面的链接请用这个号平时用的浏览器打开。'}`;
         X.wait.left = loggedIn(row) ? 0 : 120; // 重新登录看不出变化，不等
       } catch (e) { if (run !== X.run) return; X.err = errText(e); X.wait = null; }
       X.busy = false; xPaint();

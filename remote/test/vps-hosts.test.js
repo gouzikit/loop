@@ -272,6 +272,24 @@ test('接上以后装 Claude 和 Codex：没装成只提示，不撤销接入', 
   assert.deepEqual(bad.h.view().map((h) => [h.enabled, h.pending]), [[true, false]]);
 });
 
+test('隔离窗口的线：只放开这一条本机转发，用自管的配置连；停回环、移除执行机都收线', async (t) => {
+  const { h, ssh } = setup(t, {});
+  assert.throws(() => h.openBridge('exec-a', 41001, '/x.sock'), /没有这台执行机/);
+  await h.add({ ...base }, () => {});
+  h.openBridge('exec-a', 41001, '/x.sock');
+  const c = ssh.calls.at(-1), i = c.args.indexOf('-L');
+  assert.deepEqual(c.args.slice(0, 2), ['-F', h.sshConfig()]);
+  assert.equal(c.args[i + 1], '127.0.0.1:41001:/x.sock'); assert.equal(c.args.filter((a) => /^-[LRD]$/.test(a)).length, 1);
+  assert.ok(c.args.includes('ClearAllForwardings=no') && c.args.includes('ExitOnForwardFailure=yes'));
+  assert.equal(c.args.at(-2), 'vpsc-exec-a'); assert.match(c.args.at(-1), /^runuser -u worker -- .*VPSC_BRIDGE_UP/s);
+  h.stop();
+  assert.equal(c.killed, true);
+  h.openBridge('exec-a', 41002, '/y.sock');
+  const again = ssh.calls.at(-1);
+  await h.remove('exec-a');
+  assert.equal(again.killed, true);
+});
+
 test('登录终端：用自管的 ssh_config 和别名连，执行机那头带 --own-exit；没装完、版本不一致、参数不对都不开', async (t) => {
   const opened = [];
   let info = { online: true };

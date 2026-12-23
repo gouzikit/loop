@@ -67,7 +67,7 @@ function why(r) {
 }
 const upstreamKey = (url) => { try { const u = new URL(url); return `${u.hostname}:${u.port}:${decodeURIComponent(u.username)}`; } catch { return url; } };
 
-function exits({ runOn, openLogin, localConfig = () => ({}), clashFile = defaultClashFile(), now = Date.now } = {}) {
+function exits({ runOn, openLogin, openWindow = async () => null, localConfig = () => ({}), clashFile = defaultClashFile(), now = Date.now } = {}) {
   const verified = new Map(); // 名字 → { hash, stamp, at }
 
   async function get(name) {
@@ -153,7 +153,8 @@ function exits({ runOn, openLogin, localConfig = () => ({}), clashFile = default
     verified.delete(name);
     return get(name);
   }
-  // 登录一个号：先在执行机上确认它自己的出口是通的，才开登录终端。允许过机房直连的机器也一样，这里从不直连
+  // 登录一个号：先在执行机上确认它自己的出口是通的，才开隔离窗口和登录终端。允许过机房直连的机器也一样，这里从不直连。
+  // 隔离窗口没开成不拦登录，原因交给页面说清楚
   async function login(name, executor, slot) {
     if (!nodeConfig.ids.includes(executor)) throw Error('执行者无效');
     if (typeof slot !== 'string' || !SLOT_RE.test(slot)) throw Error('账号名无效');
@@ -162,8 +163,10 @@ function exits({ runOn, openLogin, localConfig = () => ({}), clashFile = default
     if (!m) throw Error('没有开始登录，执行机上查不了出口：' + why(r));
     const exit = JSON.parse(m[1]);
     if (exit.error) throw Error('没有开始登录：' + exit.error);
+    let browser = null;
+    try { browser = await openWindow(name, executor, slot, exit.ip); } catch (e) { browser = { ok: false, error: e.message }; }
     await openLogin(name, executor, slot);
-    return { ok: true, exit };
+    return { ok: true, exit, ...(browser && { browser }) };
   }
   return { get, importClash, test, save, login, DIRECT_ACK };
 }

@@ -13,6 +13,7 @@ const crypto = require('node:crypto');
 const { AsyncLocalStorage } = require('node:async_hooks');
 const { execFile, spawn } = require('node:child_process');
 const exec = require('node:util').promisify(execFile);
+const { setTimeout: delay } = require('node:timers/promises');
 const platform = require('./platform/index.js');
 const flowView = require('./flow-view.js');
 const flowFile = require('./flow-file.js');
@@ -277,6 +278,11 @@ function resolveGitCmd(bin, args) {
 }
 
 const snapIdle = () => require('./snap-idle.js'); // 只有后台建索引才用到（降低优先级）
+// 几个 Git 同时往一个仓库写同一个对象，Windows 会让其中一个报「没有权限」（R1223-I7）。对象按内容命名，整条命令重跑结果一样，
+// 等别人写完再来；真的没权限，约一秒后照旧报原来的错
+const OBJECT_RACE = /(?:unable to write (?:loose object )?file|unable to create temporary file|insufficient permission for adding an object)[^\n]*(?:Permission denied|repository database)/i;
+const OBJECT_WRITERS = new Set(['add', 'hash-object', 'update-index', 'write-tree', 'commit-tree']);
+const RACE_WAITS = [100, 300, 700];
 function makeGit(root, { bin = 'git', env, indexFile, timeout = 25000, onGitSpawn = null, signal, low = false } = {}) {
   const baseEnv = gitEnvOf(env);
   if (indexFile) baseEnv.GIT_INDEX_FILE = indexFile;
@@ -291,6 +297,15 @@ function makeGit(root, { bin = 'git', env, indexFile, timeout = 25000, onGitSpaw
     '-c', 'log.showSignature=false',
   ];
   return async function git(args, input, callOpts = {}) {
+    for (let i = 0; ; i++) {
+      try { return await once(args, input, callOpts); }
+      catch (e) {
+        if (i >= RACE_WAITS.length || signal?.aborted || !args.some((a) => OBJECT_WRITERS.has(a)) || !OBJECT_RACE.test(`${e?.message || ''}\n${e?.stderr || ''}`)) throw e;
+        await delay(RACE_WAITS[i] * (0.5 + Math.random()), undefined, { signal }); // 错开，别又撞在一起
+      }
+    }
+  };
+  async function once(args, input, callOpts) {
     signal?.throwIfAborted();
     if (typeof onGitSpawn === 'function') onGitSpawn(args);
     signal?.throwIfAborted();

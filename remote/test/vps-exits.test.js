@@ -202,6 +202,21 @@ test('登录按钮：执行机上核对出口通过才开终端；没配、不�
   assert.deepEqual(opened, [['exec-a', 'claude', '2']]);
 });
 
+test('登录按钮：先开隔离窗口再开终端；窗口没开成照样能登，原因带回页面；出口没通过两样都不开', async () => {
+  const log = [];
+  let reply = { ip: '203.0.113.9' }, fail = '';
+  const ex = exits({ runOn: async () => ({ code: 0, err: '', out: 'VPSC_LOGIN' + JSON.stringify(reply) + '\n' }), openLogin: async () => { log.push('终端'); },
+    openWindow: async (...a) => { log.push(a.join(' ')); if (fail) throw Error(fail); return { ok: true }; } });
+  assert.deepEqual((await ex.login('exec-a', 'claude', '2')).browser, { ok: true });
+  assert.deepEqual(log.splice(0), ['exec-a claude 2 203.0.113.9', '终端']);
+  fail = '出口对不上';
+  assert.deepEqual((await ex.login('exec-a', 'claude', '2')).browser, { ok: false, error: '出口对不上' });
+  assert.deepEqual(log.splice(0), ['exec-a claude 2 203.0.113.9', '终端']);
+  reply = { error: '专属出口不通' };
+  await assert.rejects(ex.login('exec-a', 'claude', '2'), /专属出口不通/);
+  assert.deepEqual(log, []);
+});
+
 test('执行机上真跑登录前检查：允许过机房直连、配了公共代理也不放过没有专属出口的号；读回来带装没装、登没登', (t) => {
   const remote = require('../platform/vps-remote.js');
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'vps-exits-login-'));

@@ -50,3 +50,30 @@ test('没忽略的文件太大：不写对象、不重试，直接说出是哪�
   const snap = await codeView.takeSnapshot(dir, sid, 'base', opts);
   assert.ok(snap.isGit && /^[0-9a-f]{40}$/.test(snap.commit));
 });
+
+// R1223-I7：几个会话同时存底，Windows 上抢写同一个对象会有一个报「没有权限」
+test('写对象时撞上别的 Git：等一下重跑；一直不行报原来的错；读命令、别的错和已中止的不重试', async (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'vpsc-objrace-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const script = path.join(dir, 'git.js'), count = path.join(dir, 'n');
+  fs.writeFileSync(script, `const fs = require('fs'), [count, bad, text] = process.argv.slice(2);
+const n = Number(fs.existsSync(count) && fs.readFileSync(count, 'utf8')) + 1; fs.writeFileSync(count, String(n));
+process.stdin.resume(); if (n <= Number(bad)) { process.stderr.write(text); process.exitCode = 128; } else process.stdout.write('好了'); process.stdin.destroy();`);
+  const RACE = 'error: unable to write file G:/s/git/objects/ab/cd: Permission denied\nfatal: adding files failed';
+  const run = async (bad, text, args, input, o = {}) => {
+    fs.rmSync(count, { force: true });
+    const git = codeView.makeGit(dir, { bin: { cmd: process.execPath, args: [script, count, String(bad), text] }, ...o });
+    let out = '', err = null;
+    try { out = (await git(args, input)).toString('utf8'); } catch (e) { err = e; }
+    return { out, text: err ? err.message + (err.stderr || '') : '', n: Number(fs.readFileSync(count, 'utf8')) };
+  };
+  const [plain, piped] = [await run(1, RACE, ['add', '-A']), await run(2, RACE, ['update-index', '-z', '--stdin'], Buffer.from('x'))];
+  assert.deepEqual([plain.out, plain.n, piped.out, piped.n], ['好了', 2, '好了', 3]);
+  const never = await run(99, RACE, ['add', '-A']);
+  assert.equal(never.n, 4); assert.match(never.text, /Permission denied/);
+  assert.equal((await run(99, RACE, ['ls-files'])).n, 1);
+  assert.equal((await run(99, 'error: open("a.txt"): Permission denied', ['add', '-A'])).n, 1, '项目里的文件读不了，不是撞车');
+  const ac = new AbortController();
+  const stopped = await run(99, RACE, ['write-tree'], undefined, { signal: ac.signal, onGitSpawn: () => { if (fs.existsSync(count)) ac.abort(Error('点了停止')); } });
+  assert.equal(stopped.n, 1);
+});

@@ -58,6 +58,7 @@ function hosts(dir, { getPort, signedPost, nodeInfo = () => null, spawn = requir
   const alias = (name, tunnel) => 'vpsc-' + name + (tunnel ? '-tunnel' : '');
   let list = null;
   const tunnels = new Map();
+  const bridges = new Set(); // 登录用的隔离窗口走的线：{ name, proc }
   const jobs = new Map(); // 添加进度：页面轮询
   const updates = new Map(); // 名字 → { running, next, error }：自动更新节流
   let adding = null;
@@ -317,6 +318,18 @@ function hosts(dir, { getPort, signedPost, nodeInfo = () => null, spawn = requir
       t.backoff = Math.min(t.backoff * 2, 60000);
     });
   }
+  // 隔离窗口登录用：本机端口 → 执行机上的临时转接。只有这一条放开转发，配置里管理钥匙默认全关
+  function openBridge(name, port, sock) {
+    const h = load().find((x) => x.name === name);
+    if (!h || h.pending) throw Error('没有这台执行机，或还没装完');
+    writeSsh();
+    const p = spawn(sshBin('ssh', plat), ['-F', sshConfig, '-T', '-o', 'ClearAllForwardings=no', '-o', 'ExitOnForwardFailure=yes',
+      '-L', `127.0.0.1:${port}:${sock}`, alias(name), remote.LOGIN_BRIDGE], { stdio: ['pipe', 'pipe', 'pipe'], windowsHide: true, env: sshEnv() });
+    const b = { name, proc: p };
+    bridges.add(b); p.once('close', () => bridges.delete(b));
+    return p;
+  }
+  function stopBridges(name) { for (const b of bridges) if (!name || b.name === name) { try { b.proc.kill(); } catch { /* 已退出 */ } } }
   // 回环更新后执行机代码落后：等它空闲，经自管的 root 钥匙送新代码（执行机上的系统服务负责替换，报到失败自动回退）
   async function update(name) {
     const h = load().find((x) => x.name === name);
@@ -363,7 +376,7 @@ function hosts(dir, { getPort, signedPost, nodeInfo = () => null, spawn = requir
     sync();
     timer = setInterval(sync, 15000); timer.unref?.();
   }
-  function stop() { clearInterval(timer); timer = null; for (const name of [...tunnels.keys()]) stopTunnel(name); }
+  function stop() { clearInterval(timer); timer = null; for (const name of [...tunnels.keys()]) stopTunnel(name); stopBridges(); }
 
   function view() {
     return load().map((h) => {
@@ -388,7 +401,7 @@ function hosts(dir, { getPort, signedPost, nodeInfo = () => null, spawn = requir
     const door = pub && /VPSC_DOOR (\w+)/.exec((await ssh(name, remote.doorScript(pub), { timeout: 30000 })).out)?.[1];
     if (door === 'none') throw Error('没有移除：服务器只剩回环这把管理钥匙能登，撤掉你就进不去了。请先在服务器上加一把你自己的 SSH 钥匙，再来移除');
     try { await signedPost('/flow/nodes', { action: 'remove', id: name, name }); } catch (e) { if (!/未登记|无效/.test(e.message)) throw e; }
-    stopTunnel(name);
+    stopTunnel(name); stopBridges(name);
     // 没问出来（多半是连不上）就不去撤钥匙
     const r = await ssh(name, remote.removeScript(door ? pub : '', wipe, door === 'password'), { timeout: 60000 });
     const cleaned = /VPSC_RM_OK/.test(r.out), kept = forget(name, !cleaned || !door);
@@ -415,7 +428,7 @@ function hosts(dir, { getPort, signedPost, nodeInfo = () => null, spawn = requir
     await terminal(alias(name), executor, slot, { config: sshConfig });
   }
 
-  return { probe, openLogin, startAdd, addStatus, add, view, toggle, remove, update, exec, start, stop, sync, sshConfig: () => sshConfig, alias,
+  return { probe, openLogin, openBridge, startAdd, addStatus, add, view, toggle, remove, update, exec, start, stop, sync, sshConfig: () => sshConfig, alias,
     _t: { tunnels, load, writeSsh, keygen } };
 }
 
