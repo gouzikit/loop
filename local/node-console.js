@@ -194,7 +194,8 @@ function controller(dir, getPort, signedPost, direct, { schedule = platform.wind
     const gateway = gatewayState(dir, st, pid, running);
     const online = config.enabled && Boolean(st.online) && running && Date.now() - st.lastSeen < 90000;
     const since = running ? fs.statSync(path.join(dir, 'node.lock'), { throwIfNoEntry: false })?.mtimeMs : child && spawnedAt;
-    const starting = config.enabled && !online && Date.now() - (since || 0) < 180000;
+    // 刚启动三分钟内，或者进程还在按时报到（检测慢、正在重连），都不是离线
+    const starting = config.enabled && !online && (Date.now() - (since || 0) < 180000 || running && Date.now() - (st.beatAt || 0) < 60000);
     const { slots, validEffective } = require('../remote/run-slots.js');
     const effective = validEffective(st.effective) ? st.effective :
       { ...slots({ cap: settings.capOf(config), auto: config.autoConcurrency, running: 0, queued: 0 }), memFree: null, cpu: null };

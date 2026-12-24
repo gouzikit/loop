@@ -994,3 +994,8 @@ server.listen(PORT, '127.0.0.1', () => {
   console.log(`vpsc-agent listening 127.0.0.1:${PORT}`);
   if (localControl && process.connected) process.send({ ready: true });
 });
+// 本机控制面卡住时执行机会断线、显示离线。留最近 50 次备查，只记时间、秒数和操作名。
+if (localControl) require('./stall.js').watch((secs, what) => {
+  const { readJson, writeJson } = require('./jsonfile.js'), file = path.join(CONF_DIR, 'stalls.json'), rows = readJson(file, []);
+  writeJson(file, [...(Array.isArray(rows) ? rows : []).slice(-49), { at: Date.now(), secs, what }]);
+});

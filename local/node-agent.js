@@ -449,13 +449,31 @@ async function listCheck(dir, cfg, check, sensitive, cache, owner = require('os'
     };
   }
 }
-// 登记之前先报「正在启动」。控制面回 warming 才说明它认得先登记、后核对；旧控制面不认就照旧。
-function announcer(post, node, { every = 10000, limit = 180000, now = Date.now, timers = globalThis } = {}) {
-  const began = now();
-  const beat = () => Promise.resolve().then(() => post('starting', { v: 1, node })).then(r => r?.warming === true, () => false);
-  const stop = () => timers.clearInterval(timer);
-  const timer = timers.setInterval(() => { if (now() - began >= limit) stop(); else void beat(); }, every);
-  return { supported: beat(), stop };
+// 心跳：进程活着就每 10 秒报到一次，和检测、领单分开，登记后也不停。界面靠它区分「忙着」和「真离线」。
+// 控制面回 warming 才说明它认得先登记、后核对。只有明确不认这个接口（400 / 404）才算旧控制面，隔五分钟再问；
+// 超时、断线、令牌一时读不出都不算，马上重试（12-24 真机：第一次没报上就退回旧流程，三分多钟才上线）。
+function announcer(post, node, { every = 10000, retry = 1000, tries = 3, now = Date.now, timers = globalThis } = {}) {
+  let answer = null, sending = null, asking = null, askedAt = 0, seen = 0, stopped = false;
+  const beat = () => {
+    if (sending) return sending;
+    askedAt = now();
+    sending = Promise.resolve().then(() => post('starting', { v: 1, node }))
+      .then(r => r?.warming === true, e => [400, 404].includes(e.status) ? false : null)
+      .then(r => { sending = null; if (r !== null) answer = r; if (r) seen = now(); return r; });
+    return sending;
+  };
+  const ask = async () => {
+    for (let i = 0; i < tries && !stopped; i++) {
+      if (i) await new Promise(r => timers.setTimeout(r, retry));
+      const r = await beat();
+      if (r !== null) return r;
+    }
+    return false;
+  };
+  const supported = () => answer !== null ? Promise.resolve(answer) : asking ||= ask().finally(() => { asking = null; });
+  const timer = timers.setInterval(() => { if (answer !== false || now() - askedAt >= 300000) void beat(); }, every);
+  void supported();
+  return { get supported() { return supported(); }, get seen() { return seen; }, stop() { stopped = true; timers.clearInterval(timer); } };
 }
 function agent({ announce, dir, token, publicKey, post = transport(token), inspect = capabilities, inspectQuick = inspect === capabilities ? quickCheck : null, loginRevision = loginStamp, owner = require('os').homedir(), powerStatus = platform.windows && platform.powerStatus, disk = diskSpace, cleanIdle = sweepIdle, selfCheck = startupChecks, inspectIsolation = examine, inspectBox = linuxBox.probe, hostPlatform = process.platform, gatewayService, leaseFactory, gatewaySync, planTransport = planConnection, runJob = executeJob, loginDevice = require('./node-executor.js').deviceLogin, power = hostPlatform === 'win32' && platform.windows && runJob === executeJob && platform.jobPower, verifyProject = require('./node-work.js').verifyProject, privateText = () => false, registrationCurrent = () => true, now = Date.now, modelRefreshMs = 10 * 60e3, readRunCounters, gatewayStatus, freeProbe, codexModels = inspect === capabilities && (config => probeModels('codex', config.executors.codex?.bin, dir)), codeBins = null, codeCliCaps = null, codeSpawn, codeExecFileSync, codeKillTree, codeAcpRetryDelay, codeAcpTimeout, codeAcpMaxTimeout, codeGitBin, agyUpdateRun = runJob === executeJob ? require('./node-executor.js').run : null }) {
   const checksRunning = new Map();
@@ -936,10 +954,20 @@ function agent({ announce, dir, token, publicKey, post = transport(token), inspe
       }
     })().finally(() => { mapping = null; });
   }
+  // 从断开（或启动）到连上，各步用了多久。超过一秒的才记，慢在哪一眼能看出来。
+  let laps = [], lapAt = 0, offlineAt = 0;
+  function lap(name) {
+    if (state.online) return;
+    const at = performance.now();
+    if (name && at - lapAt >= 1000) laps.push(`${name} ${((at - lapAt) / 1000).toFixed(1)} 秒`);
+    lapAt = at;
+  }
   function markOnline() {
     state.lastSeen = Date.now();
     if (state.online) return;
-    state.online = true; log('已连上控制面');
+    const used = ((performance.now() - offlineAt) / 1000).toFixed(1);
+    state.online = true; log(announce ? `已连上控制面，用了 ${used} 秒${laps.length ? '：' + laps.join('，') : ''}` : '已连上控制面');
+    laps = [];
   }
   async function pollOnce(refreshDemand = false) {
     readConfig();
@@ -951,7 +979,9 @@ function agent({ announce, dir, token, publicKey, post = transport(token), inspe
       // N2 ④-2：AI 用的自带 node / npm 目录（Code 会话不经 runJob，这里先备好）
       toolsPrep = require('./exec-tools.js').prepare(dir).catch(e => log('回环自带的 node / npm 没备好：' + e.message));
     }
-    refreshMaps();
+    lap();
+    // 大文件夹要扫一分钟上下的磁盘，等上线并检测完再扫，不和启动抢。子项目清单上次已存在设置里，不会少。
+    if (!announce || verified && !verifying) refreshMaps();
     if (cfg.isolation === 'bwrap' && !active.size && !checksRunning.size && now() - lastSweep >= 3600000) {
       lastSweep = now();
       state.logs = recentLogs(state.logs, lastSweep);
@@ -962,11 +992,15 @@ function agent({ announce, dir, token, publicKey, post = transport(token), inspe
     if (!active.size && !checksRunning.size) await diskRefresh;
     else diskRefresh.catch(() => {});
     const storage = state.disk;
+    lap('查磁盘');
     const limited = hostPlatform === 'win32' && await intake(cfg, powerStatus);
+    lap('查电源');
     await recheckLogins();
+    lap('复查登录');
     gateway.ensure();
     const gw = gateway.status();
     await recoverLeases();
+    lap('本机网关');
     const groups = gw.state === 'running' && (hostPlatform !== 'linux' || cfg.isolation === 'bwrap') && gateway.routes();
     const projects = cfg.projects.filter(p => ![p.id, p.path, p.label].some(sensitive)).map(p => ({
       ...configFile.helloProject(p, sensitive, !unattended() && configFile.trustedStart(cfg, p)),
@@ -976,21 +1010,13 @@ function agent({ announce, dir, token, publicKey, post = transport(token), inspe
     }));
     const rulesStamp = JSON.stringify([groups, projects.map(p => [p.redlinesError || p.redlines?.sha256, p.verifySuggest || [], p.trusted, p.allowedExecutors])]);
     if (rulesStamp !== advertisedRules) hello = false;
+    lap('整理项目');
     if (hello && modelRefreshMs > 0 && (now() - modelsAt >= modelRefreshMs || await codexModelsLate())) {
-      refreshing ||= refreshInventory(cfg, authGeneration).finally(() => { refreshing = null; });
-      // 多账号的额度探测可能比租约还长。在跑单或检查继续 poll，刷新完成再登记。
-      if (active.size || checksRunning.size) refreshing.catch(() => {});
-      else await refreshing;
+      refreshing ||= refreshInventory(cfg, authGeneration).catch(() => { modelsAt = now(); /* 没刷新成，等下一个十分钟 */ }).finally(() => { refreshing = null; });
+      // 刷新可能比租约还长，一直继续 poll，刷新完成再登记。空闲时最多等一秒，快的这一轮就能带上。
+      if (!active.size && !checksRunning.size) await Promise.race([refreshing, sleep(1000)]);
     }
-    // 补报排队数仍属同一次领单，沿用这次登记。收到单后依旧按最新本机设置复核。
-    if (!hello && !refreshDemand) {
-      const warming = await canWarm();
-      if (warming) {
-        if (!verifying) startVerify();
-        // 多数一秒内就能全查完，一次登记到位；慢的不等
-        await Promise.race([quick, sleep(1000)]);
-      } else { await verifying; await checkExecutors(); }
-      if (closing) return;
+    const register = async warming => {
       const rev = checkRev, pendingTools = warming ? [...unverified] : [];
       const advertised = cfg, generation = authGeneration;
       const hasRoutes = Object.keys(groups || {}).length > 0;
@@ -1005,7 +1031,9 @@ function agent({ announce, dir, token, publicKey, post = transport(token), inspe
       const versions = Object.fromEntries(configFile.ids.filter(id => state.checks[id]?.version).map(id => [id, state.checks[id].version]));
       let communityPlugins = {};
       try { communityPlugins = require('../remote/tools.js').communityPluginsByTool(owner); } catch { communityPlugins = {}; /* 工具配置读不了不影响登记 */ }
+      lap('查插件');
       const codeCaps = warming ? state.codeCaps : await probeCodeCaps();
+      lap('查 Code 能力');
       const welcome = await post('hello', { v: 1, node: cfg.name, version: process.version, ...(pendingTools.length && { warming: pendingTools }), ...(unattended() && cfg.tags?.length && { tags: cfg.tags.filter(tag => !sensitive(tag)) }), ...(Object.keys(versions).length && { executorVersions: versions }), ...(unattended() && configFile.ids.some(id => capsOf(id).deviceLogin && state.checks[id]?.installed) && { deviceLogin: true }), ...(storage && { disk: storage }), ...(state.codeVersion && { codeVersion: state.codeVersion }), ...(unattended() && { canUpdate: true, browserLogin: true }), ...(Array.isArray(state.issues) && { issues: state.issues }), platform: hostPlatform, concurrency: configFile.capOf(cfg),
         ...(groups && { gateway: groups }), verifyChecks: true, handoff: true, boardTurns: true, accountSlots: true, lockCheck: true, revertCheck: true, viewCheck: true, fileCheck: true, fileEdit: true, fileList: true, toolsCheck: true, toolsQuarantine:true, ...(hostPlatform === 'linux' && isolated() && unattended() && {toolsProbe:true}), ...(Object.keys(communityPlugins).length && { communityPlugins }), protection: true, redoPrompt: true, errorSummary: true, codeSession: true, codeImages: true, codeSnapshot: true, codeWriteGate: true, codeTerminal: true, jobRevertFile: true, outputDrop: true, chainInputs: true, recipes: true, shotRepair: true, ...(codeCaps && { codeCaps }), requiresApproval: !unattended(), ...(isolated() && { sandboxed: hostPlatform === 'linux' ? 'bwrap' : 'account' }), executors: boxBroken() ? [] : executors, projects }, abort.signal);
       advertisedRules = rulesStamp; advertisedModels = modelsStamp(state.checks); modelsAt = now(); leaseMs = welcome.leaseMs;
@@ -1014,9 +1042,27 @@ function agent({ announce, dir, token, publicKey, post = transport(token), inspe
       controlAct = welcome.actEvents === true; // 旧控制面不认 act 事件（整批 400、这一单会被丢掉）：它没说认就不发
       // 登记途中又查完了几家：这次报的还是旧结果，马上重报
       hello = cfg === advertised && generation === authGeneration && rev === checkRev;
-      announce?.stop();
+      lap('登记');
       markOnline();
-      if (!hello) return;
+    };
+    // 补报排队数仍属同一次领单，沿用这次登记。收到单后依旧按最新本机设置复核。
+    if (!hello && !refreshDemand) {
+      const warming = await canWarm(), first = warming && !verifying;
+      lap('报到');
+      // 先登记再起检测：冷启动时光是把几个工具叫起来就可能要几十秒，不能挡着上线。没查完的都扣着不派。
+      if (first) unverified = new Set(configFile.ids);
+      else if (warming) await Promise.race([quick, sleep(1000)]);
+      else { await verifying; await checkExecutors(); lap('检测工具'); }
+      if (closing) return;
+      await register(warming);
+      if (first) {
+        startVerify();
+        // 多数一秒内就能全查完，这一轮就能领单；慢的不等
+        await Promise.race([quick, sleep(1000)]);
+        if (closing) return;
+        if (!hello && await canWarm()) await register(true);
+      }
+      if (closing || !hello) return;
     }
     const ocCheck = state.checks?.opencode;
     const ocBin = cfg.executors?.opencode?.bin;
@@ -1026,7 +1072,8 @@ function agent({ announce, dir, token, publicKey, post = transport(token), inspe
       const last = readJson(fhFile, {});
       if (freeHealthMod.shouldRun(last, now())) {
         freeHealthChecking = true;
-        try {
+        // 十几个模型每个最多两分钟，放在后台跑，领单和心跳照常；最多等一秒，快的这一轮就能报上去
+        const checking = (async () => { try {
           const probeFn = freeProbe || ((id, tok) => probeFreeModel(ocBin, dir, id, tok, { standalone: hostPlatform === 'win32', home: owner }));
           const out = await freeHealthMod.runFreeHealth({ list: ocFree, probe: probeFn, now, last });
           if (out && out.results.length) {
@@ -1035,8 +1082,10 @@ function agent({ announce, dir, token, publicKey, post = transport(token), inspe
             if (out.anyOk) freeHealthMod.applyLocalCooldown(path.join(dir, 'node-cooldown.json'), report, now());
             pendingFreeHealth = report;
           }
-        } catch { /* 免费模型体检失败不阻塞主循环 */ }
-        finally { freeHealthChecking = false; }
+        } catch { /* 免费模型体检失败不影响领单 */ }
+        finally { freeHealthChecking = false; } })();
+        await Promise.race([checking, sleep(1000)]);
+        if (closing) return;
       }
     }
     let reply;
@@ -1269,7 +1318,7 @@ function agent({ announce, dir, token, publicKey, post = transport(token), inspe
   // 命令行程序由节点空闲时代为更新（见 cli-update.js、agy-update.js）。
   const cliUpdate = agyUpdateRun && require('./cli-update.js').keepers({ dir, run: agyUpdateRun, log, signal: abort.signal,
     // 反重力有备用进程在，程序文件换不了：等它闲置收回再更新
-    idle: () => !executing().length && !checksRunning.size && !codeSessions.hasActive() && !codeSessions.hasStandby(),
+    idle: () => !executing().length && !checksRunning.size && !freeHealthChecking && !codeSessions.hasActive() && !codeSessions.hasStandby(),
     of: id => ({
       bin: () => (cfg?.enabled && cfg.executors?.[id]?.bin) || '',
       env: () => {
@@ -1282,6 +1331,11 @@ function agent({ announce, dir, token, publicKey, post = transport(token), inspe
     const cliTimer = cliUpdate && setInterval(() => cliUpdate.tick().catch(() => {}), 60e3);
     const sampling = setInterval(() => sampleRun(executing().length), sampleInterval);
     const timer = setInterval(() => flush().catch(() => { log('节点配置读取失败'); stop(); }), 1000);
+    const booted = performance.now(); // 从进程启动算起
+    if (booted >= 1000) laps.push(`程序启动 ${(booted / 1000).toFixed(1)} 秒`);
+    const unwatch = require('../remote/stall.js').watch((secs, what) => log(`卡住了 ${secs} 秒，${what || '原因没记到（电脑睡眠也会这样）'}`));
+    // 本机设置页看状态文件认心跳
+    const beatTimer = setInterval(() => { if (announce?.seen > (state.beatAt || 0)) { state.beatAt = announce.seen; save(); } }, 5000);
     const codeFlushTimer = setInterval(() => {
       if (codeSessions.hasActive()) codeSessions.flush().catch(() => { /* 下次重试 */ });
     }, 250);
@@ -1290,14 +1344,17 @@ function agent({ announce, dir, token, publicKey, post = transport(token), inspe
         try { await step(); delay = 1000; }
         catch (e) {
           if (closing) break;
-          if (state.online || delay === 1000) log('隧道断开，等待重连');
+          if (state.online || delay === 1000) log('隧道断开，等待重连' + (e.status ? `（控制面回了 ${e.status}）` : e.code || e.message ? `（${e.code || e.message}）` : ''));
           if (gateway.status().state === 'running') await gwCall('POST', { offline: true }).catch(() => {});
+          if (state.online) offlineAt = performance.now();
           state.online = false; save(); hello = false; checked = null;
+          // 重连和启动一样：先登记，再在后台重新核对工具
+          verified = false;
           await sleep(delay, undefined, { signal: abort.signal }).catch(() => {}); delay = nextDelay(delay);
         }
       }
     } finally {
-      clearInterval(sampling); clearInterval(timer); clearInterval(codeFlushTimer); clearInterval(cliTimer); stop();
+      unwatch(); clearInterval(beatTimer); clearInterval(sampling); clearInterval(timer); clearInterval(codeFlushTimer); clearInterval(cliTimer); stop();
       await Promise.allSettled([...active.values(), ...checksRunning.values()].map(j => j.task).concat(codeSessions.tasks(), verifying || []));
       gateway.stop(); delete state.gateway; delete state.gatewayPid;
       state.online = false; state.running = []; save();

@@ -23,6 +23,7 @@ const { accountHome } = require('./node-proto.js');
 const { agyEnv, executable: accountCliExecutable } = require('./platform/account-cli.js');
 const { open: openAcp, connect: connectAcp } = require('./acp-client.js');
 const { createStandby } = require('./acp-standby.js');
+const { track } = require('./stall.js');
 
 // Codex 的用量 → 上下文占用。它的 inputTokens 已含命中缓存 / 写缓存的部分，outputTokens 已含思考（实录 totalTokens = input + output）：
 // 合计不能再加一遍，分项要拆开
@@ -968,6 +969,9 @@ function createCodeDriver({
   }
 
   function probeExecutorCli(executor, bin, step) {
+    return track('查 ' + executor + ' 的命令行帮助', () => probeExecutorCliNow(executor, bin, step));
+  }
+  function probeExecutorCliNow(executor, bin, step) {
     const driver = DRIVERS[executor];
     if (!driver) return null;
     if (cliCaps && Object.hasOwn(cliCaps, executor)) {

@@ -6,6 +6,7 @@
 // 常驻进程起不来、死掉或等太久，就停用它，这次和以后都按老办法每次单独起。
 const path = require('path');
 const { execFileSync } = require('child_process');
+const { track } = require('../stall.js');
 
 const PS_EXE = path.join(process.env.SystemRoot || 'C:\\Windows', 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe');
 const HOST_PS1 = path.join(__dirname, 'ps-host.ps1');
@@ -90,7 +91,9 @@ function oneShot(script, args, input) {
 }
 
 // 跑一个 .ps1，返回标准输出（字符串）。失败时抛的错和 execFileSync 一样带 status / stdout / stderr。
-function run(script, args = [], input) {
+const label = script => '等 PowerShell 跑 ' + path.basename(String(script));
+const run = (script, args, input) => track(label(script), () => runNow(script, args, input));
+function runNow(script, args = [], input) {
   const h = start();
   if (h) {
     const r = ask(h, script, args, input);
@@ -104,7 +107,8 @@ function run(script, args = [], input) {
 }
 
 // 只走常驻进程、不退回每次单独起（调用方自己决定退不退、多久退一次）：常驻进程起不来 / 死了 / 脚本出错都返回 null。
-function tryRun(script, args = [], input) {
+const tryRun = (script, args, input) => track(label(script), () => tryNow(script, args, input));
+function tryNow(script, args = [], input) {
   const h = start();
   if (!h) return null;
   const r = ask(h, script, args, input);

@@ -37,7 +37,9 @@ async function setup(t) {
   const start = (options = {}) => {
     const wire = [];
     const worker = agent({ dir: a.dir, token: reg.token, publicKey: signer.publicKey, hostPlatform: 'win32', powerStatus: null, inspect: async () => good(),
-      announce: known, ...options, post: async (route, b) => { const reply = await post(route, b); wire.push([route, structuredClone(b), reply]); return reply; } });
+      announce: known, ...options, post: async (route, b) => {
+        if (options.broken?.()) throw Object.assign(Error('断了'), { code: 'ECONNRESET' });
+        const reply = await post(route, b); wire.push([route, structuredClone(b), reply]); return reply; } });
     t.after(() => worker.stop());
     const of = route => wire.filter(w => w[0] === route);
     return { worker, of };
@@ -89,7 +91,8 @@ test('安装和登录逐家现查：查完一家放行一家，不等模型清�
   });
   const got = id => s.of('poll').some(p => p[2].jobs.some(j => j.id === id));
   await s.worker.step();
-  const hello = s.of('hello')[0][1];
+  const hello = s.of('hello').at(-1)[1];
+  for (const id of ['codex', 'agy']) assert.ok(s.of('hello')[0][1].warming.includes(id), '第一次登记时一家都没查，全扣着');
   assert.deepEqual(hello.warming, ['agy']); assert.equal(a.node().online, true); assert.equal(a.saved().online, true);
   assert.deepEqual(hello.executors.map(e => e.id).sort(), ['agy', 'codex']);
   assert.deepEqual(hello.executors.find(e => e.id === 'codex').models, ['demo'], '模型清单先用上次的');
@@ -171,23 +174,104 @@ test('后台核对出错：退回先核对再登记，不会停在半路', async
   assert.equal(n, 2); assert.match(a.saved().logs.map(l => l.text).join('\n'), /后台检测没完成/);
 });
 
-test('启动报到：旧控制面报错当作不支持；到时限和叫停后不再发', async () => {
-  function fake() {
-    let at = 0, fn = null;
-    return { now: () => at, timers: { setInterval(f) { fn = f; return 1; }, clearInterval() { fn = null; } }, pass(ms) { at += ms; fn?.(); }, running: () => Boolean(fn) };
-  }
-  let sent = 0;
-  const c = fake(), old = announcer(async () => { sent++; throw Error('404'); }, 'pc', { every: 10, limit: 30, ...c });
-  assert.equal(await old.supported, false); assert.equal(sent, 1);
-  c.pass(10); c.pass(10); await old.supported; assert.equal(sent, 3);
-  c.pass(10); await old.supported; assert.equal(sent, 3); assert.equal(c.running(), false);
-  const d = fake(), wire = [];
-  const one = announcer(async (...x) => { wire.push(x); return { v: 1, warming: true }; }, 'pc', { every: 10, ...d });
+function fakeTimers() {
+  let at = 1, fn = null;
+  return { now: () => at, timers: { setTimeout: f => setImmediate(f), setInterval(f) { fn = f; return 1; }, clearInterval() { fn = null; } }, pass(ms) { at += ms; fn?.(); }, running: () => Boolean(fn) };
+}
+const settle = () => new Promise(r => setImmediate(() => setImmediate(r)));
+test('心跳：一直报到不停；旧控制面隔五分钟才再问，升级后能认出来', async () => {
+  const d = fakeTimers(), wire = [];
+  const one = announcer(async (...x) => { wire.push(x); return { v: 1, warming: true }; }, 'pc', d);
   assert.equal(await one.supported, true); assert.deepEqual(wire, [['starting', { v: 1, node: 'pc' }]]);
+  for (let i = 0; i < 30; i++) { d.pass(10000); await settle(); }
+  assert.equal(wire.length, 31, '过了三分钟也不停'); assert.equal(one.seen, d.now());
   one.stop(); assert.equal(d.running(), false);
+  let sent = 0, upgraded = false;
+  const c = fakeTimers(), old = announcer(async () => { sent++; if (!upgraded) throw Object.assign(Error('没有'), { status: 404 }); return { v: 1, warming: true }; }, 'pc', c);
+  assert.equal(await old.supported, false); assert.equal(sent, 1);
+  c.pass(10000); await settle(); assert.equal(sent, 1); assert.equal(await old.supported, false);
+  upgraded = true; c.pass(300000); await settle(); assert.equal(sent, 2); assert.equal(await old.supported, true);
 });
 
-test('设置页状态：执行机在跑但没连上，三分钟内是正在连接，之后是离线', t => {
+test('第一次报到超时或令牌一时读不出：马上重试，不当成旧控制面', async () => {
+  for (const e of [Error('隧道请求超时'), Object.assign(Error('节点请求失败'), { status: 401 }), Object.assign(Error('节点请求失败'), { status: 500 })]) {
+    let sent = 0;
+    const one = announcer(async () => { if (++sent < 3) throw e; return { v: 1, warming: true }; }, 'pc', fakeTimers());
+    assert.equal(await one.supported, true); assert.equal(sent, 3);
+  }
+  let sent = 0;
+  const dead = announcer(async () => { sent++; throw Error('连不上'); }, 'pc', fakeTimers());
+  assert.equal(await dead.supported, false); assert.equal(sent, 3); assert.equal(dead.seen, 0);
+});
+
+test('先登记再起检测；断线重连也是先登记，不等检测', async t => {
+  const a = await setup(t); await firstRun(a);
+  let broken = false, slow = null, checks = 0; const onlineAtCheck = [];
+  const s = a.start({ broken: () => broken, inspect: async () => { checks++; if (slow) await slow.wait; return good(); },
+    inspectQuick: async (cfg, dir, id) => { onlineAtCheck.push(a.node().online); return { installed: ['codex', 'agy'].includes(id), loggedIn: true }; } });
+  const loop = s.worker.loop();
+  await waitFor(() => checks === 1 && s.of('hello').some(h => !h[1].warming), { timeout: 20000, step: 10, message: '要上线并检测完' });
+  assert.ok(onlineAtCheck.length && onlineAtCheck.every(Boolean), '起检测时已经在线');
+  slow = gate(); broken = true;
+  await waitFor(() => a.saved().online === false, { timeout: 20000, step: 10, message: '要认出断线' });
+  const before = s.of('hello').length; broken = false;
+  await waitFor(() => a.saved().online === true, { timeout: 20000, step: 10, message: '检测没完也要重新上线' });
+  assert.ok(s.of('hello')[before][1].warming.includes('codex'), '重连后没复查完的先扣着');
+  assert.match(texts(a), /隧道断开，等待重连（ECONNRESET）/); assert.match(texts(a), /已连上控制面，用了 [\d.]+ 秒/);
+  slow.open(); await s.worker.stop(); await loop;
+});
+
+test('空闲时模型清单刷新得再慢，也照常领单', async t => {
+  const a = await setup(t), g = gate(); let n = 0;
+  let at = Date.now();
+  const s = a.start({ announce: undefined, modelRefreshMs: 60000, now: () => at, inspect: async () => { if (n++) await g.wait; return good(); } });
+  await s.worker.step(); at += 61000;
+  const before = s.of('poll').length;
+  await s.worker.step(); await s.worker.step();
+  assert.equal(n, 2, '同一时间只刷新一次'); assert.ok(s.of('poll').length >= before + 2);
+  g.fail(Error('刷新失败'));
+  await s.worker.step(); await s.worker.step();
+  assert.equal(n, 2, '刷新失败不断线，也不每轮都重来'); assert.equal(a.saved().online, true);
+  at += 61000; await s.worker.step(); assert.equal(n, 3, '到点再刷新');
+});
+
+test('凌晨的免费模型体检再慢，也照常领单，查完再报', async t => {
+  const a = await setup(t), g = gate(), model = 'opencode/deepseek-free'; let probes = 0;
+  settings.save(a.dir, { ...a.config, executors: { ...a.config.executors, opencode: { bin: process.execPath } } });
+  const s = a.start({ announce: undefined, now: () => Date.parse('2026-12-24T04:10:00+08:00'),
+    inspect: async () => ({ ...good(), opencode: { installed: true, loggedIn: true, models: [model] } }),
+    freeProbe: async (id, tok) => { probes++; await g.wait; return { out: tok, err: '' }; } });
+  await s.worker.step(); await s.worker.step();
+  assert.equal(probes, 1, '同一时间只跑一次'); assert.ok(s.of('poll').length >= 2); assert.ok(s.of('poll').every(p => !p[1].freeHealth));
+  g.open();
+  await waitFor(async () => { await s.worker.step(); return s.of('poll').some(p => p[1].freeHealth?.results.length === 1); }, { timeout: 20000, step: 20, message: '查完要报上去' });
+});
+
+test('领单停了但还在报到：不算在线，显示正在连接而不是离线', async t => {
+  const pass = clock(t), a = await setup(t), s = a.start(); await s.worker.step();
+  assert.equal(a.node().online, true);
+  await a.post('starting', { v: 1, node: a.name }); assert.equal(a.node().starting, undefined);
+  pass(91000); assert.equal(a.node().online, false); assert.equal(a.node().starting, undefined);
+  await a.post('starting', { v: 1, node: a.name });
+  assert.equal(a.node().online, false, '心跳不能冒充能领单'); assert.equal(a.node().starting, true);
+});
+
+test('卡顿记录：迟到够久才报，带上最久的同步操作', () => {
+  const { track, watch } = require('../stall.js');
+  let at = 0, fn; const got = [], real = performance.now;
+  const stop = watch((...x) => got.push(x), { now: () => at, timers: { setInterval(f) { fn = f; return {}; }, clearInterval() { fn = null; } } });
+  at += 3000; fn(); assert.deepEqual(got, []);
+  let clockAt = 0; performance.now = () => clockAt;
+  try {
+    assert.equal(track('快的', () => { clockAt += 10; return 7; }), 7);
+    assert.throws(() => track('等 PowerShell', () => { clockAt += 8000; throw Error('坏'); }), /坏/);
+  } finally { performance.now = real; }
+  at += 11000; fn(); assert.deepEqual(got, [[10, '最久的一步是等 PowerShell（8 秒）']]);
+  at += 21000; fn(); assert.deepEqual(got[1], [20, '']);
+  stop(); assert.equal(fn, null);
+});
+
+test('设置页状态：没连上时，三分钟内或还在报到是正在连接，都没有才是离线', t => {
   const pass = clock(t), a = fixture(t), c = controller(a.dir, () => 1, async () => ({ ok: true }));
   assert.equal(c.status().starting, undefined);
   write(a.dir, 'node.lock', JSON.stringify({ pid: process.pid }));
@@ -195,4 +279,7 @@ test('设置页状态：执行机在跑但没连上，三分钟内是正在连�
   write(a.dir, 'node-status.json', JSON.stringify({ online: true, lastSeen: Date.now() }));
   assert.equal(c.status().online, true); assert.equal(c.status().starting, undefined);
   pass(181000); assert.equal(c.status().online, false); assert.equal(c.status().starting, undefined);
+  write(a.dir, 'node-status.json', JSON.stringify({ online: false, lastSeen: 0, beatAt: Date.now() }));
+  assert.equal(c.status().online, false); assert.equal(c.status().starting, true);
+  pass(61000); assert.equal(c.status().starting, undefined);
 });
