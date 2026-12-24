@@ -3646,16 +3646,13 @@ module.exports = function codeSession({
     for (const { abs, rel } of items) {
       if (video && rel.startsWith(hybrid.OUT_DIR + '/')) continue; // 这一轮自己的输出文件夹：本来就是新文件
       let st = null;
-      try { st = await fsp.lstat(abs); } catch { /* 原来没有：记「原来没有」 */ }
+      try { st = await fsp.lstat(abs); } catch (e) { if (e.code !== 'ENOENT') throw e; }
       if (st && !st.isFile()) { all = false; continue; }
       const big = Boolean(st && video && hybrid.isMedia(path.basename(abs), st.size));
       if (!building && !big) continue; // 存底已好的小文件：整体存底管
       if (big) setActivity(s, 'waiting_snap', `正在备份 ${sizeText(st.size)} 的 ${path.basename(abs)}`, '改之前先完整复制一份，改坏了能恢复');
       try {
         await snapBig.backupFile({ dir, root: s.cwd, rel, session: s.id, turn: turn.n, big });
-      } catch (e) {
-        all = false;
-        console.error('[code] 备份要改的文件失败', rel, e?.message);
       } finally {
         if (big && s.activity?.state === 'waiting_snap' && !g?.waiting) setActivity(s, 'thinking', '思考中');
       }
@@ -3690,13 +3687,15 @@ module.exports = function codeSession({
     };
     const inGit = Boolean(t.startCommit && t.endCommit);
     await check(inGit);
-    let res = null, gitErr = null;
-    try { res = await gitRevert(); } catch (e) {
-      if (e?.conflicts || ![400, 404, 409].includes(e?.status)) throw e;
+    let res = null, gitErr = null, backupResult;
+    try {
+      res = await gitRevert(async () => { backupResult = await snapBig.restore({ ...want, git: inGit }); });
+    } catch (e) {
+      if (e?.rollback || e?.conflicts || ![400, 404, 409].includes(e?.status)) throw e;
       gitErr = e;
       if (inGit) await check(false); // Git 恢复不了，改用备份：那些文件也要查
     }
-    const r = await snapBig.restore({ ...want, git: inGit && !gitErr });
+    const r = backupResult || await snapBig.restore({ ...want, git: inGit && !gitErr });
     if (gitErr && !r.restored.length && !r.lost.length) throw gitErr;
     const few = (list) => list.slice(0, 5).join('、') + (list.length > 5 ? ` 等 ${list.length} 个` : '');
     return {
@@ -3721,7 +3720,12 @@ module.exports = function codeSession({
         const paths = Array.isArray(info?.paths) ? info.paths.filter((p) => typeof p === 'string' && p) : [];
         if (paths.length && turn) {
           const t0 = now();
-          const r = await guardPaths(s, run, turn, paths).catch((e) => { console.error('[code] 按文件记原样失败', e?.message); return null; });
+          let r;
+          try { r = await guardPaths(s, run, turn, paths); }
+          catch (e) {
+            console.error('[code] 按文件记原样失败', e?.message);
+            return { go: false, state: 'aborted', reason: '原文件读取或备份失败，已阻止本次改写，请检查文件占用和权限' };
+          }
           if (r?.go && g.pending) { g.noteFirst(now() - t0, 'backup'); return { go: true, state: g.state, backup: true }; }
         }
         return g.wait();
@@ -6776,7 +6780,7 @@ module.exports = function codeSession({
             runs.set(s.id, lock);
             try {
               if (isNodeSession(s)) return await nodeAct(s, 'revert-turn', { session: nodeSessionState(s), turn: Number(b.turn) });
-              return await revertWithBackups(s, b.turn, () => codeView.revertTurn(s.cwd, s, b.turn, { ...gitOf(s) }));
+              return await revertWithBackups(s, b.turn, finish => codeView.revertTurn(s.cwd, s, b.turn, { ...gitOf(s), finish }));
             } finally {
               if (runs.get(s.id) === lock) runs.delete(s.id);
             }

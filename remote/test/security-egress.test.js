@@ -5,6 +5,40 @@ const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
 const { egressStatus, freshEvidence, appendSecurityAudit, maskProxy } = require('../security-egress.js');
+const { securityAuditStats, auditDirect } = require('../security-egress.js');
+
+test('出口审计按大小与年龄轮换，保留私有权限，失败只计数', t => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'vpsc-egress-roll-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const flow = path.join(dir, 'flow'), file = path.join(flow, 'security-egress.jsonl');
+  const write = i => appendSecurityAudit(dir, { i, msg: 'a'.repeat(80), password: 'never' }, { maxBytes: 250 });
+  for (let i = 0; i < 5; i++) write(i);
+  assert.equal(fs.readdirSync(flow).length, 4);
+  for (let i = 0; i < 4; ++i) {
+    const f = file + (i ? '.' + i : ''), st = fs.statSync(f);
+    assert.ok(st.size <= 250);
+    if (process.platform !== 'win32') assert.equal(st.mode & 0o777, 0o600);
+    const line = fs.readFileSync(f, 'utf8');
+    assert.doesNotMatch(line, /never/);
+    assert.equal(JSON.parse(line).i, 4 - i);
+  }
+  const old = new Date(Date.now() - 9 * 86400_000);
+  fs.utimesSync(file, old, old);
+  fs.utimesSync(file + '.1', 1, 1);
+  appendSecurityAudit(dir, { i: 5 });
+  assert.equal(JSON.parse(fs.readFileSync(file + '.1', 'utf8')).i, 4);
+  assert.equal(fs.existsSync(file + '.2'), false);
+  const { lastSuccessAt } = securityAuditStats(dir);
+  assert.ok(Date.parse(lastSuccessAt));
+  fs.mkdirSync(file + '.2');
+  const decision = egressStatus({ explicitDirect: true });
+  auditDirect(dir, 'claude');
+  assert.deepEqual(securityAuditStats(dir), { failures: 1, lastSuccessAt });
+  assert.deepEqual(egressStatus({ explicitDirect: true }), decision);
+  fs.rmdirSync(file + '.2');
+  appendSecurityAudit(dir, { i: 6 });
+  assert.equal(JSON.parse(fs.readFileSync(file, 'utf8').trim().split('\n').at(-1)).auditFailures, 1);
+});
 
 test('出口诊断区分 PASS/WARN/BLOCK/UNKNOWN，并拒绝旧探测证据', () => {
   const now = Date.now();

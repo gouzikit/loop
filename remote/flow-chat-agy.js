@@ -46,7 +46,7 @@ function permissions(home, conf, local, cfg, cwd) {
     slotDirs: [...slots.map(n => path.join(home, n)), ...agySlots, process.env.CLAUDE_CONFIG_DIR, process.env.CODEX_HOME] });
 }
 
-function master({ HOME, CONF_DIR, getCfg, local, accounts, recordChat, ledger, spawn, bin, push, brief, save, saveNow = save, add, pickDir, handoffText, latestPrompt,
+function master({ HOME, CONF_DIR, getCfg, local, accounts, recordChat, ledger, spawn, bin, push, brief, save, updateQueue, add, pickDir, handoffText, latestPrompt,
   system, names, redact, enabled, loggedIn, cleanUpdater = platform.cleanAgyUpdater, platformName = process.platform,
   retryDelay = 1500, timeout, maxTimeout, permissionTimeout = 5000 }) {
   const runs = new Map();
@@ -103,12 +103,14 @@ function master({ HOME, CONF_DIR, getCfg, local, accounts, recordChat, ledger, s
     }
   }
   async function sendNext(c) {
-    const next = c.queue.shift();
+    let next;
+    try { next = updateQueue(c, draft => draft.queue.shift()); }
+    catch (e) { c.queueHold = true; push(c, 'sys', e.message, { err: true }); return brief(c); }
     try { return await send(next, c); }
     catch {
       c.queue.unshift(next); c.queueHold = true;
       push(c, 'sys', '排队的消息没发出去，原文留在草稿箱。请检查账号和文件夹。', { err: true });
-      saveNow(c);
+      save();
       return brief(c);
     }
   }
@@ -147,13 +149,16 @@ function master({ HOME, CONF_DIR, getCfg, local, accounts, recordChat, ledger, s
         t: Math.max(Date.now(), prevT + 1),
         ...(qKey && { messageKey: qKey }),
       };
-      if (b.steer) { c.queue.unshift(qItem); stop(c, true); }
-      else {
-        c.queue.push(qItem);
-        const active = runs.get(c.id);
-        if (active?.stopped && !active.forceDequeue) c.queueHold = true;
-      }
-      saveNow(c); return brief(c);
+      updateQueue(c, draft => {
+        if (b.steer) draft.queue.unshift(qItem);
+        else {
+          draft.queue.push(qItem);
+          const active = runs.get(c.id);
+          if (active?.stopped && !active.forceDequeue) draft.queueHold = true;
+        }
+      });
+      if (b.steer) stop(c, true);
+      return brief(c);
     }
     const command = executable();
     if (!command || /\.(cmd|bat)$/i.test(command)) throw Error('未找到可直接运行的反重力程序');
@@ -192,9 +197,9 @@ function master({ HOME, CONF_DIR, getCfg, local, accounts, recordChat, ledger, s
       env.VPSC_ACP_ROUND = run.marker;
       run.abortConnect = new AbortController();
       Object.assign(run, { command, env, quota: choice?.reason && clean(choice.reason) });
+      if (!c.n) add(c, old);
       if (lock) runs.delete(lock.id);
       runs.set(c.id, run);
-      if (!c.n) add(c);
       if (old) {
         c.title = ('接手 · ' + old.title).slice(0, 40); c.from = old.id; old.next = c.id;
         c.queue = old.queue; old.queue = []; old.running = false;
@@ -211,7 +216,7 @@ function master({ HOME, CONF_DIR, getCfg, local, accounts, recordChat, ledger, s
       if (lock) { runs.delete(lock.id); lock.running = false; }
       if (run.client) { runs.delete(c.id); await run.client.close(); }
       try { await accounts?.finish?.(job, false); } catch { /* 启动失败仅返回固定提示。 */ }
-      if (e?.slotExit) throw e; // 出口的问题照原话说，用户才知道去哪改
+      if (e?.slotExit || e.status === 409 || e.status === 503) throw e;
       throw Error('反重力主控未能启动，请检查账号与对话目录');
     }
   }

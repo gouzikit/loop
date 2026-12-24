@@ -213,7 +213,7 @@ const procCpu = require('./proc-cpu.js');
 
   // ---------------------------------------------------------------- 存储
   const bjt = require('./time.js'); // 北京时间格式化（VPS 系统时区不一定是北京）
-  const { writeJson, writeText, readJson } = require('./jsonfile.js'); // 状态文件一律「唯一临时文件 + 改名」，不会写出半截、也不会互相覆盖
+  const { writeJson, writeText, readJson, loadJsonState, isRecord, isRows } = require('./jsonfile.js'); // 状态文件一律「唯一临时文件 + 改名」，不会写出半截、也不会互相覆盖
   const classifyMod = require('./flow-classify.js'); // 额度 / 余额 / 限流 / 登录报错分类（有样本测试）
   const placeMod = require('./flow-place.js'); // N1 ① 大文件夹自动认路（纯函数，有测试）
   const paceMod = require('./flow-pace.js'); // N1 ③ 进度说人话（纯函数，有测试）
@@ -244,15 +244,24 @@ const procCpu = require('./proc-cpu.js');
   // 操作记录：谁（你 / Claude / 自动 / 定时 / 流程）在哪（哪个页面、浮窗、主控对话、终端里的 Claude）做了什么。保留 180 天。
   const AUDIT_FILE = path.join(DIR, 'audit.jsonl'), AUDIT_KEEP = 180 * 864e5;
   const changelogMod = require('./flow-changelog.js')({ DIR, HOME }); // ⑩ 变更日志 + 月度现状说明（按 audit 记，不调模型）
+  // 清理完成替换后才允许追加，单次失败不阻塞后续记录。
+  const auditError = () => beatMod.beat('audit-store', false, '审计日志读写失败，请检查磁盘和权限');
+  let auditTail = trimAudit().catch(auditError);
+  function queueAudit(fn) {
+    auditTail = auditTail.then(fn).catch(auditError);
+    return auditTail;
+  }
   const audit = (r) => {
     const rec = { t: Date.now(), ...r };
     const j = rec.kind === 'job' ? jobs.find((x) => x.id === rec.id) : null;
     if (j && !rec.cwd) rec.cwd = j.cwd; // 变更日志按项目记、日志删了从这里重建，要知道是哪个项目
     // 先记变更日志再写 audit：日志文件没了要从 audit 重建时，不会把这一条重复算进去
     try { changelogMod.onAudit(rec, j, jobs); } catch (e) { console.error('变更日志没记上：' + e.message); }
-    return fsp.appendFile(AUDIT_FILE, JSON.stringify(rec) + '\n', { mode: 0o600 }).catch(() => {});
+    const line = JSON.stringify(rec) + '\n';
+    return queueAudit(() => fsp.appendFile(AUDIT_FILE, line, { mode: 0o600 }));
   };
   async function auditList(n, who) {
+    await auditTail;
     // 保留最近 n 条匹配项。很少出现的操作人也能查全，无须把半年审计载入内存。
     const recent = [];
     const limit = Math.floor(n);
@@ -264,36 +273,37 @@ const procCpu = require('./proc-cpu.js');
         try { r = JSON.parse(line); } catch { continue; }
         if (r && typeof r === 'object' && !Array.isArray(r) && (!who || r.who === who)) recent[count++ % limit] = r;
       }
-    } catch { return []; }
+    } catch { throw Error('审计日志读取失败，请检查磁盘和权限'); }
     return recent.map((_, i) => recent[(count - i - 1) % limit]);
   }
-  (async () => { // 启动时删掉太旧的
-    let txt = ''; try { txt = await fsp.readFile(AUDIT_FILE, 'utf8'); } catch { return; }
+  async function trimAudit() {
+    // 启动时尚不存在的文件无需清理，不能在下一次微任务里重读刚创建的日志。
+    if (!fs.lstatSync(AUDIT_FILE, { throwIfNoEntry: false })) return;
+    let txt;
+    try { txt = await fsp.readFile(AUDIT_FILE, 'utf8'); } catch (e) { if (e.code === 'ENOENT') return; throw e; }
     const L = txt.split('\n').filter(Boolean), cut = Date.now() - AUDIT_KEEP;
     const keep = L.filter((l) => { try { return JSON.parse(l).t >= cut; } catch { return false; } });
-    if (keep.length < L.length) writeText(AUDIT_FILE, keep.map((l) => l + '\n').join('')); // 清理失败仍有完整旧日志，下次启动再试
-  })();
+    if (keep.length < L.length && !writeText(AUDIT_FILE, keep.map(l => l + '\n').join(''))) throw Error('清理审计记录失败');
+  }
   let jobs = [];
   const cachedBase = verifyMod.baseCache();
   let cfg = { localExec: !localControl, defaultNode: 'local-pc', verify: {}, verifyFirst: true, retries: 1, isolation: 'required', mcpApprove: false }; // mcpApprove：Claude 经工作流桥批准低风险单 / 让流程继续；新装默认关，设置页能开
   let saveT = null;
   platform.privateDir(DIR);
-  let fileCfg = null, cfgMissing = false;
-  try { fileCfg = JSON.parse(fs.readFileSync(CFG_FILE, 'utf8')); cfg = { ...cfg, ...fileCfg }; } catch (e) { cfgMissing = e.code === 'ENOENT'; /* 第一次 */ }
-  // 代批默认改关之前装的（已有派单记录）照旧开着。定下来就写进配置，往后不再按记录猜：
-  // 老装开机就写；新装等第一次落派单记录前再写（pinMcpDefault），光开机不动配置。读坏的配置不覆盖。
-  const plainCfg = (o) => o && typeof o === 'object' && !Array.isArray(o);
-  let mcpUndecided = false;
-  if (typeof fileCfg?.mcpApprove !== 'boolean') {
-    cfg.mcpApprove = fs.existsSync(JOBS_FILE);
-    if (!cfg.mcpApprove) mcpUndecided = true;
-    else if (cfgMissing || plainCfg(fileCfg)) writeJson(CFG_FILE, { ...(plainCfg(fileCfg) && fileCfg), mcpApprove: true }, 2); // 写不进去下次启动再定
-  }
-  function pinMcpDefault() {
-    let cur = null;
-    try { cur = JSON.parse(fs.readFileSync(CFG_FILE, 'utf8')); } catch (e) { if (e.code !== 'ENOENT') return; }
-    if (cur !== null && !plainCfg(cur)) return;
-    if (typeof cur?.mcpApprove === 'boolean' || writeJson(CFG_FILE, { ...cur, mcpApprove: false }, 2)) mcpUndecided = false;
+  const jobsState = loadJsonState(JOBS_FILE, [], isRows);
+  const validCfg = x => isRecord(x) && (!Object.hasOwn(x, 'mcpApprove') || typeof x.mcpApprove === 'boolean');
+  const cfgState = loadJsonState(CFG_FILE, {}, validCfg);
+  Object.assign(cfg, cfgState.value);
+  // 只有可读的旧状态才能沿用历史默认值。新装必须先写定关闭，再允许创建第一份任务表。
+  let mcpUndecided = cfgState.writable && !Object.hasOwn(cfgState.value, 'mcpApprove');
+  function pinMcpDefault(legacy) {
+    const cur = loadJsonState(CFG_FILE, {}, validCfg);
+    if (!cur.writable) return false;
+    const approve = cur.value.mcpApprove ?? legacy;
+    if (!Object.hasOwn(cur.value, 'mcpApprove') && !cur.save({ ...cur.value, mcpApprove: approve }, 2)) return false;
+    cfg.mcpApprove = approve;
+    mcpUndecided = false;
+    return true;
   }
   if (localControl) Object.assign(cfg, { localExec: false, defaultNode: 'local-pc' });
   const additionalAgents = require('./acp-client.js').configuredAgents(cfg, features.acpAgents || cfg.features?.acpAgents === true);
@@ -465,7 +475,7 @@ const procCpu = require('./proc-cpu.js');
   const interrupted = []; // 服务重启时还在跑的单：启动后先停掉旧进程留下的执行者，再把半截改动存成补丁、清掉副本（见 recoverInterrupted）
   const orphan = !nodeOnly && require('./flow-orphan.js');
   try {
-    jobs = JSON.parse(fs.readFileSync(JOBS_FILE, 'utf8'));
+    jobs = jobsState.require('任务表');
     loopData.restore(jobs);
     // 等依赖的队列及其尚未开跑的上游可以重排；已经启动的任务仍按中断恢复。
     const upstream = neededUpstream(jobs);
@@ -496,8 +506,15 @@ const procCpu = require('./proc-cpu.js');
       const kid = jobs.find((k) => k.parent === j.id && k.autoGen);
       if (kid) { j.retried = kid.id; j.ack = true; } else delete j.retried;
     }
-  } catch { jobs = []; }
-  products.restore(jobs);
+    products.restore(jobs);
+  } catch {
+    if (jobsState.writable) jobsState.status = 'corrupt';
+    jobs = [];
+    interrupted.length = 0;
+    beatMod.beat('jobs-store', false, '任务表无法恢复，已暂停派单、保存和清理。请检查 jobs.json 后重启');
+  }
+  if (mcpUndecided && jobsState.status === 'ok') pinMcpDefault(true);
+  if (!cfgState.writable) beatMod.beat('flow-config', false, '工作流配置无法读取，已关闭代批并暂停配置写入');
   // 存盘只留最近 80 单，但这些不管多旧都留着：还没结束的、等你批准的、失败 / 冲突了你还没点「知道了」的（两周内）。
   // 以前纯按先后截，跑得多时还在等批准的旧单会从状态里消失（补丁文件还在，界面却找不到，流程里的引用也悬空）。
   const PIN_FAIL_MS = 14 * 864e5;
@@ -553,6 +570,7 @@ const procCpu = require('./proc-cpu.js');
     return all.filter((j) => upstream.has(j.id) || rest.has(j) || pinned(j));
   }
   function syncRules() {
+    if (!jobsState.writable) return;
     try { rulesMod.sync(); } catch (e) { beatMod.beat('rules', false, e.message); }
   }
   // 启动时也认回上次 jobs.json 已提交、删除尚未完成的时间线。
@@ -579,6 +597,7 @@ const procCpu = require('./proc-cpu.js');
     if (j.verifyResult && typeof j.verifyResult.out === 'string') j.verifyResult = { ...j.verifyResult, out: '' };
   }
   function pruneArtifacts(at = nowMs(), keptList = keepList(jobs)) {
+    if (!jobsState.writable) return;
     const keepIds = new Set(keptList.map((j) => j.id));
     const upstream = neededUpstream(jobs);
     const keepMs = artifactKeepMs();
@@ -619,10 +638,11 @@ const procCpu = require('./proc-cpu.js');
   }
   function saveNow() {
     clearTimeout(saveT);
+    if (!jobsState.writable) return false;
     const kept = keepList(jobs);
     const keep = kept.map((j) => { const { proc, out, curPrompt, ...rest } = j; return { ...rest, answer: j.role === 'impact' && !TERMINAL.has(j.status) ? '' : j.answer || (out ? answer(j) : '') }; });
-    if (mcpUndecided) pinMcpDefault(); // 先定下代批默认关，再有派单记录，免得下次开机被当成老装
-    const saved = writeJson(JOBS_FILE, keep);
+    if (mcpUndecided && !pinMcpDefault(false)) return false;
+    const saved = jobsState.save(keep);
     if (saved) {
       pruneArtifacts(nowMs(), kept);
       syncRules();
@@ -634,7 +654,8 @@ const procCpu = require('./proc-cpu.js');
     saveT = setTimeout(saveNow, 300);
   }
   function saveCfg(verify = cfg.verify, changes) {
-    if (!writeJson(CFG_FILE, { ...cfg, ...changes, verify }, 2)) throw new Error('工作流配置没写进去（磁盘满或没权限）');
+    cfgState.require('工作流配置');
+    if (!cfgState.save({ ...cfg, ...changes, verify }, 2)) throw new Error('工作流配置没写进去（磁盘满或没权限）');
     Object.assign(cfg, changes, { verify }); // 只有落盘成功，后续派单才能认这条验收命令
   }
   function event(j, msg) {
@@ -1782,6 +1803,7 @@ const procCpu = require('./proc-cpu.js');
   const refRootsFile = path.join(DIR, 'job-ref-roots.json');
   const refRoots = new Set(readJson(refRootsFile, []));
   async function pruneJobRefs(extra = []) {
+    if (!jobsState.writable) return;
     const roots = new Set([...refRoots, ...extra, ...jobs.filter(j => !isRemote(j) && j.root).map(j => j.root)]);
     for (const root of roots) {
       const keep = new Set(keepList(jobs).filter(j => j.root === root && (!j.endedAt || nowMs() - j.endedAt <= 30 * 864e5)).map(j => j.id));
@@ -1790,6 +1812,7 @@ const procCpu = require('./proc-cpu.js');
     }
   }
   async function sweepWorktrees() {
+    if (!jobsState.writable) return 0;
     await pruneJobRefs();
     let names = []; try { names = await fsp.readdir(WT_DIR); } catch { return 0; }
     const live = new Set(jobs.filter((j) => !isRemote(j) && j.tmp && !TERMINAL.has(j.status)).map((j) => path.basename(j.tmp))); // 每单的目录是 WT_DIR/job-xxxx（j.tmp），j.wt 是它下面的 work/
@@ -2148,6 +2171,7 @@ const procCpu = require('./proc-cpu.js');
 
   // 看板会话目录存执行者自己的会话记录（登录文件是只读挂载，不在里面）。7 天没用、且没有在跑的单用它，就删掉。
   function pruneBoardSessions(now = Date.now()) {
+    if (!jobsState.writable) return;
     const root = path.join(DIR, 'board-sessions');
     let names;
     try { names = fs.readdirSync(root); } catch { return 0; }
@@ -4951,6 +4975,7 @@ const procCpu = require('./proc-cpu.js');
     return requested || target.executors[0]?.id || 'codex';
   }
   async function create(b, verifyOptions = {}) {
+    jobsState.require('任务表');
     if (typeof opts.beforeCreate === 'function') await opts.beforeCreate(b, verifyOptions);
     // 单跳改派单派生出来的单（自动重试、升档续做、自动 / 手动返工、重做、交棒）沿用同一个固定原目录；
     // 来源会话号 soloFrom 只留在第一张改派单上，不往下传
@@ -5280,8 +5305,8 @@ const procCpu = require('./proc-cpu.js');
   const SCHED_FILE = path.join(DIR, 'schedules.json');
   const SCHED_MAX = 20, SCHED_MIN = 15, SCHED_FAILS = 3, SCHED_LATE = 60 * 60e3;
   const TZ = bjt.TZ; // 北京时间，没有夏令时
-  let scheds = [];
-  try { scheds = JSON.parse(fs.readFileSync(SCHED_FILE, 'utf8')); } catch { scheds = []; }
+  const scheduleState = loadJsonState(SCHED_FILE, [], isRows);
+  let scheds = scheduleState.value;
   const interruptedNote = '上次检查或派单期间服务中断，请核对任务和会话，本次不会自动重派';
   for (const s of scheds) {
     if (s.dispatchingAt || s.checking) {
@@ -5296,7 +5321,9 @@ const procCpu = require('./proc-cpu.js');
   const pendingTables = new Set();
   function saveTable(file, rows, background = false) {
     const durable = file === SCHED_FILE && rows.some(s => s.dispatchingAt);
-    if (!writeJson(file, rows, 2, { durable })) {
+    const state = file === SCHED_FILE ? scheduleState : templateState;
+    if (!background) state.require(file === SCHED_FILE ? '定时任务' : '任务模板');
+    if (!state.save(rows, 2, { durable })) {
       const msg = (file === SCHED_FILE ? '定时任务' : '任务模板') + '保存失败，请检查磁盘空间和权限';
       if (!background) throw Error(msg);
       if (!pendingTables.has(file)) beatMod.beat('schedule-store', false, msg + '，稍后重试');
@@ -5573,8 +5600,8 @@ const procCpu = require('./proc-cpu.js');
 
   // ---------------------------------------------------------------- 任务模板：存好的派单设置，一键套用 / 直接派
   const TPL_FILE = path.join(DIR, 'templates.json'), TPL_MAX = 40;
-  let tpls = [];
-  try { tpls = JSON.parse(fs.readFileSync(TPL_FILE, 'utf8')); } catch { tpls = []; }
+  const templateState = loadJsonState(TPL_FILE, [], isRows);
+  let tpls = templateState.value;
   const findTpl = (k) => tpls.find((t) => t.id === k) || tpls.find((t) => t.name === k) || tpls.find((t) => k && t.name.includes(k));
   async function tplAction(b) {
     const a = b.action;
@@ -5609,6 +5636,7 @@ const procCpu = require('./proc-cpu.js');
 
   // ---------------------------------------------------------------- 轻量流程（flow-pipe.js）
   const pipe = require('./flow-pipe.js')({
+    jobsReady: jobsState.writable,
     DIR, EXEC, nodeOnly, names: nodeRunners, TERMINAL, PATCH_MAX, TOO_LONG, risks, nodeFields, joinBoardComment, mcpApprove: () => cfg.mcpApprove !== false, readPatch, save, create: (fields, opts) => create(fields, { ...opts, trustedFrom: fields.from }), reworkJob, commitJob, cancelJob, event, normJob, sourceOf, sourceParent, agyHost: AGY_HOST, isAgyExecutor: (ex) => Boolean(ex && capsOf(ex)?.name === AGY_HOST),
     beat: (ok, note) => beatMod.beat('pipe-store', ok, note),
     schedsUsing: (pipeId) => scheds.filter((s) => s.job && s.job.pipe === pipeId).map((s) => s.title),
@@ -5751,6 +5779,7 @@ const procCpu = require('./proc-cpu.js');
     saveScheds();
   }
   async function tick() {
+    if (!jobsState.writable) return;
     if (pendingTables.has(TPL_FILE)) saveTable(TPL_FILE, tpls, true);
     if (pendingTables.has(SCHED_FILE) && !saveScheds()) return;
     if (!nodeOnly && cfg.isolation !== 'required') return;
@@ -7313,6 +7342,10 @@ const procCpu = require('./proc-cpu.js');
     const isWindow = actor === 'you';
     const mobile = actor === 'feishu' || actor === 'relay' || actor === 'phone';
     try {
+      if (p === '/flow/templates') templateState.require('任务模板');
+      if (p === '/flow/schedules') scheduleState.require('定时任务');
+      if (p === '/flow/config' && M === 'POST') cfgState.require('工作流配置');
+      if (p === '/flow/jobs' || p === '/flow/action' || p === '/flow/runs') jobsState.require('任务表');
       if (localControl && p.startsWith('/flow/backup')) return [501, { error: '本机版不提供：备份' }];
       if (p === '/flow/plugins') {
         if (!mail) return [404, { error: '没有这个功能' }];
@@ -7384,7 +7417,7 @@ const procCpu = require('./proc-cpu.js');
       }
       if (p === '/flow/status' && M === 'GET' && source === 'mcp' && q.get('output') === '1')
         return [200, { jobs: jobs.map(j => ({ id: j.id, endedAt: TERMINAL.has(j.status) ? j.endedAt || j.upd : 0 })) }];
-      if (p === '/flow/status' && M === 'GET') return [200, { ...(nodeOnly && { localExec: false, defaultNode: cfg.defaultNode }), isolation: await isolation(), executors: executors(), jobs: recentJobs(), verify: cfg.verify, verifyFirst: cfg.verifyFirst, retries: cfg.retries, mcpApprove: cfg.mcpApprove !== false, chatAuto: cfg.chatAuto !== false, chatAutoSwitch: cfg.chatAutoSwitch !== false, autoOpt: optionState(), ...(edition === 'loop' && { patrolEnabled: patrolEnabled() }), cooling: coolList() }];
+      if (p === '/flow/status' && M === 'GET') return [200, { ...(!jobsState.writable && { jobsError: '任务表无法读取，已暂停派单和清理，请检查原文件后重启' }), ...(nodeOnly && { localExec: false, defaultNode: cfg.defaultNode }), isolation: await isolation(), executors: executors(), jobs: recentJobs(), verify: cfg.verify, verifyFirst: cfg.verifyFirst, retries: cfg.retries, mcpApprove: cfg.mcpApprove !== false, chatAuto: cfg.chatAuto !== false, chatAutoSwitch: cfg.chatAutoSwitch !== false, autoOpt: optionState(), ...(edition === 'loop' && { patrolEnabled: patrolEnabled() }), cooling: coolList() }];
       if (p === '/flow/actions' && M === 'GET') {
         const ctx = {
           ...(q.get('job') && { job: q.get('job') }),
@@ -8045,7 +8078,12 @@ const procCpu = require('./proc-cpu.js');
           for (const r of j.rounds || []) for (const delta of [false, true]) await fsp.rm(roundFile(j.id, r.n, delta), { force: true });
           await fsp.rm(path.join(DIR, j.id + '.patch'), { force: true });
           await fsp.rm(traces.file(CONF_DIR, j.id), { force: true });
-          jobs = jobs.filter((x) => x !== j); save(); if (j.root && !isRemote(j)) await pruneJobRefs([j.root]); return [200, { ok: true }];
+          // 节点保留清单、恢复状态和调度器共享同一张表。
+          const index = jobs.indexOf(j);
+          if (index >= 0) jobs.splice(index, 1);
+          save();
+          if (j.root && !isRemote(j)) await pruneJobRefs([j.root]);
+          return [200, { ok: true }];
         }
         throw new Error('bad action');
       }
@@ -8318,7 +8356,7 @@ const procCpu = require('./proc-cpu.js');
         j.status = 'awaiting-impact'; await requestImpact(j);
       } else { queueBatch(j); await prepareNode(j); }
     },
-    dir: CONF_DIR, jobs: () => jobs, reportRevert, onRestore: shotResult, makeSpec, budgetNotice, finish: finishResult, onSettling: enterSettlement, onFreeHealth: onNodeFreeHealth, log, save: saveNow,
+    dir: CONF_DIR, jobs: () => jobsState.require('任务表'), reportRevert, onRestore: shotResult, makeSpec, budgetNotice, finish: finishResult, onSettling: enterSettlement, onFreeHealth: onNodeFreeHealth, log, save: saveNow,
     beat: (ok, msg) => {
       const last = beatMod.state().nodes;
       if (last?.note !== msg || last.ok !== ok) beatMod.beat('nodes', ok, msg);
@@ -8407,7 +8445,7 @@ const procCpu = require('./proc-cpu.js');
   const startupDependencies = jobs.some(j => j.waitFor?.length && j.status === 'queued')
     ? refreshJobDependencies().then(pump) : null;
   // 启动后：接住重启打断的写单，清扫过期临时副本（之后每天一次）
-  if (!opts.noTimers) {
+  if (!opts.noTimers && jobsState.writable) {
     products.start();
     const examTick = () => exams.tick().catch(e => console.error('重考检查失败', e.message));
     setTimeout(examTick, 10000).unref();

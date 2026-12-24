@@ -8,6 +8,7 @@ const path = require('node:path');
 const crypto = require('node:crypto');
 const zlib = require('node:zlib');
 const backup = require('../../cloud/backup.js');
+const { seed, storage, list, oss } = require('../../cloud/test/backup-fixture.js');
 
 const now = () => Date.parse('2026-12-31T20:00:00Z');
 const enc = text => Buffer.from(text).toString('base64');
@@ -30,18 +31,20 @@ function legacy(plain) {
 
 test('新旧 LCBK1 双向可读，OSS 流式收发，跨块二进制、中文、空文件和末尾半行均保留', async t => {
   const { root, dataDir, out, conf } = fixture(t);
-  const text = '{"中文":"例😀"}\n'.repeat(5000) + '{"未完';
+  seed(dataDir, now());
+  const text = Array.from({ length: 5000 }, (_, i) => JSON.stringify(i ? { seq: i + 1, type: 'source.live', id: 's', mode: '例😀' }
+    : { seq: 1, type: 'source.create', id: 's', space: 'sp1', name: '中文' }) + '\n').join('') + '{"未完';
   const bytes = crypto.randomBytes(48 * 1024 * 3 + 2);
-  fs.mkdirSync(path.join(dataDir, 'signals'));
   fs.writeFileSync(path.join(dataDir, 'signals', 'events.jsonl'), text);
   fs.writeFileSync(path.join(dataDir, '空文件'), '');
   fs.writeFileSync(path.join(dataDir, '秘密'), bytes);
   fs.writeFileSync(path.join(dataDir, 'old.tmp'), '正在写入的临时文件');
   const oldFile = path.join(root, 'old.lcbk');
-  const files = { 'signals/events.jsonl': enc(text), '空文件': '', '秘密': enc(bytes) };
+  const files = backup.unpack(backup.pack(dataDir, key, { now }), key).files;
   const data = { v: 1, at: now(), files };
   fs.writeFileSync(oldFile, legacy(JSON.stringify(data)));
-  const expected = { at: now(), files: 3, events: 5000 };
+  const expected = { at: now(), files: 9, events: 5001, tailBytes: Buffer.byteLength('{"未完'),
+    sequences: { accounts: 1, signals: 5000, push: 0, notify: 0, relay: 0 } };
   assert.deepEqual(await backup.verify(conf, oldFile), expected);
   const objects = new Map();
   conf.backup.oss = { endpoint: 'example.invalid', accessKeyId: 'test', accessKeySecret: 'fake', bucket: 'unit' };
@@ -58,6 +61,7 @@ test('新旧 LCBK1 双向可读，OSS 流式收发，跨块二进制、中文、
       objects.set(url.pathname, buf);
       return new Response('');
     }
+    if (url.searchParams.has('versions')) return new Response(list([]));
     return new Response(objects.get(url.pathname));
   };
   const read = fs.readFileSync;
@@ -163,7 +167,7 @@ test('不能覆盖空目录时仍可还原，替换失败放回原目录，目�
 
 test('同日重跑失败不覆盖完整本机备份，OSS 报错明确失败且仍能本地验证', async t => {
   const { dataDir, conf } = fixture(t);
-  fs.writeFileSync(path.join(dataDir, 'secret'), 'fixture');
+  seed(dataDir, now());
   const r = await backup.run(conf, { now });
   const before = fs.readFileSync(r.file);
   const rename = fs.renameSync;
@@ -174,62 +178,50 @@ test('同日重跑失败不覆盖完整本机备份，OSS 报错明确失败且�
   });
   await assert.rejects(backup.run(conf, { now }), /替换失败/);
   assert.deepEqual(fs.readFileSync(r.file), before);
-  assert.deepEqual(fs.readdirSync(path.dirname(r.file)), [path.basename(r.file)]);
+  assert.deepEqual(fs.readdirSync(path.dirname(r.file)).sort(), [path.basename(r.file), 'latest-good.lcbk']);
   fail = false;
   conf.backup.oss = { bucket: 'bucket', endpoint: 'example.invalid', accessKeyId: 'test', accessKeySecret: 'fixture' };
   await assert.rejects(backup.run(conf, { now, fetchImpl: async () => new Response('', { status: 403 }) }), /HTTP 403/);
   const response = new Response('missing', { status: 404 });
   await assert.rejects(backup.verify(conf, 'oss:missing', null, async () => response), /HTTP 404/);
   assert.ok(response.bodyUsed);
-  assert.deepEqual(await backup.verify(conf, r.file), { at: now(), files: 1, events: 0 });
+  assert.deepEqual(await backup.verify(conf, r.file), { at: now(), files: 7, events: 1, tailBytes: 0,
+    sequences: { accounts: 1, signals: 0, notify: 0, relay: 0, push: 0 } });
 });
 
-test('每月 1 号的月备份只留最近 6 份：传好新的再删第 6～17 个月前的，删不掉只记下不算失败；本机最多留 180 份', async t => {
+test('OSS 上传并回读后按清单清理过期月包，跨月漏跑也能清理，无权删除时明确告警；本机最多留 180 份', async t => {
   assert.equal(backup.MONTH_KEEP, 6);
-  assert.deepEqual(backup.expiredMonths('2027-01-01').slice(0, 3), ['202607', '202606', '202605']);
-  assert.equal(backup.expiredMonths('2027-01-01').at(-1), '202508');
-  assert.equal(backup.expiredMonths('2027-03-01')[0], '202609');
-  assert.equal(backup.expiredMonths('2027-01-01').length, 12);
   const { dataDir, conf } = fixture(t);
-  fs.writeFileSync(path.join(dataDir, 'secret'), 'fixture');
-  conf.backup.oss = { bucket: 'unit', endpoint: 'example.invalid', accessKeyId: 'test', accessKeySecret: 'fixture' };
-  const calls = [];
-  let deny = false;
-  const fake = async (url, opts) => {
-    const method = opts.method || 'GET';
-    if (method === 'PUT') for await (const _ of opts.body) { /* 读完 */ }
-    calls.push(method + ' ' + decodeURIComponent(url.pathname));
-    if (method === 'DELETE') {
-      assert.match(opts.headers.authorization, /^OSS test:/);
-      return new Response(null, { status: deny ? 403 : 204 });
-    }
-    return new Response('');
-  };
-  // 1 号：先传 day / month，再删 12 个过期月
-  const first = await backup.run(conf, { now, fetchImpl: fake });
-  assert.deepEqual(calls.slice(0, 2), ['PUT /loop-backup/day-01.lcbk', 'PUT /loop-backup/month-202701.lcbk']);
-  assert.equal(calls.length, 2 + 12);
-  assert.equal(calls[2], 'DELETE /loop-backup/month-202607.lcbk');
-  // 留下的 6 份：202608～202701
-  assert.ok(calls.slice(2).every(c => c.startsWith('DELETE /loop-backup/month-') && !/2026(0[89]|1[0-2])|202701/.test(c)));
-  assert.equal(first.pruned.length, 12);
+  seed(dataDir, now());
+  const remote = storage();
+  conf.backup.oss = oss;
+  const old = 'loop-backup/month-202607.lcbk', recent = 'loop-backup/month-202608.lcbk';
+  remote.inventory = [{ key: old, at: Date.parse('2026-07-01') }, { key: recent, at: Date.parse('2026-08-01') }];
+  const first = await backup.run(conf, { now, fetchImpl: remote.fetch });
+  assert.deepEqual(remote.calls.map(c => c.method + ' ' + c.key), [
+    'PUT loop-backup/day-01.lcbk', 'GET loop-backup/day-01.lcbk',
+    'PUT loop-backup/month-202701.lcbk', 'GET loop-backup/month-202701.lcbk', 'GET ', 'DELETE ' + old,
+  ]);
+  assert.match(remote.calls.at(-1).opts.headers.authorization, /^OSS test:/);
+  assert.deepEqual(first.pruned, [old]);
   assert.deepEqual(first.pruneFailed, []);
-  // 不是 1 号：不删
-  calls.length = 0;
-  const mid = await backup.run(conf, { now: () => Date.parse('2027-01-14T20:00:00Z'), fetchImpl: fake });
-  assert.deepEqual(calls, ['PUT /loop-backup/day-15.lcbk']);
-  assert.deepEqual(mid.pruned, []);
-  // 没有删除权限：备份照样算成功，失败的键都交回去
-  deny = true; calls.length = 0;
-  const denied = await backup.run(conf, { now, fetchImpl: fake });
+  remote.calls.length = 0;
+  const mid = await backup.run(conf, { now: () => Date.parse('2027-01-14T20:00:00Z'), fetchImpl: remote.fetch });
+  assert.deepEqual(mid.pruned, [old]);
+  assert.deepEqual(mid.uploaded, ['loop-backup/day-15.lcbk']);
+  remote.deny = true;
+  const denied = await backup.run(conf, { now, fetchImpl: remote.fetch });
   assert.deepEqual(denied.uploaded, ['loop-backup/day-01.lcbk', 'loop-backup/month-202701.lcbk']);
   assert.equal(denied.pruned.length, 0);
-  assert.equal(denied.pruneFailed.length, 12);
+  assert.equal(denied.pruneFailed.length, 1);
   assert.match(denied.pruneFailed[0], /month-202607\.lcbk.*HTTP 403/);
-  // 本机 keep 配得再大也只留 180 份
   const dir = path.dirname(first.file);
-  for (let i = 0; i < 185; i++) fs.writeFileSync(path.join(dir, String(20200101 + i) + '.lcbk'), '');
-  conf.backup.keep = 1000; delete conf.backup.oss;
+  for (let i = 1; i < 186; i++) {
+    const date = backup.bjDate(now() - i * 864e5).replace(/-/g, '');
+    fs.writeFileSync(path.join(dir, date + '.lcbk'), '');
+  }
+  conf.backup.keep = 1000;
+  delete conf.backup.oss;
   await backup.run(conf, { now });
   assert.equal(fs.readdirSync(dir).filter(n => /^\d{8}\.lcbk$/.test(n)).length, 180);
 });

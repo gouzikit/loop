@@ -413,7 +413,7 @@ function controller(dir, getPort, signedPost, direct, { schedule = platform.wind
         results[slot] = { ...r, explicit: Boolean(explicit) };
       }));
       const duplicates = slotProxy.detectExitIpConflicts(results);
-      const { egressStatus, appendSecurityAudit } = require('../remote/security-egress.js');
+      const { egressStatus, appendSecurityAudit, securityAuditStats } = require('../remote/security-egress.js');
       for (const [slot, result] of Object.entries(results)) {
         const proxy = result.unconfigured ? '' : settings.executorProxy(effectiveCfg, b.executor, slot);
         const security = egressStatus({
@@ -425,7 +425,7 @@ function controller(dir, getPort, signedPost, direct, { schedule = platform.wind
         try { appendSecurityAudit(dir, { event: 'slot-proxy-probe', slot, tool: b.executor, proxy, ...security }); }
         catch { /* 不把审计写入错误当作探测证据 */ }
       }
-      return { executor: b.executor, results, duplicates, ...(tierSync && { tierSync }), checkedAt: Date.now() };
+      return { executor: b.executor, results, duplicates, audit: securityAuditStats(dir), ...(tierSync && { tierSync }), checkedAt: Date.now() };
     }
     if (b.action === 'slot-browser-login') {
       if (!settings.ids.includes(b.executor)) throw Error('执行者无效');

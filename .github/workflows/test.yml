@@ -8,8 +8,7 @@
 #   （用 paths 加 ! 排除再放回，后写的优先；paths-ignore 不能放回）
 # - Windows 单价是 Linux 的近两倍，只留本机在用的 Node 22；Node 18 只在 Linux（VPS 的组合）上跑
 # - 12-18：12 月 Windows 用了 1646 分钟（$6.59，占 $10 上限的大头），额度被卡、CI 全停。
-#   Windows 不再自动跑：本机部署前跑改到的测试、VPS 跑全量，已经覆盖；要在 GitHub 上验 Windows 时
-#   到 Actions →「检查」→ Run workflow，勾上「也跑 Windows」。
+#   Windows 自动任务只跑有平台差异的小组。全量仍在 Run workflow 勾选「也跑 Windows」。
 name: 检查
 on:
   push:
@@ -43,8 +42,29 @@ concurrency:
   group: test-${{ github.ref }}
   cancel-in-progress: true
 jobs:
+  windows-smoke:
+    if: github.event_name != 'workflow_dispatch'
+    runs-on: windows-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - shell: pwsh
+        run: |
+          "VPSC_TEST_RUNTIME=$((Get-Command node).Source)" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - shell: pwsh
+        run: |
+          $dir = Join-Path $env:RUNNER_TEMP 'vpsc-smoke'
+          New-Item -ItemType Directory -Path $dir -Force | Out-Null
+          $env:VPSC_TEST_TMP = $env:TEMP = $env:TMP = $dir
+          node --test --test-concurrency=2 remote/test/snap-big.test.js remote/test/state-recovery.test.js remote/test/vps-hosts.test.js tools/test/stage-node.test.js
   test:
-    # 自动跑只有 ubuntu（Node 18 + 22）；手动勾「也跑 Windows」时加 windows + Node 22。Windows 上不适用的测试在测试里跳过并写明原因
+    # 自动全量只有 ubuntu（Node 18 + 22），手动可增加 Windows 全量。
     runs-on: ${{ matrix.os }}
     # Windows 跑全量测试比 Linux 慢好几倍（Linux 4–6 分钟），15 分钟不够会被掐掉算「取消」
     timeout-minutes: ${{ matrix.os == 'windows-latest' && 35 || 15 }}

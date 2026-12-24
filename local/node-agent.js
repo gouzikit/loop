@@ -1091,7 +1091,7 @@ function agent({ announce, dir, token, publicKey, post = transport(token), inspe
     }
     if (Array.isArray(reply.retainedJobs) && reply.retainedJobs.every(id => typeof id === 'string')) {
       try { await require('./node-apply.js').pruneJobs(dir, cfg, reply.retainedJobs); lastRefSweep = now(); }
-      catch { log('隐藏引用清理未完成'); lastRefSweep = now() - 864e5 + 3600000; }
+      catch (e) { log(e.message); lastRefSweep = now() - 864e5 + 3600000; }
     }
     queuedDemand = Number.isSafeInteger(reply.queued) && reply.queued >= 0 ? reply.queued : configFile.capOf(cfg);
     deferred.clear();

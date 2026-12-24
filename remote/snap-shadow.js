@@ -13,7 +13,7 @@ const path = require('path');
 const crypto = require('crypto');
 const platform = require('./platform/index.js');
 const sandbox = require('./sandbox.js');
-const { writeJson, readJson } = require('./jsonfile.js');
+const { writeJson, loadJsonState } = require('./jsonfile.js');
 const view = () => require('./code-view.js'); // 互相引用，用到时才取
 
 const DIR_NAME = 'loop-snap';
@@ -45,8 +45,8 @@ const isReady = (ctx) => Boolean(statSync(path.join(dirOf(ctx), 'index'))?.isFil
 /** 读名单。已经不在磁盘上的拿掉；还在的一直跳过，哪怕后来变小了（中途又收进来会被当成新增） */
 function loadSkips(ctx) {
   const file = path.join(dirOf(ctx), 'skip.json');
-  const raw = readJson(file, null)?.items;
-  const all = (Array.isArray(raw) ? raw : []).filter((x) => x && typeof x.path === 'string' && x.path);
+  const { items: all } = loadJsonState(file, { items: [] }, raw => Array.isArray(raw?.items) &&
+    raw.items.every(x => typeof x?.path === 'string' && x.path)).require('快照排除清单');
   const items = all.filter((x) => {
     try { return Boolean(fs.lstatSync(path.join(ctx.gitTop, ...x.path.split('/')), { throwIfNoEntry: false })); } catch { return true; }
   });

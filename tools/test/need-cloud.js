@@ -6,7 +6,20 @@ const fs = require('fs');
 const path = require('path');
 
 const ROOT = path.resolve(__dirname, '..', '..');
-const has = () => fs.existsSync(path.join(ROOT, 'cloud', 'server.js'));
+function has(root = ROOT) {
+  const { kind } = JSON.parse(fs.readFileSync(path.join(root, 'tools/test/repository.json'), 'utf8'));
+  if (!['private', 'public'].includes(kind)) throw Error('未知的测试仓库类型');
+  const dir = path.join(root, 'cloud');
+  try { fs.lstatSync(dir); }
+  catch (e) {
+    if (e.code === 'ENOENT' && kind === 'public') return false;
+    throw e;
+  }
+  const file = path.join(dir, 'server.js');
+  if (!fs.statSync(file).isFile()) throw Error('缺少云端入口文件 ' + file);
+  fs.accessSync(file, fs.constants.R_OK);
+  return true;
+}
 const skipped = (why) => ({ skip: why });
 
 function needCloud(file) {

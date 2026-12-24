@@ -11,6 +11,7 @@ const fs = require('fs');
 const path = require('path');
 const crypto = require('crypto');
 const platform = require('../remote/platform/index.js');
+const { loadJsonState, isRecord } = require('../remote/jsonfile.js');
 const { sshEnv } = require('../remote/platform/ssh-env.js');
 const remote = require('../remote/platform/vps-remote.js');
 const { sshBin, BOOT, UNPACK, q } = remote;
@@ -27,7 +28,7 @@ function validate({ host, port = 22, user = 'root', name, timezone = '' }) {
   if (typeof host !== 'string' || !HOST_RE.test(host)) throw Error('服务器 IP 或域名不对');
   if (!Number.isInteger(port) || port < 1 || port > 65535) throw Error('端口要是 1–65535 的整数');
   if (typeof user !== 'string' || !USER_RE.test(user)) throw Error('用户名不对（小写字母、数字、下划线）');
-  if (typeof name !== 'string' || !NAME_RE.test(name) || RESERVED.has(name)) throw Error('名字只能用英文、数字、- 和 _，最长 40 个字，不能叫 vps / local-pc');
+  if (typeof name !== 'string' || !NAME_RE.test(name) || RESERVED.has(name.toLowerCase())) throw Error('名字只能用英文、数字、- 和 _，最长 40 个字，不能叫 vps / local-pc');
   if (timezone && (typeof timezone !== 'string' || !TZ_RE.test(timezone))) throw Error('时区写法不对，例如 America/New_York');
 }
 const defaultName = (host) => ('vps-' + host.replace(/[^a-zA-Z0-9]+/g, '-')).slice(0, 40).replace(/-+$/, '');
@@ -54,7 +55,8 @@ function hosts(dir, { getPort, signedPost, nodeInfo = () => null, spawn = requir
   transfer = require('../remote/platform/worker-ssh.js').transfer, terminal = require('../remote/platform/worker-ssh.js').slotLoginTerminal } = {}) {
   const root = path.join(dir, 'vps');
   const file = path.join(root, 'hosts.json'), knownHosts = path.join(root, 'known_hosts'), sshConfig = path.join(root, 'ssh_config');
-  const key = (name, kind) => path.join(root, name + '.' + kind);
+  // 旧登记的钥匙留在原处。新 ID 超过显示名长度上限，两个文件命名空间不会重合。
+  const key = (h, kind) => path.join(root, (h.hostId.startsWith('legacy:') ? h.name : h.hostId) + '.' + kind);
   const alias = (name, tunnel) => 'vpsc-' + name + (tunnel ? '-tunnel' : '');
   let list = null;
   const tunnels = new Map();
@@ -67,24 +69,54 @@ function hosts(dir, { getPort, signedPost, nodeInfo = () => null, spawn = requir
     platform.privateDir(root);
     if (!fs.lstatSync(root).isDirectory()) throw Error('执行机目录无效');
   }
+  const aliases = name => [alias(name).toLowerCase(), alias(name, true).toLowerCase()];
+  function validHosts(data) {
+    if (!isRecord(data) || !Array.isArray(data.hosts) || ![undefined, 1, 2].includes(data.v)) return false;
+    const used = new Set(), ids = new Set();
+    for (const h of data.hosts) {
+      if (!isRecord(h) || typeof h.hostKey !== 'string' || !h.hostKey || /[\r\n]/.test(h.hostKey)) return false;
+      validate(h);
+      if (data.v !== 2 && h.hostId === undefined) h.hostId = 'legacy:' + h.name;
+      if (typeof h.hostId !== 'string' || h.hostId !== 'legacy:' + h.name &&
+          !/^host-[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}$/.test(h.hostId)) return false;
+      if (ids.has(h.hostId) || aliases(h.name).some(a => used.has(a))) return false;
+      ids.add(h.hostId);
+      for (const a of aliases(h.name)) used.add(a);
+    }
+    return true;
+  }
+  const readHosts = () => loadJsonState(file, { hosts: [] }, validHosts, f => platform.privateRead(f)).require('执行机清单').hosts;
   function load() {
-    if (list) return list;
-    try { list = JSON.parse(platform.privateRead(file)).hosts.filter((h) => h && NAME_RE.test(h.name)); } catch { list = []; }
-    return list;
+    // 错误不缓存成空清单。下次读取成功后才能继续操作。
+    return list ||= readHosts();
   }
-  function save() {
+  function save(next) {
     ensureRoot();
-    platform.privateWrite(file, JSON.stringify({ v: 1, hosts: list }, null, 2));
-    writeSsh();
+    const previous = load();
+    if (JSON.stringify(readHosts()) !== JSON.stringify(previous)) throw Error('执行机清单已变化，请重启后重试');
+    const data = { v: 2, hosts: next };
+    if (!validHosts(data)) throw Error('执行机名称或标识冲突');
+    try {
+      writeSsh(next);
+      platform.privateWrite(file, JSON.stringify(data, null, 2));
+    } catch (e) {
+      // 主清单最后提交。失败时恢复派生文件，启动时也从已提交的清单重建。
+      try { writeSsh(previous); } catch { log('vps-hosts', 'SSH 配置未恢复，请检查权限后重启'); }
+      throw e;
+    }
+    list = next;
   }
-  function writeSsh() {
+  function change(name, changes) {
+    save(load().map(h => h.name === name ? { ...h, ...changes } : h));
+  }
+  function writeSsh(rows = load()) {
     ensureRoot();
     const kh = [], cfg = ['# 回环自动生成（local/vps-hosts.js），会被覆盖'];
-    for (const h of load()) {
+    for (const h of rows) {
       kh.push(alias(h.name) + ' ' + h.hostKey);
       for (const tunnel of [false, true]) {
         cfg.push('', 'Host ' + alias(h.name, tunnel), '  HostName ' + h.host, '  Port ' + h.port,
-          '  User ' + (tunnel ? 'flowtunnel' : 'root'), '  IdentityFile "' + fwd(key(h.name, tunnel ? 'tunnel' : 'admin')) + '"',
+          '  User ' + (tunnel ? 'flowtunnel' : 'root'), '  IdentityFile "' + fwd(key(h, tunnel ? 'tunnel' : 'admin')) + '"',
           '  IdentitiesOnly yes', '  HostKeyAlias ' + alias(h.name), '  UserKnownHostsFile "' + fwd(knownHosts) + '"',
           '  StrictHostKeyChecking yes', '  UpdateHostKeys no', '  BatchMode yes', '  ConnectTimeout 15',
           '  ServerAliveInterval 30', '  ServerAliveCountMax 3', '  ForwardAgent no', '  ForwardX11 no',
@@ -134,12 +166,19 @@ function hosts(dir, { getPort, signedPost, nodeInfo = () => null, spawn = requir
     return { hostKey, fingerprint: fingerprintOf(hostKey), keyType: hostKey.split(' ')[0] };
   }
 
-  async function keygen(name, kind) {
-    const f = key(name, kind);
-    for (const x of [f, f + '.pub']) fs.rmSync(x, { force: true });
-    const r = await run(sshBin('ssh-keygen', plat), ['-q', '-t', 'ed25519', '-N', '', '-C', alias(name) + '-' + kind, '-f', f], { timeout: 30000 });
-    if (r.code !== 0 || !fs.existsSync(f + '.pub')) throw Error('生成钥匙失败：' + lastLine(r));
-    return fs.readFileSync(f + '.pub', 'utf8').trim();
+  async function keygen(h, kind) {
+    // ssh-keygen 自己创建文件，先限制在独占的临时目录里。硬链接发布时目标存在就失败。
+    const tmp = fs.mkdtempSync(path.join(root, '.key-'));
+    const f = path.join(tmp, h.name + '.' + kind), target = key(h, kind);
+    try {
+      const r = await run(sshBin('ssh-keygen', plat), ['-q', '-t', 'ed25519', '-N', '', '-C', alias(h.name) + '-' + kind, '-f', f], { timeout: 30000 });
+      if (r.code !== 0 || !fs.existsSync(f + '.pub')) throw Error('生成钥匙失败：' + lastLine(r));
+      const pub = fs.readFileSync(f + '.pub', 'utf8').trim();
+      fs.linkSync(f, target);
+      try { fs.linkSync(f + '.pub', target + '.pub'); }
+      catch (e) { fs.unlinkSync(target); throw e; }
+      return pub;
+    } finally { fs.rmSync(tmp, { recursive: true, force: true }); }
   }
   function askpassHelper() {
     ensureRoot();
@@ -155,21 +194,26 @@ function hosts(dir, { getPort, signedPost, nodeInfo = () => null, spawn = requir
     const o = { port: 22, user: 'root', timezone: '', keepPassword: false, ...input };
     o.name ||= defaultName(o.host || '');
     validate(o);
-    if (load().some((h) => h.name === o.name)) throw Error('已经有叫 ' + o.name + ' 的执行机');
-    if (load().some((h) => h.host === o.host && h.port === o.port)) throw Error('这台服务器已经接过了');
+    const names = new Set(load().flatMap(h => aliases(h.name)));
+    if (aliases(o.name).some(a => names.has(a))) throw Error('已经有叫 ' + o.name + ' 的执行机或同名隧道');
+    if (load().some(h => h.host.toLowerCase() === o.host.toLowerCase() && h.port === o.port)) throw Error('这台服务器已经接过了');
     if (!o.password && !o.identity) throw Error('密码和私钥至少填一个');
     if (o.identity && (!path.isAbsolute(o.identity) || !fs.existsSync(o.identity))) throw Error('私钥文件找不到');
     let secret = o.password || ''; delete o.password;
     let registered = false, recorded = false, adminReady = false;
+    const identity = { name: o.name, hostId: 'host-' + crypto.randomUUID() }, made = [];
     try {
       step('核对主机指纹');
       const seen = await probe(o);
       if (!o.fingerprint || seen.fingerprint !== o.fingerprint) throw Error('主机指纹和你确认过的不一致，已停止（可能被中间人劫持，或服务器刚重装）');
       ensureRoot();
       step('生成专用钥匙');
-      const adminPub = await keygen(o.name, 'admin'), tunnelPub = await keygen(o.name, 'tunnel');
-      load().push({ name: o.name, host: o.host, port: o.port, hostKey: seen.hostKey, fingerprint: seen.fingerprint, enabled: false, pending: true, addedAt: now() });
-      recorded = true; save();
+      const adminPub = await keygen(identity, 'admin');
+      made.push('admin');
+      const tunnelPub = await keygen(identity, 'tunnel');
+      made.push('tunnel');
+      save([...load(), { ...identity, host: o.host, port: o.port, hostKey: seen.hostKey, fingerprint: seen.fingerprint, enabled: false, pending: true, addedAt: now() }]);
+      recorded = true;
 
       step('登录服务器，装管理钥匙');
       const login = secret && !o.identity
@@ -188,15 +232,16 @@ function hosts(dir, { getPort, signedPost, nodeInfo = () => null, spawn = requir
       const who = await ssh(o.name, 'id -u');
       if (who.out.trim() !== '0') throw Error('管理钥匙登不上 root，没有关密码登录：' + lastLine(who));
       adminReady = true;
-      Object.assign(load().find((x) => x.name === o.name), { tunnelPub, timezone: o.timezone || '', keepPassword: Boolean(o.keepPassword) }); save();
+      change(o.name, { tunnelPub, timezone: o.timezone || '', keepPassword: Boolean(o.keepPassword) });
       return await provision(o.name, step, (r) => { registered = r; });
     } catch (e) {
       secret = '';
       if (registered) { try { await signedPost('/flow/nodes', { action: 'remove', id: o.name, name: o.name }); } catch { /* 撤销失败照样往下 */ } }
       const h = load().find((x) => x.name === o.name);
       // 管理钥匙已经能登 root：装机可能已关了密码登录，删了钥匙人就进不去了。留着，标「没装完」，可重试或移除
-      if (adminReady && h) { Object.assign(h, { pending: true, enabled: false, error: e.message }); save(); }
+      if (adminReady && h) change(o.name, { pending: true, enabled: false, error: e.message });
       else if (recorded) forget(o.name);
+      else for (const kind of made) for (const suffix of ['', '.pub']) fs.rmSync(key(identity, kind) + suffix, { force: true });
       throw e;
     }
   }
@@ -235,8 +280,7 @@ function hosts(dir, { getPort, signedPost, nodeInfo = () => null, spawn = requir
       if (!/VPSC_JOIN_OK/.test(join.out)) throw Error('节点导入失败：' + lastLine(join));
 
       step('接隧道，等节点上线');
-      const h = load().find((x) => x.name === o.name);
-      Object.assign(h, { enabled: true, pending: false }); delete h.error; save();
+      change(o.name, { enabled: true, pending: false, error: undefined });
       sync();
       for (let i = 0; i < 90 && !nodeInfo(o.name)?.online; i++) await wait(1000);
       // 到这里已经接上了：没装成只提示，不撤销接入（执行机的定时器会接着装）
@@ -254,19 +298,20 @@ function hosts(dir, { getPort, signedPost, nodeInfo = () => null, spawn = requir
     const h = load().find((x) => x.name === name);
     if (!h?.pending) throw Error('这台不需要重试');
     try { return await provision(name, step); }
-    catch (e) { const x = load().find((y) => y.name === name); if (x) { x.error = e.message; save(); } throw e; }
+    catch (e) { if (load().some(y => y.name === name)) change(name, { error: e.message }); throw e; }
   }
   // keepAdmin：执行机上的管理钥匙没撤掉时，本机这把也留着（可能是人登上去的唯一办法），返回它的位置
   function forget(name, keepAdmin) {
+    const h = load().find(row => row.name === name);
+    if (!h) throw Error('没有这台执行机');
+    save(list.filter(row => row !== h));
     stopTunnel(name);
-    list = load().filter((h) => h.name !== name);
-    save();
     let kept = '';
-    if (keepAdmin && fs.existsSync(key(name, 'admin'))) {
-      kept = path.join(root, name + '-' + now() + '.left');
-      fs.renameSync(key(name, 'admin'), kept);
+    if (keepAdmin) {
+      kept = path.join(root, name + '-' + crypto.randomUUID() + '.left');
+      fs.linkSync(key(h, 'admin'), kept);
     }
-    for (const kind of ['admin', 'tunnel']) for (const x of [key(name, kind), key(name, kind) + '.pub']) fs.rmSync(x, { force: true });
+    for (const kind of ['admin', 'tunnel']) for (const x of [key(h, kind), key(h, kind) + '.pub']) fs.rmSync(x, { force: true });
     return kept;
   }
   // 页面发起后立刻返回编号，进度靠轮询；同一时间只接一台
@@ -390,14 +435,14 @@ function hosts(dir, { getPort, signedPost, nodeInfo = () => null, spawn = requir
   function toggle(name, on) {
     const h = load().find((x) => x.name === name);
     if (!h || h.pending) throw Error('没有这台执行机');
-    h.enabled = Boolean(on); save(); sync();
+    change(name, { enabled: Boolean(on) }); sync();
     return view();
   }
   // 移除：先确认撤掉管理钥匙后人还登得上去（登不上就不移除）→ 控制面撤登记 → 断隧道 → 执行机上停节点、撤隧道授权（wipe 时连账号登录数据一起删）→ 最后撤掉自己的管理钥匙 → 删本机钥匙和记录
   async function remove(name, { wipe = false } = {}) {
     const h = load().find((x) => x.name === name);
     if (!h) throw Error('没有这台执行机');
-    const pub = fs.existsSync(key(name, 'admin') + '.pub') ? fs.readFileSync(key(name, 'admin') + '.pub', 'utf8').trim().split(/\s+/)[1] : '';
+    const pub = fs.existsSync(key(h, 'admin') + '.pub') ? fs.readFileSync(key(h, 'admin') + '.pub', 'utf8').trim().split(/\s+/)[1] : '';
     const door = pub && /VPSC_DOOR (\w+)/.exec((await ssh(name, remote.doorScript(pub), { timeout: 30000 })).out)?.[1];
     if (door === 'none') throw Error('没有移除：服务器只剩回环这把管理钥匙能登，撤掉你就进不去了。请先在服务器上加一把你自己的 SSH 钥匙，再来移除');
     try { await signedPost('/flow/nodes', { action: 'remove', id: name, name }); } catch (e) { if (!/未登记|无效/.test(e.message)) throw e; }

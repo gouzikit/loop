@@ -155,7 +155,7 @@ test('MCP 代批：新装默认关，改默认前已有派单记录的照旧开�
   const off = start('off', { 'jobs.json': '[]', 'config.json': JSON.stringify({ mcpApprove: false }) });
   assert.equal(await status(off.api), false);
   const bad = start('bad', { 'jobs.json': '[]', 'config.json': '{坏了' });
-  assert.equal(await status(bad.api), true);
+  assert.equal(await status(bad.api), false, '损坏配置不能触发旧版代批迁移');
   assert.equal(bad.cfgText(), '{坏了', '读不懂的配置不能被启动时覆盖');
 });
 
@@ -253,7 +253,8 @@ test('签过的窗口请求可批准人工流程中核对过的实际补丁', as
   fs.writeFileSync(path.join(store, 'j1.patch'), patch);
   fs.writeFileSync(path.join(store, 'jobs.json'), JSON.stringify([{ id: b.id, sha256, status: 'awaiting',
     root: cwd, cwd, mode: 'write', files: [{ path: 'text' }], log: '', needsApproval: true, pipe: 'r1' }]));
-  fs.writeFileSync(path.join(store, 'runs.json'), JSON.stringify([{ id: 'r1', status: 'waiting', wait: { kind: 'approve', job: b.id, manual: true } }]));
+  fs.writeFileSync(path.join(store, 'runs.json'), JSON.stringify([{ id: 'r1', status: 'waiting',
+    steps: [{ type: 'confirm' }], i: 1, jobs: [], wait: { kind: 'approve', job: b.id, manual: true } }]));
   const api = flow({ HOME: dir, CONF_DIR: dir }, { noTimers: true }), sign = testWindow(dir);
   const post = (p, data, source) => api.handle('/flow/' + p, 'POST', new URLSearchParams(), () => data, source);
   const get = (source, seen = '1') => api.handle('/flow/job', 'GET', new URLSearchParams({ id: b.id, seen }), () => ({}), source);
@@ -296,8 +297,8 @@ test('目录配置没写进去时，派单不能把这条验收当成已保存',
   fs.mkdirSync(path.join(dir, 'flow/config.json'), { recursive: true });
   const api = flow({ HOME: dir, CONF_DIR: dir }, { noTimers: true });
   const [rc, data] = await api.handle('/flow/config', 'POST', new URLSearchParams(), () => ({ dir, verify: 'true' }), 'console');
-  assert.equal(rc, 400);
-  assert.match(data.error, /没写进去/);
+  assert.equal(rc, 503);
+  assert.match(data.error, /工作流配置读取失败/);
   assert.match(api._t.assess({ cwd: dir, files: [], sha256: 'hash', verify: 'true', verifyResult: { code: 0 } }).join('；'), /临时给的/);
 });
 

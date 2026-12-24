@@ -44,6 +44,7 @@ test('换群只丢弃该空间的待发摘要，另一个空间和保存失败�
   c.set('a', 'new');
   c.breakWrite = true;
   assert.throws(() => c.set('b', 'unused'), /disk/);
+  c.breakWrite = false; // 配置保存失败后磁盘恢复，后续摘要投递必须持久记账。
   c.notify.push('a', 'urgent', '换群后的第一条');
   c.time += 3600e3;
   c.notify.flush();

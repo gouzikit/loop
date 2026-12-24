@@ -5,7 +5,40 @@ const fs = require('fs');
 const os = require('os');
 const path = require('path');
 const { run, failures, softFiles, concurrencyArgs, summary, orderBySlowest, mergeTimes, testEnv } = require('./run-files.js');
-const { npmTestArgs } = require('../run-tests.js');
+const { npmTestArgs, discover } = require('../run-tests.js');
+
+test('枚举逐组报告，只有明确的公开导出可以缺少整个 cloud 目录', t => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'test-layout-'));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const log = [], list = read => discover(root, l => log.push(l), read);
+  const manifest = path.join(root, 'tools/test/repository.json');
+  for (const d of ['remote', 'tools']) {
+    fs.mkdirSync(path.join(root, d, 'test'), { recursive: true });
+    fs.writeFileSync(path.join(root, d, 'test/a.test.js'), '');
+  }
+  assert.throws(() => list(), /repository.json/);
+  fs.writeFileSync(manifest, '{"kind":"private"}');
+  assert.throws(() => list(), /ENOENT/);
+  fs.writeFileSync(manifest, '{"kind":"public"}');
+  assert.equal(list().length, 2);
+  assert.match(log.join('\n'), /cloud\/test 0 .*公开|cloud\/test 0 .*导出.*跳过/);
+  fs.mkdirSync(path.join(root, 'cloud'));
+  assert.throws(() => list(), /server.js/);
+  fs.writeFileSync(path.join(root, 'cloud/server.js'), '');
+  assert.throws(() => list(), /ENOENT/);
+  fs.writeFileSync(manifest, '{"kind":"private"}');
+  fs.mkdirSync(path.join(root, 'cloud/test'));
+  assert.throws(() => list(), /没有测试文件/);
+  fs.writeFileSync(path.join(root, 'cloud/test/a.test.js'), '');
+  for (const code of ['ENOENT', 'EBUSY', 'EACCES']) for (const group of ['remote','tools','cloud']) {
+    assert.throws(() => list(d => {
+      if (path.basename(path.dirname(d)) === group) throw Object.assign(Error(code), { code });
+      return fs.readdirSync(d);
+    }), { code });
+  }
+  assert.equal(list().length, 3);
+  assert.ok(log.slice(-3).every(s => s.includes(' 1 个文件')));
+});
 
 const cwd = 'C:\\repo';
 const loc = (f, l) => `  location: '${path.win32.join(cwd, f).replace(/\\/g, '\\\\')}:${l}:1'`;

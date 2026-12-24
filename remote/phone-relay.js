@@ -13,7 +13,7 @@
 // - 旧页继续收看板、详情和日志增量。新页握手后只按需取界面和调用本机接口，分片、确认和回执见 local/phone-channel.js。
 const crypto = require('crypto');
 const path = require('path');
-const { readResponseJson } = require('./jsonfile.js');
+const { readResponseJson, loadJsonState, isRecord } = require('./jsonfile.js');
 
 function readVersion() { try { return require('fs').readFileSync(path.join(__dirname, '..', 'VERSION'), 'utf8').trim(); } catch { return ''; } }
 
@@ -54,21 +54,26 @@ module.exports = function phoneRelay({ dir, cloud, handle, onRevoke, waiting, fe
   // 每条中继消息、每次直连都要核对磁盘上的密钥。Windows 的受保护读取要同步起 PowerShell，
   // 所以按文件身份、大小、修改时间缓存，文件一变（含被删、被改写）就重新读取。
   const readKeyText = 'cachedPrivateRead' in platform ? platform.cachedPrivateRead() : () => platform.privateRead(keyFile, 0o600);
-  function readKeys() {
-    let data;
-    try { data = { phones: {}, pending: {}, ...JSON.parse(readKeyText(keyFile) || '{}') }; }
-    catch (e) { if (e.code === 'ENOENT') return { phones: {}, pending: {} }; throw e; }
-    if ([data.phones, data.pending].some(v => !v || typeof v !== 'object' || Array.isArray(v))) throw Error('手机配对记录不完整');
-    return data;
+  function loadKeys() {
+    const state = loadJsonState(keyFile, { phones: {}, pending: {} },
+      data => isRecord(data) && isRecord(data.phones) && (!Object.hasOwn(data, 'pending') || isRecord(data.pending)) &&
+        [data.phones, data.pending || {}].every(group => Object.values(group).every(x => isRecord(x) && typeof x.key === 'string' && x.key)),
+      readKeyText);
+    // 早期记录及已清空的配对文件可能只有 phones。
+    state.value.pending ??= {};
+    return state;
   }
-  let keys = { phones: {}, pending: {} };
-  try { keys = readKeys(); } catch { /* 本机无法读到密钥，不启用旧配对 */ }
+  const initialKeys = loadKeys(), keys = initialKeys.value;
+  const readKeys = () => loadKeys().require('手机配对记录');
   const keyIds = () => [...Object.keys(keys.phones), ...Object.keys(keys.pending)];
   let savedIds = keyIds();
   function saveKeys() {
-    // 不能因另一台手机扫码或握手，把本机已经删掉的密钥从内存写回去。
+    initialKeys.require('手机配对记录');
+    // 核对所有磁盘记录，包括启动以来由其他实例新增的配对。不能复活已吊销的密钥。
+    const disk = readKeys();
+    if ([...Object.keys(disk.phones), ...Object.keys(disk.pending)].some(id => !savedIds.includes(id)))
+      throw err('手机配对记录已变化，请重启后重试', 409);
     if (savedIds.length) {
-      const disk = readKeys();
       for (const id of savedIds) {
         const entry = keys.phones[id] || keys.pending[id];
         if (entry && (disk.phones[id] || disk.pending[id])?.key !== entry.key) drop(id);
@@ -189,6 +194,7 @@ module.exports = function phoneRelay({ dir, cloud, handle, onRevoke, waiting, fe
   // ---- 配对、列表、吊销（只许回环窗口调，flow.js 的 /flow/relay 把门）
   // app：电脑上点的是「用回环 App 扫码」。二维码格式两种一样（App 不用改），区别只记在本机这张码的密钥旁边。
   async function pair({ app = false } = {}) {
+    initialKeys.require('手机配对记录');
     if (!relayToken()) await cloud.ensureRelay();
     let r;
     try { r = await call('POST', '/v1/relay/pair', {}); }
@@ -557,7 +563,8 @@ module.exports = function phoneRelay({ dir, cloud, handle, onRevoke, waiting, fe
   function status() {
     const ready = Boolean(relayToken());
     return { loggedIn: cloud.loggedIn(), paired: ready ? Object.keys(keys.phones).length : 0, connected: Boolean(ready && lastOk && now() - lastOk < 90e3), online: ready ? online.size : 0,
-      pushOn: reminders.enabled(), ...direct.status(), error: lastErr, pending: Object.values(keys.pending).some((x) => x.exp > now()) };
+      pushOn: reminders.enabled(), ...direct.status(), error: initialKeys.writable ? lastErr : '手机配对记录读取失败，请检查后重启',
+      pending: Object.values(keys.pending).some((x) => x.exp > now()) };
   }
 
   // /flow/relay：GET 看状态（live=1 连云端取手机列表），POST action = pair / revoke / push / direct

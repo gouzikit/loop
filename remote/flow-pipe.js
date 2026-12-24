@@ -11,7 +11,7 @@
 const fs = require('fs');
 const fsp = fs.promises;
 const path = require('path');
-const { writeJson } = require('./jsonfile.js');
+const { loadJsonState, isRows, isRecord } = require('./jsonfile.js');
 const bjt = require('./time.js'); // 北京时间格式化（VPS 系统时区不一定是北京）
 
 const TYPES = ['job', 'review', 'confirm', 'commit'];
@@ -40,9 +40,12 @@ const BUILTIN = [{ id: 'b-accept', name: '验收先行', maxLoops: 2, steps: [
 module.exports = function pipes(o) {
   const { DIR, EXEC, names = EXEC, TERMINAL, PATCH_MAX, TOO_LONG, risks, mcpApprove = () => true, readPatch, save, create, nodeFields = () => ({}), find, approve, reworkJob, commitJob, findTpl, cancelJob, event, onEnd, normJob, usable, lesson } = o;
   const PF = path.join(DIR, 'pipes.json'), RF = path.join(DIR, 'runs.json');
-  let list = [], runs = [];
-  try { list = JSON.parse(fs.readFileSync(PF, 'utf8')); } catch { list = []; }
-  try { runs = JSON.parse(fs.readFileSync(RF, 'utf8')); } catch { runs = []; }
+  const validSteps = rows => isRows(rows) && rows.every(r => Array.isArray(r.steps) &&
+    r.steps.every(step => isRecord(step) && typeof step.type === 'string'));
+  const definitions = loadJsonState(PF, [], validSteps);
+  const history = loadJsonState(RF, [], rows => validSteps(rows) && rows.every(r =>
+    !LIVE.has(r.status) || Number.isInteger(r.i) && r.i >= 0 && r.i <= r.steps.length));
+  let list = definitions.value, runs = history.value;
   // 活动流程可能等人确认很久。只裁剪已结束的记录，磁盘和内存用同一份。
   function retained(rows, limit) {
     let left = limit;
@@ -55,7 +58,9 @@ module.exports = function pipes(o) {
   function persist(f, next, background = false) {
     if (f === RF) next = retained(next, KEEP_RUNS);
     const durable = f === RF && next.some(r => r.dispatching);
-    if (!writeJson(f, next, 1, { durable })) {
+    const state = f === PF ? definitions : history;
+    if (!background) state.require(f === PF ? '流程定义' : '流程运行记录');
+    if (!state.save(next, 1, { durable })) {
       const err = writeError(f);
       if (!background) throw err;
       if (!pendingWrites.has(f)) o.beat?.(false, err.message + '，暂停推进并重试');
@@ -190,6 +195,9 @@ module.exports = function pipes(o) {
     return `这是多环节线路「${r.name}」的第 ${r.i + 1} 步。前面几步的改动已经合进目录，先看一下现状，在它们的基础上接着做。\n\n## 需求\n` + r.prompt + note;
   }
   async function start(id, opt = {}) {
+    if (o.jobsReady === false) throw Object.assign(Error('任务表不可用，已暂停启动流程'), { status: 503 });
+    definitions.require('流程定义');
+    history.require('流程运行记录');
     // opt.def：按页面上画好的线路跑一次，不存成流程
     const p = opt.def ? { id: 'a' + Date.now().toString(36), ...opt.def, adhoc: true } : findPipe(String(id || ''));
     if (!p) throw new Error('没有这个流程：' + id);
@@ -434,6 +442,7 @@ module.exports = function pipes(o) {
 
   let busy = false;
   async function loop() {
+    if (o.jobsReady === false) return;
     if (busy) return; busy = true;
     try {
       for (const file of pendingWrites) if (!persist(file, file === PF ? list : runs, true)) return;
@@ -464,6 +473,8 @@ module.exports = function pipes(o) {
   }
   const activeRunIds = () => new Set(runs.filter((r) => LIVE.has(r.status)).map((r) => r.id));
   async function handle(p, M, q, body, signedWindow, boardComment) {
+    if (p === '/flow/pipes') definitions.require('流程定义');
+    if (p === '/flow/runs') history.require('流程运行记录');
     if (p === '/flow/pipes' && M === 'GET') return [200, { list: all().map(pipeBrief), max: MAX_PIPES, maxSteps: MAX_STEPS }];
     if (p === '/flow/runs' && M === 'GET') {
       if (q.get('id')) { const r = runs.find((x) => x.id === q.get('id')); if (!r) throw new Error('没有这次运行'); return [200, runBrief(r)]; }
@@ -532,6 +543,7 @@ module.exports = function pipes(o) {
   }
   function readyToApprove(j, signedWindow) {
     if (!j.pipe) return true;
+    if (!history.writable) return false;
     const r = runs.find((r) => r.id === j.pipe);
     // 线路已停止或历史记录已清理时，只有窗口能接管遗留补丁。
     if (!r || !LIVE.has(r.status)) return signedWindow;

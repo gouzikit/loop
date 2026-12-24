@@ -45,7 +45,35 @@ function writeText(file, text, { durable = false, preserveMode = false } = {}) {
     return false;
   }
 }
-// 读 JSON，没有 / 坏了就给默认值
+// 可写状态必须保留加载结果。空表仅用于展示或首次创建，读错后不能授权保存、清理或迁移。
+// 私有文件仍由调用方提供受保护的读取函数，不能退回普通文件读取。
+const isRecord = x => x !== null && typeof x === 'object' && !Array.isArray(x);
+const isRows = rows => Array.isArray(rows) && rows.every(x => isRecord(x) && typeof x.id === 'string' && x.id.length);
+function loadJsonState(file, initial, valid = isRecord, read = f => fs.readFileSync(f, 'utf8')) {
+  const state = {
+    status: 'ok', value: initial,
+    get writable() { return this.status === 'ok' || this.status === 'missing'; },
+    require(label) {
+      if (!this.writable) throw Object.assign(Error(label + (this.status === 'corrupt' ? '格式损坏' : '读取失败') +
+        '，已暂停写入，请检查原文件后重试或重启'), { status: 503 });
+      return this.value;
+    },
+    save(next, space, options) {
+      return this.writable && writeJson(file, next, space, options);
+    },
+  };
+  let text;
+  try { text = read(file); }
+  catch (e) { state.status = e.code === 'ENOENT' ? 'missing' : 'io_error'; return state; }
+  try {
+    const value = JSON.parse(text);
+    if (valid(value)) state.value = value;
+    else state.status = 'corrupt';
+  } catch { state.status = 'corrupt'; }
+  return state;
+}
+
+// 仅供不依赖读取结果回写的调用方使用
 function readJson(file, def) {
   try { return JSON.parse(fs.readFileSync(file, 'utf8')); } catch { return def; }
 }
@@ -117,4 +145,4 @@ async function readResponseJson(response, maxBytes) {
   try { return JSON.parse(buf.toString('utf8', 0, length).replace(/^\uFEFF/, '')); }
   catch { throw Object.assign(Error('返回的 JSON 格式不对'), { status: 502 }); }
 }
-module.exports = { writeJson, writeText, readJson, readJsonStrict, readResponseJson, logLines };
+module.exports = { loadJsonState, isRecord, isRows, writeJson, writeText, readJson, readJsonStrict, readResponseJson, logLines };

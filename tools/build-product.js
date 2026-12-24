@@ -85,6 +85,14 @@ if (signKey) {
   require('./publish-plugin.js').stageBuiltins(path.join(STAGE, 'app', 'remote'), VERSION, { signKey, pubkey });
   fs.writeFileSync(path.join(STAGE, 'app', 'local', 'release-root.js'), `'use strict';\nmodule.exports = ${JSON.stringify(pubkey)};\n`);
 }
+// --stage-only 默认仍只暂存应用。显式 --stage-runtime 可在不打包时核对实际随包 Node。
+const stagedNode = path.join(STAGE, 'runtime', loop ? loopBrand.runtime : 'vpsc-node.exe');
+if (!stageOnly || process.argv.includes('--stage-runtime')) {
+  const report = require('./stage-node.js').stageNode(process.env.NODE_EXE || process.execPath, stagedNode);
+  fs.writeFileSync(path.join(DIST, edition + '-node.json'), JSON.stringify(report, null, 2) + '\n');
+  console.log('== 构建 Node', JSON.stringify(report.build));
+  console.log('== 随包 Node', JSON.stringify(report.runtime));
+}
 if (stageOnly) process.exit(0);
 const issuedAt = Date.now();
 {
@@ -94,12 +102,6 @@ const issuedAt = Date.now();
 // 回环版用自己的图标（12-16 定稿：黑色圆角方底 + 白色螺旋上升，tools/make-ico.js 从 out/icon-drafts/final 打包）；发行版照旧
 const ICON = path.join(ROOT, 'product', loop ? 'loop.ico' : 'app.ico');
 fs.copyFileSync(ICON, path.join(STAGE, 'app.ico'));
-
-console.log('== 内置 Node');
-const nodeExe = process.env.NODE_EXE || process.execPath;
-fs.mkdirSync(path.join(STAGE, 'runtime'), { recursive: true });
-fs.copyFileSync(nodeExe, path.join(STAGE, 'runtime', loop ? loopBrand.runtime : 'vpsc-node.exe'));
-console.log('  ', nodeExe, process.version);
 
 console.log('== 启动器（Rust）');
 const LDIR = path.join(ROOT, 'product', 'launcher');
@@ -126,7 +128,7 @@ fs.copyFileSync(path.join(WDIR, 'target', 'release', 'vpsc-window.exe'), path.jo
 // 运行环境指纹：内置 Node + 启动器源码 + 图标 + 安装脚本。和上一版一样时，老用户只下程序包（约 150 KB）；
 // 变了才下完整安装包。启动器按源码算（exe 每次编出来字节都不同），Cargo.toml 去掉版本号那行。
 const rid = crypto.createHash('sha256');
-rid.update(fs.readFileSync(nodeExe));
+rid.update(fs.readFileSync(stagedNode));
 for (const f of ['src/main.rs', 'build.rs']) rid.update(fs.readFileSync(path.join(LDIR, f)));
 // toml 先统一成 LF：12-21 改版本号时工具把 CRLF 写成了 LF，指纹跟着变，老用户白下了一次完整安装包（1.2.42）
 rid.update(fs.readFileSync(toml, 'utf8').replace(/\r\n/g, '\n').replace(/^version = ".*"$/m, ''));

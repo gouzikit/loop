@@ -75,18 +75,65 @@ function safeRecord(record = {}, depth = 0) {
   return out;
 }
 
-function appendSecurityAudit(confDir, record = {}) {
+const auditCounters = new Map();
+const WEEK = 7 * 86400_000;
+function securityAuditStats(confDir) {
+  return { failures: 0, lastSuccessAt: null, ...auditCounters.get(path.resolve(confDir)) };
+}
+
+// 只操作本日志的固定槽位。用原有私有追加入口收紧旧文件，原地改名保留 ACL。
+function rotateAudit(file, bytes, maxBytes, now) {
+  const files = [file, file + '.1', file + '.2', file + '.3'];
+  const stats = files.map(name => {
+    const st = fs.lstatSync(name, { throwIfNoEntry: false });
+    if (st && (!st.isFile() || st.nlink !== 1)) throw Error('出口诊断日志类型不安全');
+    return st;
+  });
+  const active = stats[0];
+  const rotate = active?.size && (active.size + bytes > maxBytes ||
+    now - (active.birthtimeMs || active.mtimeMs) >= WEEK || now - active.mtimeMs >= WEEK);
+  for (let i = files.length - 1; i >= 0; --i) {
+    const st = stats[i];
+    if (!st) continue;
+    if (now - st.mtimeMs >= 4 * WEEK || (rotate && i === files.length - 1)) {
+      fs.unlinkSync(files[i]);
+    } else if (rotate) {
+      fs.closeSync(require('./platform/index.js').privateAppendFd(files[i]));
+      fs.renameSync(files[i], files[i + 1]);
+    }
+  }
+}
+
+function appendSecurityAudit(confDir, record = {}, { maxBytes = 1024 * 1024, now = Date.now() } = {}) {
   if (!confDir) return '';
+  const stats = securityAuditStats(confDir);
+  auditCounters.set(path.resolve(confDir), stats);
+  try {
+    const file = writeAudit(confDir, record, stats, maxBytes, now);
+    stats.lastSuccessAt = new Date(now).toISOString();
+    return file;
+  } catch (e) {
+    stats.failures++;
+    throw e;
+  }
+}
+
+function writeAudit(confDir, record, stats, maxBytes, now) {
   const file = path.join(confDir, 'flow', 'security-egress.jsonl');
   const safe = safeRecord({
     ...record,
-    at: new Date().toISOString(),
+    at: new Date(now).toISOString(),
+    auditFailures: stats.failures,
     status: ['PASS', 'WARN', 'BLOCK', 'UNKNOWN'].includes(record.status) ? record.status : 'UNKNOWN',
   });
+  const line = JSON.stringify(safe) + '\n';
+  const bytes = Buffer.byteLength(line);
+  if (bytes > maxBytes) throw Error('出口诊断记录过大');
   fs.mkdirSync(path.dirname(file), { recursive: true, mode: 0o700 });
+  rotateAudit(file, bytes, maxBytes, now);
   // flow 是共享目录，不改变已有目录权限。仅收紧这份日志。
   const fd = require('./platform/index.js').privateAppendFd(file);
-  try { fs.appendFileSync(fd, JSON.stringify(safe) + '\n', 'utf8'); }
+  try { fs.appendFileSync(fd, line, 'utf8'); }
   finally { fs.closeSync(fd); }
   return file;
 }
@@ -97,4 +144,4 @@ function auditDirect(confDir, tool, slot) {
   catch { console.warn('[egress] 直连审计写入失败'); }
 }
 
-module.exports = { maskProxy, freshEvidence, egressStatus, appendSecurityAudit, auditDirect, redactText };
+module.exports = { maskProxy, freshEvidence, egressStatus, appendSecurityAudit, securityAuditStats, auditDirect, redactText };

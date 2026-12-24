@@ -291,6 +291,111 @@ for (const built of [false, true]) {
   });
 }
 
+for (const built of [false, true]) {
+  test('轮前跳过、轮中暂存的原件在撤销和跨轮预览中受保护 ' + (built ? '常驻' : '普通'), async t => {
+    const dir = repo(t), rel = 'out/1.bin', big = 'x'.repeat(3000);
+    if (built) await ready(dir);
+    put(dir, { [rel]: big, 'out/2.bin': big, 'out/3.bin': big, 'out/4.bin': big });
+    const start = await codeView.takeSnapshot(dir, SID, 't1-start', { withBase: true, skipBytes: 10000 });
+    assert.equal(start.bigSkipped[0].path, 'out');
+    g(dir, 'add', rel);
+    const end = await codeView.takeSnapshot(dir, SID, 't1-end', { parentCommit: start.commit });
+    const session = { id: SID, baseCommit: start.baseCommit, turns: [{ n: 1, status: 'completed',
+      startCommit: start.commit, endCommit: end.commit, changedFiles: [{ path: rel }] }] };
+    // 模拟全局清单已被清理。保护必须仍然来自轮前快照。
+    const ctx = await codeView.resolveGitRoot(dir);
+    const skip = path.join(shadow.dirOf(ctx), 'skip.json');
+    fs.unlinkSync(skip);
+    const plan = await codeView.previewRewind(dir, session, 1);
+    assert.ok(plan.conflicts.some(x => x.path === rel && x.noOverwrite && /未覆盖/.test(x.why)));
+    const noDelete = e => e.status === 409 && e.conflicts.includes(rel) && /未覆盖/.test(e.message);
+    await assert.rejects(codeView.revertTurn(dir, session, 1), noDelete);
+    await assert.rejects(codeView.revertFile(dir, session, rel, { turn: 1 }), noDelete);
+    await assert.rejects(codeView.restoreToCommit(dir, start.baseCommit), noDelete);
+    assert.equal(g(dir, 'show', ':' + rel), big);
+    g(dir, 'rm', '-q', '--cached', rel);
+    await assert.rejects(codeView.revertTurn(dir, session, 1), noDelete);
+    assert.equal(fs.readFileSync(path.join(dir, rel), 'utf8'), big);
+    fs.writeFileSync(skip, '{');
+    await assert.rejects(codeView.takeSnapshot(dir, SID, 't2-start'), /排除清单/);
+    assert.equal(fs.readFileSync(skip, 'utf8'), '{');
+  });
+}
+
+test('轮前被忽略的文件在忽略规则改变后不当成新增文件删除', async t => {
+  const dir = repo(t);
+  put(dir, { '.gitignore': 'hidden.txt\n', 'hidden.txt': '原件' });
+  const start = await codeView.takeSnapshot(dir, SID, 't1-start');
+  put(dir, { '.gitignore': '' });
+  const end = await codeView.takeSnapshot(dir, SID, 't1-end', { parentCommit: start.commit });
+  const session = { id: SID, turns: [{ n: 1, startCommit: start.commit, endCommit: end.commit }] };
+  await assert.rejects(codeView.revertTurn(dir, session, 1), /未覆盖/);
+  assert.equal(fs.readFileSync(path.join(dir, 'hidden.txt'), 'utf8'), '原件');
+});
+
+for (const failed of ['a.txt', 'b.txt', 'c.txt']) {
+  test('按轮撤销原子替换被中断，已写路径逐项回滚 ' + failed, async t => {
+    const dir = repo(t, { 'a.txt': 'A', 'b.txt': 'B', 'c.txt': 'C' });
+    const start = await codeView.takeSnapshot(dir, SID, 't1-start');
+    const after = { 'a.txt': 'after-a', 'b.txt': 'after-b', 'c.txt': 'after-c' };
+    put(dir, after);
+    const end = await codeView.takeSnapshot(dir, SID, 't1-end', { parentCommit: start.commit });
+    const session = { id: SID, turns: [{ n: 1, startCommit: start.commit, endCommit: end.commit }] };
+    const rename = fs.promises.rename;
+    const spy = t.mock.method(fs.promises, 'rename', (from, to) => {
+      if (to === path.join(dir, failed)) throw Object.assign(Error('占用'), { code: 'EBUSY' });
+      return rename(from, to);
+    });
+    await assert.rejects(codeView.revertTurn(dir, session, 1), e => {
+      assert.equal(e.failedPath, failed);
+      assert.equal(e.rollback.ok, true);
+      assert.deepEqual(e.rollback.restored, Object.keys(after).filter(p => p < failed).reverse());
+      return true;
+    });
+    for (const [file, text] of Object.entries(after)) assert.equal(fs.readFileSync(path.join(dir, file), 'utf8'), text);
+    assert.ok(!fs.readdirSync(dir).some(x => x.startsWith('.vpsc-rw-')));
+    spy.mock.restore();
+    const r = await codeView.revertTurn(dir, session, 1);
+    assert.equal(r.files.length, 3);
+    assert.equal(fs.readFileSync(path.join(dir, failed), 'utf8'), failed[0].toUpperCase());
+  });
+}
+
+test('撤销中出现外部编辑，不能回滚覆盖，错误提供找回引用', async t => {
+  const dir = repo(t, { a: 'A', b: 'B' });
+  const start = await codeView.takeSnapshot(dir, SID, 't1-start');
+  put(dir, { a: 'one', b: 'two' });
+  const end = await codeView.takeSnapshot(dir, SID, 't1-end', { parentCommit: start.commit });
+  const rename = fs.promises.rename;
+  t.mock.method(fs.promises, 'rename', (from, to) => {
+    if (to === path.join(dir, 'b')) {
+      put(dir, { a: '用户刚写的' });
+      throw Object.assign(Error('写入中断'), { code: 'EIO' });
+    }
+    return rename(from, to);
+  });
+  await assert.rejects(codeView.revertTurn(dir, { id: SID, turns: [{ n: 1, startCommit: start.commit, endCommit: end.commit }] }, 1), e => {
+    assert.equal(e.rollback.ok, false);
+    assert.equal(e.rollback.skipped[0].path, 'a');
+    assert.equal(g(dir, 'show', e.rollback.ref + ':a'), 'one');
+    return true;
+  });
+  assert.equal(fs.readFileSync(path.join(dir, 'a'), 'utf8'), '用户刚写的');
+});
+
+test('Git 写回完成后备份恢复报错，连同已删除和已修改文件一起回滚', async t => {
+  const dir = repo(t, { a: '原件' });
+  const start = await codeView.takeSnapshot(dir, SID, 't1-start');
+  put(dir, { a: '修改', b: '新建' });
+  const end = await codeView.takeSnapshot(dir, SID, 't1-end', { parentCommit: start.commit });
+  const session = { id: SID, turns: [{ n: 1, startCommit: start.commit, endCommit: end.commit }] };
+  await assert.rejects(codeView.revertTurn(dir, session, 1, {
+    finish() { throw Object.assign(Error('写回失败'), { code: 'EACCES' }); },
+  }), e => e.rollback?.ok && e.rollback.restored.length === 2);
+  assert.equal(fs.readFileSync(path.join(dir, 'a'), 'utf8'), '修改');
+  assert.equal(fs.readFileSync(path.join(dir, 'b'), 'utf8'), '新建');
+});
+
 test('已经存过的绝不跳；一样东西特别大就只跳它；仍然太大才整轮放弃', async (t) => {
   const dir = repo(t), blob = (n, c) => c.repeat(n);
   put(dir, { 'data/old.bin': blob(3000, 'a') });

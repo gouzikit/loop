@@ -17,7 +17,7 @@ const fs = require('fs');
 const fsp = fs.promises;
 const path = require('path');
 const crypto = require('crypto');
-const { writeJson, readJson } = require('./jsonfile.js');
+const { writeJson, loadJsonState, isRecord } = require('./jsonfile.js');
 
 const SID_RE = /^[\w-]{1,80}$/;
 const INO_RE = /^[1-9]\d{0,30}$/;
@@ -50,7 +50,8 @@ function pick(st) {
   return { ino: String(st.ino), size: Number(st.size), mtimeMs: Number(st.mtimeMs) };
 }
 async function idOf(abs) {
-  try { return pick(await fsp.lstat(abs, { bigint: true })); } catch { return null; }
+  try { return pick(await fsp.lstat(abs, { bigint: true })); }
+  catch (e) { if (e.code === 'ENOENT') return null; throw e; }
 }
 function idOfSync(abs) {
   try { return pick(fs.lstatSync(abs, { bigint: true })); } catch { return null; }
@@ -61,10 +62,12 @@ const manifestFile = (dir) => path.join(dir, 'manifest.json');
 const linkPath = (dir, ino) => path.join(dir, 'links', ino);
 const turnFile = (dir, sid, n) => path.join(dir, 'turns', sid, n + '.json');
 const backupDir = (dir, sid, n) => path.join(dir, 'files', sid, n);
-function readManifest(dir) {
-  const m = readJson(manifestFile(dir), null);
-  return m && m.v === 1 && m.files && typeof m.files === 'object' ? m : { v: 1, files: {} };
-}
+const readIndex = (file, label, initial = {}) => loadJsonState(file, { v: 1, files: initial },
+  x => isRecord(x) && x.v === 1 && isRecord(x.files) && Object.values(x.files).every(isRecord)).require(label);
+const readManifest = dir => readIndex(manifestFile(dir), '大文件清单');
+const readMedia = (dir, sid, n, initial) => readIndex(turnFile(dir, sid, n), '轮前原片记录', initial).files;
+const readEnds = (dir, sid, n) => loadJsonState(endFile(dir, sid, n), { ends: null },
+  x => isRecord(x) && x.v === 1 && isRecord(x.ends) && Object.values(x.ends).every(isRecord)).require('轮末记录').ends;
 function save(file, value) {
   fs.mkdirSync(path.dirname(file), { recursive: true });
   if (!writeJson(file, value)) throw Error('写不进大文件清单：' + file);
@@ -132,8 +135,7 @@ async function watch({ dir, root, files = [], session, turn, link = fsp.link, al
 
 // 这一轮的单文件备份清单
 function readBackups(dir, sid, n) {
-  const idx = readJson(path.join(backupDir(dir, sid, n), 'index.json'), null);
-  return idx && idx.files && typeof idx.files === 'object' ? idx : { v: 1, files: {} };
+  return readIndex(path.join(backupDir(dir, sid, n), 'index.json'), '单文件备份清单');
 }
 
 /**
@@ -142,7 +144,7 @@ function readBackups(dir, sid, n) {
  */
 function compare({ dir, root, session, turn, rec }) {
   const sid = sidOf(session), n = turnOf(turn);
-  const files = rec || readJson(turnFile(dir, sid, n), null)?.files || {};
+  const files = rec || readMedia(dir, sid, n);
   const backups = readBackups(dir, sid, n).files;
   const out = { changed: [], restorable: [], lost: [] };
   for (const [rel, r] of Object.entries(files)) {
@@ -183,7 +185,7 @@ async function backupFile({ dir, root, rel, session, turn, big = false, copy = f
     if (idx.files[r]) return { ok: true, already: true };
     await fsp.mkdir(bdir, { recursive: true });
     let st = null;
-    try { st = await fsp.lstat(abs, { bigint: true }); } catch { /* 原来没有 */ }
+    try { st = await fsp.lstat(abs, { bigint: true }); } catch (e) { if (e.code !== 'ENOENT') throw e; }
     if (st && !st.isFile()) throw Error('不是普通文件：' + r);
     if (!st) idx.files[r] = { absent: true, at: Date.now() };
     else {
@@ -220,7 +222,10 @@ async function hashOf(abs) {
 }
 async function stateOf(abs) {
   const st = await idOf(abs);
-  if (!st) return { absent: true };
+  if (!st) {
+    if (fs.lstatSync(abs, { throwIfNoEntry: false })) throw Error('轮末路径不是普通文件');
+    return { absent: true };
+  }
   return { ...st, ...(st.size <= HASH_MAX && { hash: await hashOf(abs) }) };
 }
 // 现在的样子是不是就是记下的那个。恢复出来的文件编号会变，所以大小和修改时间都对上也算
@@ -238,7 +243,7 @@ async function seal({ dir, root, session, turn }) {
   if (fs.existsSync(file) || !hasTurn({ dir, session, turn })) return false;
   const ends = {};
   for (const rel of Object.keys(readBackups(dir, sid, n).files)) ends[rel] = await stateOf(absOf(root, rel));
-  for (const [rel, r] of Object.entries(readJson(turnFile(dir, sid, n), null)?.files || {})) {
+  for (const [rel, r] of Object.entries(readMedia(dir, sid, n))) {
     if (ends[rel]) continue;
     let abs; try { abs = absOf(root, rel); } catch { continue; }
     if (!same(await idOf(abs), r)) ends[rel] = await stateOf(abs);
@@ -281,9 +286,9 @@ async function markInSnap({ dir, session, turn, files }) {
 async function plan({ dir, root, session, turn, only = '', keep = new Set(), git = false }) {
   const sid = sidOf(session), n = turnOf(turn), bdir = backupDir(dir, sid, n);
   const out = { todo: [], conflicts: [], lost: [], skipped: [] };
-  const ends = readJson(endFile(dir, sid, n), null)?.ends || null;
+  const ends = readEnds(dir, sid, n);
   const backups = readBackups(dir, sid, n).files;
-  const media = readJson(turnFile(dir, sid, n), null)?.files || {};
+  const media = readMedia(dir, sid, n);
   for (const rel of new Set([...Object.keys(backups), ...Object.keys(media)])) {
     if (only && rel !== posix(only)) continue;
     const b = backups[rel], r = media[rel];
@@ -318,23 +323,15 @@ async function plan({ dir, root, session, turn, only = '', keep = new Set(), git
 async function restore(o) {
   const p = await plan(o);
   const out = { restored: [], lost: p.lost, skipped: [...p.skipped, ...p.conflicts], aside: [] };
-  const keepDir = path.join(backupDir(o.dir, sidOf(o.session), turnOf(o.turn)), 'replaced-' + Date.now());
-  for (const { rel, abs, how, src, aside, mtimeMs } of p.todo) {
-    if (aside) {
-      const to = path.join(keepDir, ...rel.split('/'));
-      await fsp.mkdir(path.dirname(to), { recursive: true });
-      try { await fsp.rename(abs, to); } catch (e) { if (e.code !== 'EXDEV') throw e; await fsp.copyFile(abs, to); }
-      out.aside.push(to);
-    }
-    if (how === 'remove') await fsp.rm(abs, { force: true });
-    else if (how === 'copy') {
-      await putBack(src, abs);
-      await fsp.utimes(abs, new Date(), new Date(mtimeMs)).catch(() => { /* 只影响以后比对 */ });
-    } else {
-      await linkBack(src, abs);
-    }
+  if (!p.todo.length) return out;
+  const { rec, kept } = await applyBack({ dir: o.dir, session: o.session, items: p.todo });
+  out.skipped.push(...kept.map(k => k.path));
+  const aside = new Set(p.todo.filter(x => x.aside).map(x => x.rel));
+  for (const { rel } of rec.files) {
     out.restored.push(rel);
+    if (aside.has(rel)) out.aside.push(path.join(undoDir(rec, o.session), 'old', ...rel.split('/')));
   }
+  if (!out.aside.length) await dropUndo({ rec, session: o.session }).catch(() => {});
   return out;
 }
 
@@ -355,7 +352,7 @@ async function planBack({ root, turns }) {
   const recs = turns.filter((x) => x.dir).map((x) => {
     const sid = sidOf(x.session), n = turnOf(x.turn);
     return { ...x, bdir: backupDir(x.dir, sid, n), backups: readBackups(x.dir, sid, n).files,
-      media: readJson(turnFile(x.dir, sid, n), null)?.files || null, ends: readJson(endFile(x.dir, sid, n), null)?.ends || null };
+      media: readMedia(x.dir, sid, n, null), ends: readEnds(x.dir, sid, n) };
   });
   const names = new Set();
   for (const x of recs) {
@@ -373,7 +370,7 @@ async function planBack({ root, turns }) {
 }
 const isBig = (recs, rel) => recs.some((x) => x.media?.[rel] || x.backups[rel]?.big);
 /** 这一轮开跑前登记过的原片 */
-const mediaOf = ({ dir, session, turn }) => Object.keys(readJson(turnFile(dir, sidOf(session), turnOf(turn)), null)?.files || {});
+const mediaOf = ({ dir, session, turn }) => Object.keys(readMedia(dir, sidOf(session), turnOf(turn)));
 // 这一轮开跑前它的样子和那份内容在哪；没记过返回 null。写进 Git 快照的由 Git 管
 function startOf(x, rel) {
   const b = x.backups[rel], r = x.media?.[rel];
@@ -461,7 +458,10 @@ async function applyBack({ dir, session, items }) {
     }
   } catch (e) {
     const left = await cancelBack({ root: null, rec, session, items });
-    if (left.length) e.message += leftText(left, base);
+    if (left.length) {
+      e.message += leftText(left, base);
+      e.rollback = { ok: false, failed: left.map(path => ({ path, why: '备份未能换回' })), backupDir: path.join(base, 'old') };
+    }
     throw e;
   }
   return { rec, kept };
@@ -474,7 +474,12 @@ async function cancelBack({ root, rec, session, items = [] }) {
   for (const f of [...rec.files].reverse()) {
     try {
       const abs = root ? absOf(root, f.rel) : items.find((x) => x.rel === f.rel).abs;
-      await fsp.rm(abs, { force: true }); // 刚放上去的，原样还在备份里
+      const current = await idOf(abs);
+      if (current ? !same(current, f.after) : f.after || fs.lstatSync(abs, { throwIfNoEntry: false })) {
+        left.push(f.rel);
+        continue;
+      }
+      if (current) await fsp.rm(abs);
       if (f.had) await moveTo(path.join(base, 'old', ...f.rel.split('/')), abs);
     } catch { left.push(f.rel); }
   }
@@ -539,14 +544,14 @@ async function gc(dir, { alive } = {}) {
   for (const r of Object.values(readManifest(dir).files)) if (r?.link) used.add(r.link);
   const turnsDir = path.join(dir, 'turns');
   let sids = [];
-  try { sids = await fsp.readdir(turnsDir); } catch { /* 还没有 */ }
+  try { sids = await fsp.readdir(turnsDir); } catch (e) { if (e.code !== 'ENOENT') throw e; }
   for (const sid of sids) {
     if (!SID_RE.test(sid)) continue;
     if (alive && !alive(sid)) { await dropSession({ dir, session: sid }); continue; }
-    let names = [];
-    try { names = await fsp.readdir(path.join(turnsDir, sid)); } catch { continue; }
+    const names = await fsp.readdir(path.join(turnsDir, sid));
     for (const name of names) {
-      for (const r of Object.values(readJson(path.join(turnsDir, sid, name), null)?.files || {})) if (r?.link) used.add(r.link);
+      if (!/^\d+\.json$/.test(name)) continue;
+      for (const r of Object.values(readIndex(path.join(turnsDir, sid, name), '轮前原片记录').files)) if (r.link) used.add(r.link);
     }
   }
   let links = [];

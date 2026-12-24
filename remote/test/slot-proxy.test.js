@@ -358,10 +358,26 @@ test('node-console slot-proxy actions save, redact labels, and generate Clash sc
   const r3 = await ctrl.action({ action: 'slot-proxy-probe', executor: 'codex', slots: ['default'] });
   assert.equal(r3.results.default.unconfigured, true);
   assert.equal(r3.results.default.security.status, 'BLOCK');
+  assert.equal(r3.audit.failures, 0);
+  assert.ok(Date.parse(r3.audit.lastSuccessAt));
   t.mock.method(slotProxy, 'probeExitIp', async () => ({ ok: true, ip: '203.0.113.11', observedAt: new Date().toISOString() }));
   const check = slots => ctrl.action({ action: 'slot-proxy-probe', executor: 'claude', slots });
   assert.equal((await check(['2'])).results['2'].security.status, 'PASS');
   assert.equal((await check(['2', 'default'])).results['2'].security.status, 'BLOCK');
+  const platform = require('../platform/index.js'), open = platform.privateAppendFd;
+  const failure = t.mock.method(platform, 'privateAppendFd', (...args) => {
+    if (args[0].endsWith('security-egress.jsonl')) throw Error('EACCES');
+    return open(...args);
+  });
+  const passed = await check(['2']);
+  assert.equal(passed.results['2'].security.status, 'PASS');
+  assert.equal(passed.audit.failures, 1);
+  assert.ok(Date.parse(passed.audit.lastSuccessAt));
+  const blocked = await check(['2', 'default']);
+  assert.equal(blocked.results['2'].security.status, 'BLOCK');
+  assert.equal(blocked.audit.failures, 3);
+  assert.equal(blocked.audit.lastSuccessAt, passed.audit.lastSuccessAt);
+  failure.mock.restore();
 
   const r4 = await ctrl.action({ action: 'clash-script-generate', text: 'http://u:p@1.2.3.4:8080', startPort: 7898 });
   assert.equal(r4.mappings.length, 1);

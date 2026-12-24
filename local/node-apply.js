@@ -27,11 +27,12 @@ async function pruneJobs(dir, config, keep) {
   const failed = [];
   for (const project of config.projects) {
     try {
-      const root = projectRoot(project.path, dir);
+      if (!fs.existsSync(project.path)) continue; // 文件夹删了或盘没插，没有可清的
+      const root = projectRoot(project.path, dir, undefined, undefined, false); // 没有 Git 的文件夹也能登记，下面跳过
       if (fs.existsSync(path.join(root, '.git'))) await pruneRefs(args => git(root, args), id => ids.has(id));
     } catch { failed.push(project.id); }
   }
-  if (failed.length) throw Error('未能清理项目隐藏引用：' + failed.join('、'));
+  if (failed.length) throw Error('这些项目的隐藏引用没清成：' + failed.join('、'));
 }
 function recordFile(dir, spec) {
   const store = path.join(dir, 'node-results');

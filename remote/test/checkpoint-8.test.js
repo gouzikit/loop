@@ -209,6 +209,17 @@ for (const windows of [false,true]) test((windows ? 'Windows 低权限回环' : 
   await pruneJobs(a.dir,a.config,[]); assert.equal(a.git('for-each-ref','refs/vpsc/jobs/'),'');
   assert.equal(a.git('rev-parse','refs/vpsc/other'),applied.commit); assert.equal(a.git('rev-parse','external'),applied.commit);
 });
+test('清隐藏引用：没有 Git 的文件夹和已删掉的文件夹跳过，真失败的写明是哪个项目', async t => {
+  const {a,r} = await nodeRounds(t), ref = 'refs/vpsc/jobs/' + r.id;
+  a.git('update-ref',ref,a.git('rev-parse','HEAD'));
+  const plain = path.join(path.dirname(a.root),'plain-folder'), broken = path.join(path.dirname(a.root),'broken-git');
+  fs.mkdirSync(plain); fs.mkdirSync(path.join(broken,'.git'),{recursive:true});
+  t.after(() => { for (const d of [plain,broken]) fs.rmSync(d,{recursive:true,force:true}); });
+  const extra = [{id:'plain',path:plain},{id:'gone',path:path.join(plain,'gone')}];
+  await pruneJobs(a.dir,{...a.config,projects:[...extra,...a.config.projects]},[]);
+  assert.equal(a.git('for-each-ref','refs/vpsc/jobs/'),'');
+  await assert.rejects(pruneJobs(a.dir,{...a.config,projects:[...extra,{id:'broken',path:broken}]},[]),/broken$/);
+});
 test('早一轮含凭据，只交安全的最终版，补丁与元数据都不带原文', async t => {
   const secret = 'opaque-round-credential';
   const {r} = await nodeRounds(t,false,secret);

@@ -186,7 +186,7 @@ test('中间网络返回异常不清掉原来的身份，电脑存不下配对�
   }
   status = 0;
   const relay = phoneRelay({ dir, cloud: pc.account, now: s.now, fetchImpl: s.request, autoRun: false,
-    platform: { privateRead() { throw Error(); }, privateWrite() { throw Error('/private/path/relay-keys.json'); } } });
+    platform: { privateRead() { throw Object.assign(Error(), { code: 'ENOENT' }); }, privateWrite() { throw Error('/private/path/relay-keys.json'); } } });
   const [code, r] = await relay.route('POST', null, () => ({ action: 'pair' }));
   assert.equal(code, 502); assert.match(r.error, /磁盘空间/);
   assert.doesNotMatch(r.error, /private|relay/); assert.equal(r.url, undefined);

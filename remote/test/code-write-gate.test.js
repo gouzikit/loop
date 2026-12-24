@@ -354,6 +354,24 @@ test('按文件记原样（J4）：首次存底没完成时，看得到路径的
   assert.equal(fs.readFileSync(path.join(h.proj, 'out.txt'), 'utf8'), 'original\n', '恢复到改之前');
 });
 
+test('按文件存底读取异常时闸门明确拒写，不能退回稍后放行', async t => {
+  const h = harness(t), out = path.join(h.proj, 'out.txt');
+  fs.writeFileSync(out, 'original\n');
+  const stat = fs.promises.lstat;
+  let blocked = false;
+  t.mock.method(fs.promises, 'lstat', (file, ...args) => {
+    if (!blocked && file === out) { blocked = true; throw Object.assign(Error('忙'), { code: 'EBUSY' }); }
+    return stat(file, ...args);
+  });
+  const [rc, b] = await h.post('/flow/code/session', { action: 'send', executor: 'claude', cwd: h.proj, permMode: 'auto-edit', text: '[WRITE] 不能写' });
+  assert.equal(rc, 200, b.error);
+  const done = await h.idle(b.id);
+  assert.ok(blocked);
+  assert.match(JSON.stringify(done.msgs), /hook:2/);
+  h.baseCalls[0].d.resolve();
+  assert.equal(fs.readFileSync(out, 'utf8'), 'original\n');
+});
+
 test('按文件记原样（J4）：这一轮结束后存底才完成，撤销走单文件备份，结果记在 fromBackup', async (t) => {
   const h = harness(t), out = path.join(h.proj, 'out.txt');
   fs.writeFileSync(out, 'original\n');

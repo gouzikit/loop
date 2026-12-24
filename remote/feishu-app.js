@@ -1,7 +1,7 @@
 'use strict';
 const crypto = require('crypto');
 const path = require('path');
-const { readJson, readJsonStrict, writeJson } = require('./jsonfile.js');
+const { readJson, loadJsonState } = require('./jsonfile.js');
 const { encode, decode, assemble } = require('./feishu-frame.js');
 const { hintText } = require('./flow-verify.js');
 const { DECIDE } = require('./flow-chat-pick.js');
@@ -42,8 +42,11 @@ module.exports = function feishuApp({ CONF_DIR, flow, board, chat, events, fetch
   let cfg = {}, unread = false, started = false, online = false, generation = 0, socket, retry, ping, poll;
   let credentials = 0, attempt = 0, settings = {}, cached, loading, polling = false, chatQueue = Promise.resolve();
   // 配置文件在、这会儿却读不出来（被占用）：不能当成没配过，否则下一次保存会把绑定和密钥冲掉
+  let configState;
   function load() {
-    try { cfg = readJsonStrict(file, {}) || {}; unread = false; } catch { unread = true; }
+    configState = loadJsonState(file, {});
+    unread = !configState.writable;
+    if (!unread) cfg = configState.value;
   }
   load();
   function reload() {
@@ -69,7 +72,7 @@ module.exports = function feishuApp({ CONF_DIR, flow, board, chat, events, fetch
   function save(changes) {
     if (unread) throw Error('飞书配置这会儿读不出来，没有改动，请稍后再试');
     const next = { ...cfg, ...changes };
-    if (!writeJson(file, next)) throw Error('飞书状态保存失败');
+    if (!configState.save(next)) throw Error('飞书状态保存失败');
     cfg = next;
   }
   // 旧版已绑定的账号没有会话摘要，只从本人私聊或发给本人的回执补齐。

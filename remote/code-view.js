@@ -844,6 +844,49 @@ async function withOriginals(ctx, tree, opts, skips = []) {
 
 // 电脑一时很忙（内存紧、杀毒在扫）时 git 会偶尔过 25 秒上限：超时就放宽到 90 秒再拍一次，不让用户的消息白白发不出去（12-16）
 const SNAP_RETRY_TIMEOUT = 90000;
+// 排除范围属于这一次快照。随快照提交保存，工作区的 skip.json、忽略规则或暂存区变化都不能改写历史。
+const EXCLUDED_MARK = 'vpsc-excluded-v1 ';
+async function snapshotExclusions(ctx, git, shot) {
+  const paths = new Set([...(shot.skips || []).map(x => x.path), ...(shot.skipped || [])]);
+  if (!ctx.ext) for (const d of sandbox.DEP_DIRS) paths.add(toRepoRel(d, ctx.prefix));
+  // --directory 合并整棵忽略目录，避免把依赖目录内的文件逐个写入清单。
+  const raw = await git(['--literal-pathspecs', 'ls-files', '--others', '--ignored', '--exclude-standard',
+    '--directory', '-z', '--', ctx.prefix || '.']);
+  for (const name of raw.toString('utf8').split('\0')) if (name) paths.add(name.replace(/\/$/, ''));
+  return EXCLUDED_MARK + JSON.stringify([...paths]);
+}
+async function exclusionsAt(ctx, git, sha) {
+  const message = (await git(['cat-file', 'commit', sha])).toString('utf8').trimEnd();
+  const last = message.slice(message.lastIndexOf('\n') + 1);
+  if (!last.startsWith(EXCLUDED_MARK)) return ctx.ext ? [] : snapShadow.loadSkips(ctx);
+  try {
+    const paths = JSON.parse(last.slice(EXCLUDED_MARK.length));
+    if (Array.isArray(paths) && paths.every(x => typeof x === 'string' && x)) return paths.map(path => ({ path }));
+  } catch { /* 不能按空清单执行删除 */ }
+  throw fault(409, '起点快照的排除清单损坏，已停止撤销');
+}
+const uncoveredWhy = '起点快照未覆盖该路径，已保留文件，请手动核对';
+async function uncoveredPaths(ctx, git, sha, added) {
+  if (!added.length) return [];
+  const fold = process.platform === 'win32' || process.platform === 'darwin' ? p => p.toLowerCase() : p => p;
+  const excluded = new Set((await exclusionsAt(ctx, git, sha)).map(x => fold(x.path)));
+  return added.filter(rel => {
+    let name = fold(toRepoRel(rel, ctx.prefix));
+    while (!excluded.has(name)) {
+      const i = name.lastIndexOf('/');
+      if (i < 0) return false;
+      name = name.slice(0, i);
+    }
+    return true;
+  });
+}
+async function checkDeletions(ctx, git, sha, added) {
+  const conflicts = await uncoveredPaths(ctx, git, sha, added);
+  if (conflicts.length) throw fault(409, uncoveredWhy + '（' + conflicts.slice(0, 5).join('、') + '）', {
+    conflicts: conflicts.slice(0, 500), conflictsTotal: conflicts.length,
+  });
+}
+
 async function takeSnapshot(root, sessionId, tag, opts = {}) {
   try { return await takeSnapshotOnce(root, sessionId, tag, opts); }
   catch (e) {
@@ -875,10 +918,11 @@ async function takeSnapshotOnce(root, sessionId, tag, opts) {
   const shot = await writeSnapshotTree(ctx, { ...opts, sessionId }, startedAt), { head } = shot;
   const { tree, used } = opts.originals ? await withOriginals(ctx, shot.tree, opts, shot.skips) : { tree: shot.tree, used: [] };
   const git = makeGit(ctx.gitTop, opts);
+  const excluded = await snapshotExclusions(ctx, git, shot);
   const commitTree = async (parent, msg) => {
     const args = ['-c', 'user.name=vpsc-code', '-c', 'user.email=code@vpsc.local', 'commit-tree', tree];
     if (parent) args.push('-p', parent);
-    const oid = (await git([...args, '-m', msg])).toString('utf8').trim();
+    const oid = (await git([...args, '-F', '-'], Buffer.from(msg + '\n\n' + excluded + '\n'))).toString('utf8').trim();
     if (!SHA_RE.test(oid)) throw fault(500, 'Git 创建快照提交失败');
     return oid;
   };
@@ -1143,12 +1187,9 @@ async function precheckRestoreSingleFile(ctx, git, commitSha, relPath, { checkPr
   const { realRoot, prefix } = ctx;
   const { rel, full } = await assertPathInside(realRoot, relPath, { checkPrivate });
   const repoRel = toRepoRel(rel, prefix);
-  const existsInCommit = await git(['cat-file', '-e', commitSha + ':' + repoRel]).then(() => true, () => false);
-  if (!existsInCommit) {
-    return { rel, repoRel, full, existsInCommit: false };
-  }
   const lsOut = (await git(['--literal-pathspecs', 'ls-tree', '-z', commitSha, '--', repoRel])).toString('utf8').replace(/\0$/, '');
-  const mode = lsOut ? lsOut.split(' ')[0] : '100644';
+  if (!lsOut) return { rel, repoRel, full, existsInCommit: false };
+  const mode = lsOut.split(' ')[0];
   // 检查现有父目录链：不允许越界软链或被普通文件占用
   const dirParts = rel.split('/').slice(0, -1);
   let cur = realRoot;
@@ -1177,7 +1218,7 @@ async function restoreSingleFile(ctx, git, commitSha, relPath, prechecked = null
   const plan = prechecked || await precheckRestoreSingleFile(ctx, git, commitSha, relPath);
   const { rel, repoRel, full, existsInCommit, mode } = plan;
   if (!existsInCommit) {
-    const st = await fsp.lstat(full).catch(() => null);
+    const st = await lstatStrict(full);
     if (st && (st.isSymbolicLink() || st.isFile())) {
       await fsp.unlink(full);
     }
@@ -1217,6 +1258,7 @@ async function restoreToCommit(root, commitSha, { bin = 'git', env } = {}) {
     commitSha, liveTree, ...scopeArgs,
   ]);
   const files = parseRawAndNumstat(header, ctx.prefix);
+  await checkDeletions(ctx, git, commitSha, files.filter(f => f.st === 'A').map(f => f.path));
   const plans = [];
   for (const f of files) {
     plans.push(await precheckRestoreSingleFile(ctx, git, commitSha, f.path));
@@ -1245,7 +1287,10 @@ async function previewRestore(root, commitSha, { bin = 'git', env, redact = reda
     commitSha, liveTree, ...scopeArgs,
   ]);
   // 预览与实际回退清单保持一致：私密文件照样列出（标记 private: true 供界面隐藏内容）
-  const files = parseRawAndNumstat(header, ctx.prefix).map((f) => ({
+  const changes = parseRawAndNumstat(header, ctx.prefix);
+  const kept = await uncoveredPaths(ctx, git, commitSha, changes.filter(f => f.st === 'A').map(f => f.path));
+  if (kept.length) return { isGit: true, canRevert: false, hint: uncoveredWhy, conflicts: kept.map(redact), files: [] };
+  const files = changes.map((f) => ({
     path: redact(f.path),
     st: f.st,
     add: f.add,
@@ -1262,7 +1307,7 @@ async function applyPatchIsolated(ctx, patch, relPaths, { reverse = true, checkO
   try {
     for (const rel of relPaths) {
       const src = path.resolve(ctx.realRoot, rel);
-      const st = await fsp.lstat(src).catch(() => null);
+      const st = await lstatStrict(src);
       if (!st) continue;
       const dst = path.join(tmpDir, toRepoRel(rel, ctx.prefix));
       await fsp.mkdir(path.dirname(dst), { recursive: true });
@@ -1288,7 +1333,7 @@ async function applyPatchIsolated(ctx, patch, relPaths, { reverse = true, checkO
     for (const rel of relPaths) {
       const dst = path.join(tmpDir, toRepoRel(rel, ctx.prefix));
       const full = path.resolve(ctx.realRoot, rel);
-      const st = await fsp.lstat(dst).catch(() => null);
+      const st = await lstatStrict(dst);
       if (!st) {
         outputs.push({ rel, full, exists: false });
       } else if (st.isSymbolicLink()) {
@@ -1373,7 +1418,65 @@ async function executeTurnFileRevert(ctx, git, turn, item) {
   return { path: item.path, action: 'reverse-applied' };
 }
 
-async function revertTurn(root, session, turnN, { bin = 'git', env } = {}) {
+// liveTree 已保存撤销前的原始字节。全部核验通过后才逐项原子替换，失败按相反顺序回滚。
+// 用同一份状态做写前核对和回滚核对，不能覆盖操作过程中用户刚改的内容。
+async function applyTurnPlans(ctx, git, turn, liveTree, plans, finish) {
+  const hashAlgo = hashAlgoFromSha(liveTree);
+  const paths = plans.filter(p => p.kind !== 'noop').map(p => p.path);
+  const before = await lsTreeMap(ctx, git, liveTree, paths);
+  const targets = await lsTreeMap(ctx, git, turn.startCommit, paths);
+  const absent = { type: 'absent', oid: '' };
+  const writes = [];
+  for (const plan of plans) {
+    if (plan.kind === 'noop') continue;
+    const expectedState = before.get(plan.path) || absent;
+    let targetState = targets.get(plan.path) || absent, bytes;
+    if (plan.kind === 'reverse-apply') {
+      const out = plan.outputs.find(x => x.rel === plan.path);
+      if (!out || out.isSymlink) throw fault(409, '无法安全撤销 ' + plan.path);
+      bytes = out.buf;
+      targetState = out.exists ? { type: out.executable ? 'exec' : 'file', oid: hashBlobBuffer(bytes, hashAlgo) } : absent;
+    }
+    if (!isRestorableState(expectedState) || !isRestorableState(targetState))
+      throw fault(409, '符号链接或子模块不自动撤销：' + plan.path);
+    if (!sameWorkState(expectedState, targetState)) writes.push({ path: plan.path, expectedState, targetState, bytes });
+  }
+  const blobs = await catFileBlobsBatch(git, writes.filter(w => !w.bytes && w.targetState.oid).map(w => w.targetState.oid), hashAlgo);
+  const touched = [];
+  try {
+    for (const item of writes) {
+      const bytes = item.bytes || blobs.get(item.targetState.oid);
+      if (item.targetState.oid && !bytes) throw Error('缺少快照原文');
+      const res = await writeOrDeleteChecked(ctx.realRoot, item, bytes, hashAlgo);
+      if (!res.written) throw Error(res.keptWhy);
+      touched.push({ path: item.path, beforeState: res.beforeState, afterState: res.afterState });
+    }
+    await finish?.();
+  } catch (e) {
+    const { rollback, unrolled } = await rollbackTouchedFromCommit(ctx, git, liveTree, touched, hashAlgo);
+    const failedPath = writes[touched.length]?.path;
+    let why = rollback.ok ? '已回滚本次文件改动' : '部分文件未能回滚，请核对 ' + unrolled.map(x => x.path).join('、');
+    if (!rollback.ok) {
+      const ref = 'refs/vpsc/recovery/' + crypto.randomUUID();
+      try { await git(['update-ref', '--no-deref', ref, liveTree]); rollback.ref = ref; }
+      catch { rollback.tree = liveTree; }
+      why += '，撤销前存底 ' + (rollback.ref || liveTree);
+    }
+    if (e.rollback?.ok === false) {
+      rollback.ok = false;
+      rollback.failed.push(...e.rollback.failed);
+      rollback.backupDir = e.rollback.backupDir;
+      why = '部分备份未能换回，原件保存在 ' + rollback.backupDir + '。Git 部分' + why;
+    }
+    throw fault(500, (failedPath || '备份恢复') + ' 撤销失败，' + why + '（' + (e.code || e.message) + '）', {
+      rollback, failedPath, unrolledFiles: unrolled,
+    });
+  }
+  return plans.map(p => ({ path: p.path, action: p.kind === 'noop' ? 'unchanged' : p.kind === 'reverse-apply' ?
+    'reverse-applied' : targets.has(p.path) ? 'restored' : 'deleted' }));
+}
+
+async function revertTurn(root, session, turnN, { bin = 'git', env, finish } = {}) {
   const ctx = await resolveGitRoot(root, { bin, env });
   if (!ctx.isGit) {
     throw fault(400, '不是 git 仓库，git init 后才能撤销');
@@ -1392,7 +1495,8 @@ async function revertTurn(root, session, turnN, { bin = 'git', env } = {}) {
     turn.startCommit, turn.endCommit, ...scopeArgs,
   ]);
   const files = parseRawAndNumstat(header, ctx.prefix);
-  if (!files.length) return { ok: true, turn: n, files: [] };
+  await checkDeletions(ctx, git, turn.startCommit, files.filter(f => f.st === 'A').map(f => f.path));
+  if (!files.length) { await finish?.(); return { ok: true, turn: n, files: [] }; }
 
   // 整树 diff 后按集合取交集（不把几千个文件路径放进命令行 argv，绕开 Windows 32K 命令行上限）
   const { tree: liveTree } = await snapshotTree(root, { bin, env, sessionId: session?.id });
@@ -1441,10 +1545,7 @@ async function revertTurn(root, session, turnN, { bin = 'git', env } = {}) {
       : `${conflicts.length} 个文件在后续轮次有冲突改动（${shown.join('、')}${conflicts.length > 5 ? ` 等 ${conflicts.length} 个` : ''}），无法直接撤销第 ${turn.n} 轮`;
     throw fault(409, msg, { conflicts: conflicts.slice(0, 500), conflictsTotal: conflicts.length });
   }
-  const results = [];
-  for (const item of plans) {
-    results.push(await executeTurnFileRevert(ctx, git, turn, item));
-  }
+  const results = await applyTurnPlans(ctx, git, turn, liveTree, plans, finish);
   return { ok: true, turn: n, files: results };
 }
 
@@ -1552,6 +1653,8 @@ async function revertFile(root, session, rawPath, { turn, bin = 'git', env } = {
     const { tree: liveTree } = await snapshotTree(root, { bin, env, sessionId: session?.id });
     const pair = await findRenamePair(ctx, git, session, rel, { turnObj: t, liveTree, allowed });
     const targetPaths = pair ? [pair.from, pair.to] : [rel];
+    const originals = await lsTreeMap(ctx, git, t.startCommit, targetPaths);
+    await checkDeletions(ctx, git, t.startCommit, targetPaths.filter(p => !originals.has(p)));
     for (const p of targetPaths) {
       await assertPathInside(ctx.realRoot, p, { checkPrivate: true });
     }
@@ -1578,10 +1681,7 @@ async function revertFile(root, session, rawPath, { turn, bin = 'git', env } = {
         for (const p of targetPaths) {
           plans.push(await precheckRestoreSingleFile(ctx, git, t.startCommit, p, { checkPrivate: true }));
         }
-        const results = [];
-        for (const plan of plans) {
-          results.push(await restoreSingleFile(ctx, git, t.startCommit, plan.rel, plan));
-        }
+        const results = await applyTurnPlans(ctx, git, t, liveTree, plans.map(p => ({ kind: 'restore', path: p.rel })));
         markRevertedInTurn(t, targetPaths);
         return { ok: true, path: rel, action: 'restored', turn: n, paired: [pair.from, pair.to], files: results };
       }
@@ -1592,10 +1692,11 @@ async function revertFile(root, session, rawPath, { turn, bin = 'git', env } = {
       ]);
       try {
         const outputs = await applyPatchIsolated(ctx, patch, targetPaths, { reverse: true, bin, env });
-        await writeIsolatedOutputs(outputs);
+        await applyTurnPlans(ctx, git, t, liveTree, targetPaths.map(path => ({ kind: 'reverse-apply', path, outputs })));
         markRevertedInTurn(t, targetPaths);
         return { ok: true, path: rel, action: 'reverse-applied', turn: n, paired: [pair.from, pair.to] };
-      } catch {
+      } catch (e) {
+        if (e.rollback) throw e;
         throw fault(409, `重命名文件 ${pair.from} → ${pair.to} 在后续轮次有冲突改动，无法直接撤销第 ${n} 轮`);
       }
     }
@@ -1623,6 +1724,9 @@ async function revertFile(root, session, rawPath, { turn, bin = 'git', env } = {
   }
   const { tree: liveTree } = await snapshotTree(root, { bin, env, sessionId: session?.id });
   const pair = await findRenamePair(ctx, git, session, rel, { liveTree, allowed });
+  const targets = pair ? [pair.from, pair.to] : [rel];
+  const originals = await lsTreeMap(ctx, git, targetCommit, targets);
+  await checkDeletions(ctx, git, targetCommit, targets.filter(p => !originals.has(p)));
   if (pair) {
     const targetPaths = [pair.from, pair.to];
     const plans = [];
@@ -2743,6 +2847,13 @@ async function planRewind(root, session, targetTurnN, {
         rec.why = '子模块不自动撤回';
         rec.noOverwrite = true;
       }
+    }
+  }
+
+  if (t1Start) {
+    const deletes = allPaths.filter(rel => evalMap.get(rel)?.targetState?.type === 'absent');
+    for (const rel of await uncoveredPaths(ctx, git, t1Start, deletes)) {
+      Object.assign(evalMap.get(rel), { how: 'conflict', why: uncoveredWhy, noOverwrite: true });
     }
   }
 

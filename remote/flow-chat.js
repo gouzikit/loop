@@ -16,7 +16,7 @@ const { inside } = require('./platform/index.js');
 const fs = require('fs');
 const fsp = fs.promises;
 const path = require('path');
-const { writeJson } = require('./jsonfile.js');
+const { loadJsonState, isRows } = require('./jsonfile.js');
 const { category } = require('./flow-size.js');
 const picker = require('./flow-chat-pick.js');
 const codeFork = require('./code-fork.js');
@@ -51,8 +51,11 @@ module.exports = function flowChat({ HOME, CONF_DIR, NAME_RE, accounts, usage, l
     + '可以用 Read / Grep / Glob 看代码来写清任务说明。回复用中文，简短，说清派了哪几单、各自在干什么。';
 
   const AGY = require('./flow-chat-agy.js');
-  let chats = [];
-  try { chats = JSON.parse(fs.readFileSync(FILE, 'utf8')); } catch { chats = []; }
+  const loadChats = () => loadJsonState(FILE, [], rows => isRows(rows) &&
+    rows.every(c => Array.isArray(c.msgs) && (c.queue == null || Array.isArray(c.queue))));
+  const chatState = loadChats();
+  let chats = chatState.value;
+  const forking = new Set();
   const procs = new Map(); // 对话 id → 子进程
   let saveT = null;
   function normalizeAttachments(raw) {
@@ -93,30 +96,49 @@ module.exports = function flowChat({ HOME, CONF_DIR, NAME_RE, accounts, usage, l
     }
     return false;
   }
-  function mergeAndWrite(targetChat) {
-    let onDisk = null;
-    try {
-      const parsed = JSON.parse(fs.readFileSync(FILE, 'utf8'));
-      if (Array.isArray(parsed)) onDisk = parsed;
-    } catch { /* 首次写盘或文件尚未生成 */ }
-    if (onDisk) {
-      const byId = new Map(onDisk.filter((x) => x && x.id).map((x) => [x.id, x]));
-      for (const c of chats) {
-        if (!c || !c.id) continue;
-        if (targetChat && c.id === targetChat.id) continue;
-        const diskC = byId.get(c.id);
-        if (diskC && (Number(diskC.upd) || 0) > (Number(c.upd) || 0) && !c.running && !procs.has(c.id)) {
-          if (diskC.queueHold !== undefined) c.queueHold = Boolean(diskC.queueHold);
-        }
+  function mergeAndWrite(targetChat, rows = chats) {
+    chatState.require('对话记录');
+    const disk = loadChats().require('对话记录');
+    const byId = new Map(disk.map(x => [x.id, x]));
+    const holds = [];
+    const next = rows.map(c => {
+      const d = byId.get(c.id);
+      if (targetChat?.id !== c.id && d && Number(d.upd) > (Number(c.upd) || 0) &&
+          !c.running && !procs.has(c.id) && d.queueHold !== undefined) {
+        holds.push([c, Boolean(d.queueHold)]);
+        return { ...c, queueHold: Boolean(d.queueHold) };
       }
+      return c;
+    });
+    if (!chatState.save(next)) throw Object.assign(Error('对话保存失败，请检查磁盘和权限'), { status: 503 });
+    for (const [c, hold] of holds) c.queueHold = hold;
+  }
+  // 容量只在新增时处理，普通保存不能再切一遍。保护正在分叉或交接的来源。
+  function addChat(c, source) {
+    if (chats.includes(c)) return;
+    const next = chats.slice();
+    while (next.length >= MAX_CHATS) {
+      const i = next.findIndex(x => x !== source && !forking.has(x) && !x.queue?.length &&
+        !x.running && !terminals.has(x.id) && !procs.has(x.id));
+      if (i < 0) throw Object.assign(Error('已达 30 个对话，请先处理草稿或删除一个空闲对话'), { status: 409 });
+      next.splice(i, 1);
     }
-    writeJson(FILE, chats.slice(-MAX_CHATS));
+    next.push(c);
+    mergeAndWrite(c, next);
+    chats = next;
+  }
+  function updateQueue(c, change) {
+    const next = { ...c, queue: [...(c.queue || [])], upd: Date.now() };
+    const result = change(next);
+    mergeAndWrite(next, chats.map(x => x === c ? next : x));
+    Object.assign(c, next);
+    return result;
   }
   function save() {
     clearTimeout(saveT);
     saveT = setTimeout(() => {
       saveT = null;
-      mergeAndWrite(null);
+      try { mergeAndWrite(null); } catch (e) { console.error('[flow-chat]', e.message); }
     }, 300);
   }
   function saveNow(targetChat = null) {
@@ -128,7 +150,9 @@ module.exports = function flowChat({ HOME, CONF_DIR, NAME_RE, accounts, usage, l
     c.n = (c.n || 0) + 1;
     c.msgs.push({ n: c.n, role, text: redact(String(text)).slice(0, 40000), t: Date.now(), ...(extra || {}) });
     if (c.msgs.length > MAX_MSGS) c.msgs = c.msgs.slice(-MAX_MSGS);
-    c.upd = Date.now(); save();
+    c.upd = Date.now();
+    // 分叉草案尚未入表，交给 addChat 一并提交。失败后不能留下延迟回写。
+    if (chats.includes(c)) save();
   }
   for (const c of chats) {
     if (c.running) { c.running = false; push(c, 'sys', '（控制台服务重启，上一条回复中断了）'); }
@@ -235,7 +259,7 @@ module.exports = function flowChat({ HOME, CONF_DIR, NAME_RE, accounts, usage, l
 
   const agyMaster = AGY.master({ HOME, CONF_DIR, getCfg, local, accounts, recordChat, ledger, spawn, push, brief, save, saveNow, pickDir, handoffText, latestPrompt,
     system: local ? SYS.replace('用户 VPS 控制台', '用户本机控制台（回环）') : SYS, names: TOOL_NAME, redact,
-    add(c) { chats.push(c); if (chats.length > MAX_CHATS) chats = chats.slice(-MAX_CHATS); }, enabled: true, ...agy });
+    add: addChat, updateQueue, enabled: true, ...agy });
 
   async function send(b, manualFrom, phone = false, messageKey) {
     let c = b.id ? find(b.id) : null;
@@ -269,12 +293,14 @@ module.exports = function flowChat({ HOME, CONF_DIR, NAME_RE, accounts, usage, l
         t: nextQueueTime(c.queue),
         ...(qKey && { messageKey: qKey }),
       };
-      if (b.steer) { c.queue.unshift(qItem); c.steer = true; const pr = procs.get(c.id); if (pr) kill(pr); }
-      else {
-        c.queue.push(qItem);
-        if (c.stopped && !c.forceDequeue) c.queueHold = true;
-      }
-      saveNow(c);
+      updateQueue(c, draft => {
+        if (b.steer) { draft.queue.unshift(qItem); draft.steer = true; }
+        else {
+          draft.queue.push(qItem);
+          if (c.stopped && !c.forceDequeue) draft.queueHold = true;
+        }
+      });
+      if (b.steer && procs.has(c.id)) kill(procs.get(c.id));
       return brief(c);
     }
     if (c && b.model !== undefined) c.pick = model;
@@ -299,8 +325,7 @@ module.exports = function flowChat({ HOME, CONF_DIR, NAME_RE, accounts, usage, l
       if (!c || old) {
         c = { id: 'c' + require('crypto').randomUUID(), title: text.split('\n')[0].slice(0, 40), cwd, slot, createdAt: Date.now(), msgs: [], n: 0, pick: model, effort: b.effort !== undefined ? effort : (old?.effort || ''), fixed: b.fixed ?? old?.fixed };
         if (phone) c.phone = true;
-        chats.push(c);
-        if (chats.length > MAX_CHATS) chats = chats.slice(-MAX_CHATS);
+        addChat(c, old);
       }
       if (old) {
         c.title = ('接手 · ' + old.title).slice(0, 40); c.from = old.id; old.next = c.id;
@@ -665,15 +690,16 @@ module.exports = function flowChat({ HOME, CONF_DIR, NAME_RE, accounts, usage, l
       // 排队的下一条接着发（手动模式 queueHold 时不自动出队，除非 queue-send / steer 明确触发）
       if (c.queue?.length && (!c.queueHold || forceDequeue || wasSteer)) {
         while (c.queue?.length) {
-          const nx = c.queue.shift();
-          saveNow(c);
+          let nx;
+          try { nx = updateQueue(c, draft => draft.queue.shift()); }
+          catch (e) { c.queueHold = true; push(c, 'sys', e.message, { err: true }); break; }
           try { await send({ id: c.id, text: nx.text, kind: nx.kind, level: nx.level, ...(nx.model !== undefined && { model: nx.model }), ...(nx.effort !== undefined && { effort: nx.effort }), fixed: nx.fixed, ...(nx.attachments?.length && { attachments: nx.attachments }) }, null, false, nx.messageKey); break; }
           catch (e) {
             // 手机有自己的逐条回退路径，窗口的草稿需要留在原对话。
             if (!c.phone) {
               c.queue.unshift(nx); c.queueHold = true;
               push(c, 'sys', '没发出去，原文留在草稿箱。' + e.message, { err: true });
-              saveNow(c);
+              save();
               break;
             }
             push(c, 'sys', '排队的消息没发出去：' + e.message, { err: true });
@@ -781,6 +807,7 @@ module.exports = function flowChat({ HOME, CONF_DIR, NAME_RE, accounts, usage, l
         { id: 'claude', available: Boolean(claudeBin()) }, { id: AGY.ID, available: await agyMaster.available(), setModel: true }, // setModel：发消息时能带 model（界面据此给不给选）
       ] }];
       if (p === '/flow/chat-cmds' && M === 'GET') return [200, { list: listCmds(q.get('slot') || 'default', q.get('cwd') || '') }];
+      if (p === '/flow/chat' || p === '/flow/chats') chatState.require('对话记录');
       if (p === '/flow/chats' && M === 'GET') return [200, { list: chats.slice().sort((a, b) => b.upd - a.upd).map(brief) }];
       if (p === '/flow/chat' && M === 'GET') {
         const c = find(q.get('id')); const after = Number(q.get('after')) || 0;
@@ -824,7 +851,6 @@ module.exports = function flowChat({ HOME, CONF_DIR, NAME_RE, accounts, usage, l
           return [200, brief(c)];
         }
         if (terminals.has(c.id) && ['stop','delete','handoff'].includes(b.action)) return [409, { error: '请先关闭终端窗口' }];
-        if (c.master === AGY.ID && b.action === 'delete' && !c.running) agyMaster.remove(c);
         if (b.action === 'set') {
           if (b.model !== undefined) c.pick = pickModel(b.model);
           if (b.effort !== undefined) c.effort = pickEffort(b.effort, 'claude');
@@ -837,9 +863,7 @@ module.exports = function flowChat({ HOME, CONF_DIR, NAME_RE, accounts, usage, l
         }
         if (b.action === 'queue-hold') {
           if (typeof b.on !== 'boolean') return [400, { error: 'on 必须是布尔值' }];
-          c.queueHold = b.on;
-          c.upd = Date.now();
-          saveNow(c);
+          updateQueue(c, draft => { draft.queueHold = b.on; });
           return [200, brief(c)];
         }
         if (b.action === 'queue-move') {
@@ -849,12 +873,9 @@ module.exports = function flowChat({ HOME, CONF_DIR, NAME_RE, accounts, usage, l
           if (from >= c.queue.length) return [b.expect !== undefined ? 409 : 400, { error: b.expect !== undefined ? '队列已变化，请刷新后重试' : '调序下标越界' }];
           if (to >= c.queue.length) return [400, { error: '调序目标下标越界' }];
           if (b.expect !== undefined && !matchesExpect(c.queue[from], b.expect)) return [409, { error: '队列已变化，请刷新后重试' }];
-          if (from !== to) {
-            const [item] = c.queue.splice(from, 1);
-            c.queue.splice(to, 0, item);
-          }
-          c.upd = Date.now();
-          saveNow(c);
+          updateQueue(c, ({ queue }) => {
+            if (from !== to) queue.splice(to, 0, ...queue.splice(from, 1));
+          });
           return [200, brief(c)];
         }
         if (b.action === 'queue-take') {
@@ -863,9 +884,7 @@ module.exports = function flowChat({ HOME, CONF_DIR, NAME_RE, accounts, usage, l
           if (!Number.isInteger(i) || i < 0) return [400, { error: '队列下标无效' }];
           if (i >= c.queue.length) return [b.expect !== undefined ? 409 : 400, { error: b.expect !== undefined ? '队列已变化，请刷新后重试' : '队列下标越界' }];
           if (b.expect !== undefined && !matchesExpect(c.queue[i], b.expect)) return [409, { error: '队列已变化，请刷新后重试' }];
-          const [item] = c.queue.splice(i, 1);
-          c.upd = Date.now();
-          saveNow(c);
+          const item = updateQueue(c, draft => draft.queue.splice(i, 1)[0]);
           const taken = {
             text: item.text,
             attachments: Array.isArray(item.attachments) ? item.attachments : [],
@@ -887,12 +906,7 @@ module.exports = function flowChat({ HOME, CONF_DIR, NAME_RE, accounts, usage, l
           if (i >= c.queue.length) return [b.expect !== undefined ? 409 : 400, { error: b.expect !== undefined ? '队列已变化，请刷新后重试' : '队列下标越界' }];
           if (b.expect !== undefined && !matchesExpect(c.queue[i], b.expect)) return [409, { error: '队列已变化，请刷新后重试' }];
           if (c.running) {
-            if (i > 0) {
-              const [item] = c.queue.splice(i, 1);
-              c.queue.unshift(item);
-            }
-            c.upd = Date.now();
-            saveNow(c);
+            updateQueue(c, ({ queue }) => { if (i > 0) queue.unshift(...queue.splice(i, 1)); });
             if (c.master === AGY.ID) {
               agyMaster.stop(c, { forceDequeue: true });
             } else {
@@ -903,9 +917,7 @@ module.exports = function flowChat({ HOME, CONF_DIR, NAME_RE, accounts, usage, l
             }
             return [200, brief(c)];
           }
-          const [item] = c.queue.splice(i, 1);
-          c.upd = Date.now();
-          saveNow(c);
+          const item = updateQueue(c, draft => draft.queue.splice(i, 1)[0]);
           // 没发出去（没登录、账号满、CLI 不在……）就放回原位，草稿不能丢
           const putBack = (e) => { c.queue ||= []; c.queue.splice(Math.min(i, c.queue.length), 0, item); c.upd = Date.now(); saveNow(c); throw e; };
           if (c.master === AGY.ID) {
@@ -937,7 +949,7 @@ module.exports = function flowChat({ HOME, CONF_DIR, NAME_RE, accounts, usage, l
               return [409, { error: '队列已变化，请刷新后重试' }];
             }
           }
-          if (Number.isInteger(i) && c.queue[i]) { c.queue.splice(i, 1); c.upd = Date.now(); saveNow(c); }
+          if (Number.isInteger(i) && c.queue[i]) updateQueue(c, draft => draft.queue.splice(i, 1));
           return [200, brief(c)];
         }
         if (b.action === 'stop') {
@@ -964,8 +976,20 @@ module.exports = function flowChat({ HOME, CONF_DIR, NAME_RE, accounts, usage, l
           }
           return [200, await send({ text, slot, cwd: c.cwd, model: b.model ?? c.pick }, c, source === 'feishu')];
         }
-        if (b.action === 'fork') return [200, await forkChat(c, Number(b.n))];
-        if (b.action === 'delete') { if (c.running) throw new Error('还在回复，先停止'); chats = chats.filter((x) => x !== c); save(); return [200, { ok: true }]; }
+        if (b.action === 'fork') {
+          if (forking.has(c)) return [409, { error: '正在分叉，请稍后重试' }];
+          forking.add(c);
+          try { return [200, await forkChat(c, Number(b.n))]; }
+          finally { forking.delete(c); }
+        }
+        if (b.action === 'delete') {
+          if (c.running || forking.has(c)) throw new Error('还在回复或分叉，先等待完成');
+          const next = chats.filter(x => x !== c);
+          mergeAndWrite(null, next);
+          chats = next;
+          if (c.master === AGY.ID) agyMaster.remove(c);
+          return [200, { ok: true }];
+        }
         throw new Error('bad action');
       }
     } catch (e) { return [e.status || 400, { error: e.message }]; }
@@ -1031,9 +1055,7 @@ module.exports = function flowChat({ HOME, CONF_DIR, NAME_RE, accounts, usage, l
     });
     if (!conv.ok) d.compactPending = forkCarry(c, kept);
     push(d, 'sys', '从「' + (c.title || '对话') + '」这一轮分叉，原对话不动。' + (conv.ok ? '对话原样接上。' : '对话没能原样接上（' + conv.reason + '），下一句会带上前面的对话记录。'));
-    chats.push(d);
-    if (chats.length > MAX_CHATS) chats = chats.slice(-MAX_CHATS);
-    save();
+    addChat(d, c);
     return brief(d);
   }
   // 接不上时带给新对话的对话记录（走压缩摘要那条路：没有会话号时第一句前面带上）

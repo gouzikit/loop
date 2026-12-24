@@ -70,6 +70,88 @@ function setup(t, script, extra = {}) {
   return { dir, h, ssh, posts, online };
 }
 const base = { host: '1.2.3.4', port: 22, user: 'root', name: 'exec-a', password: SECRET, fingerprint: FP, timezone: 'America/New_York' };
+test('执行机加载失败不能接入或覆盖，恢复读取后沿用旧钥匙，拒绝大小写和隧道别名冲突', async t => {
+  const { h, dir, ssh } = setup(t);
+  const platform = require('../../remote/platform/index.js');
+  const root = path.join(dir, 'vps'), file = path.join(root, 'hosts.json');
+  platform.privateDir(root);
+  const legacy = { v: 1, hosts: [{ name: 'exec-a', host: base.host, port: 22, hostKey: HOSTKEY, enabled: false }] };
+  platform.privateWrite(file, JSON.stringify(legacy));
+  const original = path.join(root, 'exec-a.admin');
+  platform.privateWrite(original, 'old-key');
+  const read = platform.privateRead;
+  let busy = true;
+  t.mock.method(platform, 'privateRead', (f, ...a) => {
+    if (busy && f === file) throw Object.assign(Error(), { code: 'EBUSY' });
+    return read(f, ...a);
+  });
+  await assert.rejects(h.add({ ...base, name: 'exec-b' }, () => {}), /清单读取失败/);
+  assert.equal(ssh.calls.length, 0);
+  assert.deepEqual(JSON.parse(fs.readFileSync(file, 'utf8')), legacy);
+  busy = false;
+  assert.equal(h.view().length, 1);
+  for (const name of ['EXEC-A', 'exec-A-Tunnel']) {
+    await assert.rejects(h.add({ ...base, name, host: 'host-b' }, () => {}), /已经有/);
+  }
+  assert.throws(() => validate({ ...base, name: 'LOCAL-PC' }));
+  h.toggle(base.name, false);
+  assert.equal(fs.readFileSync(original, 'utf8'), 'old-key');
+  assert.ok(fs.readFileSync(h.sshConfig(), 'utf8').includes('exec-a.admin'));
+  assert.equal(JSON.parse(fs.readFileSync(file, 'utf8')).hosts[0].hostId, 'legacy:exec-a');
+  platform.privateWrite(file, '{"hosts":[');
+  assert.throws(() => hosts(dir).view(), /格式损坏/);
+  assert.throws(() => h.toggle(base.name, true), /格式损坏/);
+  assert.equal(fs.readFileSync(file, 'utf8'), '{"hosts":[');
+});
+
+test('执行机新钥匙按稳定 ID 独占发布，孤立的私钥和公钥不被清理', async t => {
+  const { h, dir } = setup(t);
+  const root = path.join(dir, 'vps');
+  require('../../remote/platform/index.js').privateDir(root);
+  const uuid = '00000000-0000-4000-8000-000000000001';
+  const id = 'host-' + uuid;
+  const target = path.join(root, id + '.admin');
+  for (const suffix of ['', '.pub']) {
+    fs.writeFileSync(target + suffix, 'previous');
+    await assert.rejects(h._t.keygen({ name: 'exec-a', hostId: id }, 'admin'), { code: 'EEXIST' });
+    assert.equal(fs.readFileSync(target + suffix, 'utf8'), 'previous');
+    if (suffix === '.pub') assert.equal(fs.existsSync(target), false);
+    fs.unlinkSync(target + suffix);
+  }
+  const old = path.join(root, base.name + '.admin');
+  fs.writeFileSync(old, 'old');
+  await h.add(base, () => {});
+  const persisted = JSON.parse(fs.readFileSync(path.join(root, 'hosts.json'), 'utf8')).hosts[0];
+  assert.match(persisted.hostId, /^host-/);
+  assert.equal(hosts(dir)._t.load()[0].hostId, persisted.hostId);
+  assert.ok(fs.readFileSync(h.sshConfig(), 'utf8').includes(persisted.hostId + '.admin'));
+  assert.equal(fs.readFileSync(old, 'utf8'), 'old');
+});
+
+test('执行机开关在任一配置写失败后，磁盘、内存和下一次隧道同步仍为原状态', async t => {
+  const { h, dir } = setup(t);
+  await h.add(base, () => {});
+  const platform = require('../../remote/platform/index.js'), write = platform.privateWrite;
+  const root = path.join(dir, 'vps'), names = ['known_hosts', 'ssh_config', 'hosts.json'];
+  const files = () => names.map(f => fs.readFileSync(path.join(root, f), 'utf8'));
+  const before = files();
+  let blocked;
+  t.mock.method(platform, 'privateWrite', (f, ...a) => {
+    if (path.basename(f) === blocked) { blocked = null; throw Object.assign(Error('写入中断'), { code: 'EACCES' }); }
+    return write(f, ...a);
+  });
+  for (const f of names) {
+    blocked = f;
+    const tunnel = h._t.tunnels.get(base.name);
+    assert.throws(() => h.toggle(base.name, false), /写入中断/);
+    assert.equal(h.view()[0].enabled, true);
+    h.sync();
+    assert.equal(tunnel.stopped, false);
+    assert.equal(hosts(dir).view()[0].enabled, true);
+    assert.deepEqual(files(), before);
+  }
+});
+
 function allFiles(dir) {
   const out = [];
   for (const e of fs.readdirSync(dir, { withFileTypes: true })) {
@@ -156,7 +238,9 @@ test('登录被拒：不留记录；装机失败（管理钥匙已能登）：�
   await assert.rejects(h.add({ ...base }, () => {}), /装机没成功/);
   const [v] = h.view();
   assert.equal(v.pending, true); assert.match(v.error, /装机没成功/);
-  assert.ok(fs.existsSync(path.join(dir, 'vps', 'exec-a.admin')), '管理钥匙必须留着，不然关了密码人就进不去');
+  const { hostId } = JSON.parse(fs.readFileSync(path.join(dir, 'vps', 'hosts.json'), 'utf8')).hosts[0];
+  assert.match(hostId, /^host-/);
+  assert.ok(fs.existsSync(path.join(dir, 'vps', hostId + '.admin')), '管理钥匙必须留着，不然关了密码人就进不去');
   assert.deepEqual(posts, [], '没到登记那步');
   fail = false;
   const { id } = h.startAdd({ resume: 'exec-a' });

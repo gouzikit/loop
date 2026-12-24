@@ -14,15 +14,24 @@ function npmTestArgs(extra, platform = process.platform, cores = os.availablePar
   const supported = major >= 21 || (major === 20 && minor >= 10) || (major === 18 && minor >= 19);
   return supported ? ['--test-concurrency=2', ...extra] : extra;
 }
-module.exports = { npmTestArgs };
+function discover(root, log = console.log, read = fs.readdirSync) {
+  const cloud = require('./test/need-cloud.js').hasCloud(root);
+  return ['remote/test', 'tools/test', 'cloud/test'].flatMap(d => {
+    if (!cloud && d === 'cloud/test') {
+      log('# cloud/test 0 个文件，开源导出版未包含 cloud/，跳过');
+      return [];
+    }
+    const files = read(path.join(root, d)).filter(f => f.endsWith('.test.js')).sort();
+    if (!files.length) throw Error('必需测试目录没有测试文件 ' + d);
+    log('# ' + d + ' ' + files.length + ' 个文件');
+    return files.map(f => path.join(d, f));
+  });
+}
+module.exports = { npmTestArgs, discover };
 if (require.main !== module) return;
 
 const ROOT = path.resolve(__dirname, '..');
-const files = ['remote/test', 'tools/test', 'cloud/test'].flatMap((d) => {
-  try { return fs.readdirSync(path.join(ROOT, d)).filter((f) => f.endsWith('.test.js')).sort().map((f) => path.join(d, f)); }
-  catch { return []; }
-});
-if (!files.length) { console.error('没找到测试文件'); process.exit(1); }
+const files = discover(ROOT);
 // Windows：测试收尾删临时目录撞上还在落盘的文件时重试 / 放过（见 tools/test/win-rm-preload.js）。
 // 用 NODE_OPTIONS 是因为 node --test 每个文件起一个子进程，--require 不一定传下去，环境变量一定传。
 const env = { ...process.env };
