@@ -37,7 +37,36 @@ function alive(pid) {
   }
 }
 function pidOf(dir) { return readJson(path.join(dir, 'node.lock'), null)?.pid; }
-function lock(dir) {
+// 进程的创建时间（毫秒）；查不到回 null。
+function createdAt(pid) {
+  if (pid === process.pid) return Date.now() - process.uptime() * 1000;
+  if (!platform.windows) return null;
+  try {
+    const out = require('child_process').execFileSync(require('./win-ps.js').PS_EXE, ['-NoProfile', '-NonInteractive', '-Command',
+      `$p = Get-CimInstance Win32_Process -Filter 'ProcessId=${pid}'; if ($p) { ([DateTimeOffset]$p.CreationDate).ToUnixTimeMilliseconds() }`],
+    { windowsHide: true, timeout: 8000, stdio: ['ignore', 'pipe', 'ignore'], encoding: 'utf8' }).trim();
+    return /^\d+$/.test(out) ? Number(out) : null;
+  } catch { return null; }
+}
+// 断电、强杀会留下锁文件，里面的 pid 之后可能分给别的程序。写锁的进程一定比锁文件早出生，
+// 比锁还晚出生的就是别的程序。查不到创建时间按仍被占用算，一分钟后再查。
+const owners = new Map();
+function owns(file, pid, created = createdAt) {
+  if (!alive(pid)) { owners.delete(file); return false; }
+  const at = fs.statSync(file, { throwIfNoEntry: false })?.mtimeMs;
+  if (at === undefined) return false;
+  const key = pid + '|' + at, known = owners.get(file);
+  if (known?.key === key && Date.now() < known.until) return known.held;
+  const born = created(pid), held = born === null || born <= at + 2000;
+  owners.set(file, { key, held, until: born === null ? Date.now() + 60000 : Infinity });
+  return held;
+}
+// 真正占着锁的节点进程；没有就是 undefined。
+function holder(dir, created) {
+  const pid = pidOf(dir);
+  return owns(path.join(dir, 'node.lock'), pid, created) ? pid : undefined;
+}
+function lock(dir, created) {
   // 每个竞争者先公布自己的 pid。只有独占竞争阶段的进程可以回收旧锁。
   const claims = path.join(dir, 'node-locks');
   fs.mkdirSync(claims, { recursive: true, mode: 0o700 });
@@ -48,7 +77,7 @@ function lock(dir) {
     try { fs.linkSync(claim, file); }
     catch (e) {
       if (e.code !== 'EEXIST') throw e;
-      if (fs.readdirSync(claims).some(n => n !== String(process.pid) && alive(Number(n))) || alive(pidOf(dir))) return null;
+      if (fs.readdirSync(claims).some(n => n !== String(process.pid) && owns(path.join(claims, n), Number(n), created)) || holder(dir, created)) return null;
       fs.rmSync(file, { force: true });
       fs.linkSync(claim, file);
     }
@@ -112,6 +141,11 @@ async function startupChecks(checks, isolation, { runtime = process.versions.nod
   if (isolation?.items?.some(i => i.label === '助手编译' && !i.ok)) issues.push('compiler');
   return issues.concat(configFile.ids.filter(id => !checks[id]?.installed || account.toolFailed(isolation, id)));
 }
+// 只查安装和登录（不到一秒），模型清单另外在后台更新。分账号查的要等完整检测，回 null。
+async function quickCheck(cfg, dir, id) {
+  if (slotsOn(id, process.platform) && process.env.VPSC_EDITION !== 'loop') return null;
+  return probe(id, cfg.executors[id].bin, dir, undefined, undefined, undefined, undefined, undefined, cfg);
+}
 async function capabilities(cfg, dir, profile) {
   const builtin = async (id, r) => { if (capsOf(id).builtinModels && r.installed) r.builtin = await claudeModels(cfg.executors[id].bin); };
   if (profile) {
@@ -124,6 +158,7 @@ async function capabilities(cfg, dir, profile) {
     }
     return { [id]: r };
   }
+  const began = Date.now();
   const checks = await Promise.all(configFile.ids.map(async id => {
     const r = await probe(id, cfg.executors[id].bin, dir, undefined, undefined, undefined, undefined, undefined, cfg);
     await builtin(id, r);
@@ -138,6 +173,7 @@ async function capabilities(cfg, dir, profile) {
       if (m.models.length) Object.assign(r, m);
     }
     if (r.installed) r.caps = { resume: { supported: capsOf(id).resume.supported } };
+    r.ms = Date.now() - began;
     return [id, r];
   }));
   return Object.fromEntries(checks);
@@ -413,7 +449,15 @@ async function listCheck(dir, cfg, check, sensitive, cache, owner = require('os'
     };
   }
 }
-function agent({ dir, token, publicKey, post = transport(token), inspect = capabilities, loginRevision = loginStamp, owner = require('os').homedir(), powerStatus = platform.windows && platform.powerStatus, disk = diskSpace, cleanIdle = sweepIdle, selfCheck = startupChecks, inspectIsolation = examine, inspectBox = linuxBox.probe, hostPlatform = process.platform, gatewayService, leaseFactory, gatewaySync, planTransport = planConnection, runJob = executeJob, loginDevice = require('./node-executor.js').deviceLogin, power = hostPlatform === 'win32' && platform.windows && runJob === executeJob && platform.jobPower, verifyProject = require('./node-work.js').verifyProject, privateText = () => false, registrationCurrent = () => true, now = Date.now, modelRefreshMs = 10 * 60e3, readRunCounters, gatewayStatus, freeProbe, codexModels = inspect === capabilities && (config => probeModels('codex', config.executors.codex?.bin, dir)), codeBins = null, codeCliCaps = null, codeSpawn, codeExecFileSync, codeKillTree, codeAcpRetryDelay, codeAcpTimeout, codeAcpMaxTimeout, codeGitBin, agyUpdateRun = runJob === executeJob ? require('./node-executor.js').run : null }) {
+// 登记之前先报「正在启动」。控制面回 warming 才说明它认得先登记、后核对；旧控制面不认就照旧。
+function announcer(post, node, { every = 10000, limit = 180000, now = Date.now, timers = globalThis } = {}) {
+  const began = now();
+  const beat = () => Promise.resolve().then(() => post('starting', { v: 1, node })).then(r => r?.warming === true, () => false);
+  const stop = () => timers.clearInterval(timer);
+  const timer = timers.setInterval(() => { if (now() - began >= limit) stop(); else void beat(); }, every);
+  return { supported: beat(), stop };
+}
+function agent({ announce, dir, token, publicKey, post = transport(token), inspect = capabilities, inspectQuick = inspect === capabilities ? quickCheck : null, loginRevision = loginStamp, owner = require('os').homedir(), powerStatus = platform.windows && platform.powerStatus, disk = diskSpace, cleanIdle = sweepIdle, selfCheck = startupChecks, inspectIsolation = examine, inspectBox = linuxBox.probe, hostPlatform = process.platform, gatewayService, leaseFactory, gatewaySync, planTransport = planConnection, runJob = executeJob, loginDevice = require('./node-executor.js').deviceLogin, power = hostPlatform === 'win32' && platform.windows && runJob === executeJob && platform.jobPower, verifyProject = require('./node-work.js').verifyProject, privateText = () => false, registrationCurrent = () => true, now = Date.now, modelRefreshMs = 10 * 60e3, readRunCounters, gatewayStatus, freeProbe, codexModels = inspect === capabilities && (config => probeModels('codex', config.executors.codex?.bin, dir)), codeBins = null, codeCliCaps = null, codeSpawn, codeExecFileSync, codeKillTree, codeAcpRetryDelay, codeAcpTimeout, codeAcpMaxTimeout, codeGitBin, agyUpdateRun = runJob === executeJob ? require('./node-executor.js').run : null }) {
   const checksRunning = new Map();
   const toolsChecksPending = new Map();
   let toolsCheckChain = Promise.resolve();
@@ -444,8 +488,11 @@ function agent({ dir, token, publicKey, post = transport(token), inspect = capab
     state.checks[s.executor].loggedIn = reportedLogin(s.executor);
     hello = false; authGeneration++; save();
   }
+  let slowest = '';
   async function inspectPublic(config, profile) {
     const checks = await inspect(config, dir, profile);
+    const last = Object.entries(checks).filter(([, c]) => c?.ms >= 0).sort((a, b) => b[1].ms - a[1].ms)[0];
+    slowest = last ? `，最慢的是 ${last[0]}（${Math.round(last[1].ms / 1000)} 秒）` : '';
     return Object.fromEntries(configFile.ids.filter(id => checks[id]).map(id => {
       const { installed, loggedIn, version, models, modelCaps, accounts, builtin } = checks[id];
       const list = Array.isArray(models) && models.filter(m => protection.safeModel(m) && !sensitive(m));
@@ -556,9 +603,50 @@ function agent({ dir, token, publicKey, post = transport(token), inspect = capab
       if (!cfg.enabled) stop();
     }
   }
+  // 刚启动时先登记，安装和登录逐家现查，查完一家放行一家；模型清单和 Code 能力先用上次的，后台更新。
+  // unverified 里的还没现查完，控制面先不派它们的单。
+  let verified = false, verifying = null, quick = null, warmFor = null, unverified = new Set(), checkRev = 0;
+  const recheckHello = () => { checkRev++; hello = false; };
+  async function canWarm() {
+    if (!announce || verified || hostPlatform !== 'win32' || cfg.isolation !== 'off' || verifying && warmFor !== cfg) return false;
+    return Object.values(state.checks || {}).some(c => c.installed) && await announce.supported;
+  }
+  async function checkLogin(config, id) {
+    const found = await inspectQuick(config, dir, id), before = state.checks[id];
+    // 上次没检测到的没有模型清单可用，等完整检测
+    if (!found || closing || cfg !== config || found.installed && !before?.installed) return;
+    const { caps, models, modelCaps, builtin } = before || {}, version = proto.cliVersion(found.version);
+    state.checks[id] = { ...(found.installed && { ...(caps && { caps }), ...(models && { models }), ...(modelCaps && { modelCaps }), ...(builtin && { builtin }) }),
+      installed: !!found.installed, loggedIn: !!found.loggedIn, ...(version && { version }) };
+    if (blocked(id).length) state.checks[id].loggedIn = remaining(id).length > 0;
+    unverified.delete(id); recheckHello(); save();
+  }
+  function startVerify() {
+    const config = warmFor = cfg, began = Date.now();
+    unverified = new Set(configFile.ids);
+    quick = Promise.all(inspectQuick ? configFile.ids.map(id => checkLogin(config, id).catch(() => {})) : []).then(() => {
+      if (!unverified.size) log(`安装和登录查完，用了 ${((Date.now() - began) / 1000).toFixed(1)} 秒，可以接单`);
+    });
+    verifying = verify();
+  }
+  async function probeCodeCaps() {
+    let caps = null;
+    try { caps = await codeSessions.probeCaps(); } catch { /* 探测 Code 能力失败不影响节点登记 */ }
+    state.codeCaps = caps;
+    return caps;
+  }
+  async function verify() {
+    try {
+      await quick;
+      await checkExecutors();
+      unverified.clear(); recheckHello();
+      await probeCodeCaps();
+    } catch { verified = true; if (!closing) log('后台检测没完成，改为检测完再登记'); }
+    finally { verifying = null; recheckHello(); }
+  }
   async function checkExecutors() {
     while (!closing && checked !== cfg) {
-      const snapshot = cfg;
+      const snapshot = cfg, began = Date.now();
       if (hostPlatform === 'win32' && snapshot.isolation === 'account' && state.isolation) {
         delete state.isolation;
         save();
@@ -577,6 +665,9 @@ function agent({ dir, token, publicKey, post = transport(token), inspect = capab
         for (const id of Object.keys(state.authBlocks)) if (blocked(id).length && checks[id])
           checks[id].loggedIn = remaining(id).length > 0;
         checked = snapshot;
+        if (announce && !verified) log(`AI 工具检测完，用了 ${Math.round((Date.now() - began) / 1000)} 秒${slowest}`);
+        verified = true;
+        save();
         if (hostPlatform === 'win32') {
           state.isolation = { pid: process.pid, revision: stamp, health };
           save();
@@ -845,6 +936,11 @@ function agent({ dir, token, publicKey, post = transport(token), inspect = capab
       }
     })().finally(() => { mapping = null; });
   }
+  function markOnline() {
+    state.lastSeen = Date.now();
+    if (state.online) return;
+    state.online = true; log('已连上控制面');
+  }
   async function pollOnce(refreshDemand = false) {
     readConfig();
     if (closing) return;
@@ -888,8 +984,14 @@ function agent({ dir, token, publicKey, post = transport(token), inspect = capab
     }
     // 补报排队数仍属同一次领单，沿用这次登记。收到单后依旧按最新本机设置复核。
     if (!hello && !refreshDemand) {
-      await checkExecutors();
+      const warming = await canWarm();
+      if (warming) {
+        if (!verifying) startVerify();
+        // 多数一秒内就能全查完，一次登记到位；慢的不等
+        await Promise.race([quick, sleep(1000)]);
+      } else { await verifying; await checkExecutors(); }
       if (closing) return;
+      const rev = checkRev, pendingTools = warming ? [...unverified] : [];
       const advertised = cfg, generation = authGeneration;
       const hasRoutes = Object.keys(groups || {}).length > 0;
       const executors = configFile.ids.filter(id => {
@@ -903,15 +1005,17 @@ function agent({ dir, token, publicKey, post = transport(token), inspect = capab
       const versions = Object.fromEntries(configFile.ids.filter(id => state.checks[id]?.version).map(id => [id, state.checks[id].version]));
       let communityPlugins = {};
       try { communityPlugins = require('../remote/tools.js').communityPluginsByTool(owner); } catch { communityPlugins = {}; /* 工具配置读不了不影响登记 */ }
-      let codeCaps = null;
-      try { codeCaps = await codeSessions.probeCaps(); } catch { codeCaps = null; /* 探测 Code 能力失败不影响节点登记 */ }
-      const welcome = await post('hello', { v: 1, node: cfg.name, version: process.version, ...(unattended() && cfg.tags?.length && { tags: cfg.tags.filter(tag => !sensitive(tag)) }), ...(Object.keys(versions).length && { executorVersions: versions }), ...(unattended() && configFile.ids.some(id => capsOf(id).deviceLogin && state.checks[id]?.installed) && { deviceLogin: true }), ...(storage && { disk: storage }), ...(state.codeVersion && { codeVersion: state.codeVersion }), ...(unattended() && { canUpdate: true, browserLogin: true }), ...(Array.isArray(state.issues) && { issues: state.issues }), platform: hostPlatform, concurrency: configFile.capOf(cfg),
+      const codeCaps = warming ? state.codeCaps : await probeCodeCaps();
+      const welcome = await post('hello', { v: 1, node: cfg.name, version: process.version, ...(pendingTools.length && { warming: pendingTools }), ...(unattended() && cfg.tags?.length && { tags: cfg.tags.filter(tag => !sensitive(tag)) }), ...(Object.keys(versions).length && { executorVersions: versions }), ...(unattended() && configFile.ids.some(id => capsOf(id).deviceLogin && state.checks[id]?.installed) && { deviceLogin: true }), ...(storage && { disk: storage }), ...(state.codeVersion && { codeVersion: state.codeVersion }), ...(unattended() && { canUpdate: true, browserLogin: true }), ...(Array.isArray(state.issues) && { issues: state.issues }), platform: hostPlatform, concurrency: configFile.capOf(cfg),
         ...(groups && { gateway: groups }), verifyChecks: true, handoff: true, boardTurns: true, accountSlots: true, lockCheck: true, revertCheck: true, viewCheck: true, fileCheck: true, fileEdit: true, fileList: true, toolsCheck: true, toolsQuarantine:true, ...(hostPlatform === 'linux' && isolated() && unattended() && {toolsProbe:true}), ...(Object.keys(communityPlugins).length && { communityPlugins }), protection: true, redoPrompt: true, errorSummary: true, codeSession: true, codeImages: true, codeSnapshot: true, codeWriteGate: true, codeTerminal: true, jobRevertFile: true, outputDrop: true, chainInputs: true, recipes: true, shotRepair: true, ...(codeCaps && { codeCaps }), requiresApproval: !unattended(), ...(isolated() && { sandboxed: hostPlatform === 'linux' ? 'bwrap' : 'account' }), executors: boxBroken() ? [] : executors, projects }, abort.signal);
       advertisedRules = rulesStamp; advertisedModels = modelsStamp(state.checks); modelsAt = now(); leaseMs = welcome.leaseMs;
       controlErrorSummary = welcome.errorSummary === true; controlFreeHealth = welcome.freeHealth === true;
       controlShotRepair = welcome.shotRepair === true;
       controlAct = welcome.actEvents === true; // 旧控制面不认 act 事件（整批 400、这一单会被丢掉）：它没说认就不发
-      hello = cfg === advertised && generation === authGeneration;
+      // 登记途中又查完了几家：这次报的还是旧结果，马上重报
+      hello = cfg === advertised && generation === authGeneration && rev === checkRev;
+      announce?.stop();
+      markOnline();
       if (!hello) return;
     }
     const ocCheck = state.checks?.opencode;
@@ -999,9 +1103,9 @@ function agent({ dir, token, publicKey, post = transport(token), inspect = capab
     // poll 最多等待 25 秒，在这期间本机窗口可能撤下项目、切换执行者或关闭节点。
     readConfig();
     if (closing) return;
-    if (!hello) await checkExecutors();
+    if (!hello && !verifying) await checkExecutors();
     if (closing) return;
-    state.lastSeen = Date.now(); if (!state.online) log('已连上控制面'); state.online = true;
+    markOnline();
     for (const c of missingStops) {
       await post('result', failure({ id: c.id, attempt: c.attempt }, '已取消', 'cancelled'), abort.signal);
     }
@@ -1164,7 +1268,8 @@ function agent({ dir, token, publicKey, post = transport(token), inspect = capab
   }
   // 命令行程序由节点空闲时代为更新（见 cli-update.js、agy-update.js）。
   const cliUpdate = agyUpdateRun && require('./cli-update.js').keepers({ dir, run: agyUpdateRun, log, signal: abort.signal,
-    idle: () => !executing().length && !checksRunning.size && !codeSessions.hasActive(),
+    // 反重力有备用进程在，程序文件换不了：等它闲置收回再更新
+    idle: () => !executing().length && !checksRunning.size && !codeSessions.hasActive() && !codeSessions.hasStandby(),
     of: id => ({
       bin: () => (cfg?.enabled && cfg.executors?.[id]?.bin) || '',
       env: () => {
@@ -1193,7 +1298,7 @@ function agent({ dir, token, publicKey, post = transport(token), inspect = capab
       }
     } finally {
       clearInterval(sampling); clearInterval(timer); clearInterval(codeFlushTimer); clearInterval(cliTimer); stop();
-      await Promise.allSettled([...active.values(), ...checksRunning.values()].map(j => j.task).concat(codeSessions.tasks()));
+      await Promise.allSettled([...active.values(), ...checksRunning.values()].map(j => j.task).concat(codeSessions.tasks(), verifying || []));
       gateway.stop(); delete state.gateway; delete state.gatewayPid;
       state.online = false; state.running = []; save();
     }
@@ -1202,15 +1307,19 @@ function agent({ dir, token, publicKey, post = transport(token), inspect = capab
 }
 async function main(dir, port) {
   const release = lock(dir); if (!release) return;
+  let announce;
   try {
-    if (!configFile.read(dir).enabled) return;
+    const config = configFile.read(dir);
+    if (!config.enabled) return;
     const tokenFile = path.join(dir, 'node.token'), registration = fs.statSync(tokenFile);
     const token = readSecret(dir, 'node.token', false);
+    const post = transport(token, port);
+    announce = announcer(post, config.name);
     // Linux 执行节点由窗口远程登记，本机没有窗口签名钥匙：只能当沙箱节点直接接单，要签名的单一律拒。
     const signer = process.platform === 'win32' || fs.existsSync(path.join(dir, 'window-signing.key')) ? windowSigner(dir, false)
       : { publicKey: null, privateText: () => false };
     await sweep(dir);
-    const worker = agent({ dir, token, publicKey: signer.publicKey, privateText: signer.privateText, post: transport(token, port),
+    const worker = agent({ dir, token, publicKey: signer.publicKey, privateText: signer.privateText, post, announce,
       registrationCurrent() {
         const current = fs.statSync(tokenFile, { throwIfNoEntry: false });
         return current?.ino === registration.ino && current.mtimeMs === registration.mtimeMs;
@@ -1221,7 +1330,7 @@ async function main(dir, port) {
       if (!process.connected) worker.stop();
     }
     await worker.loop();
-  } finally { release(); }
+  } finally { announce?.stop(); release(); }
 }
 if (require.main === module) main(process.argv[2], Number(process.argv[3]) || 17690).catch(() => { process.exitCode = 1; });
-module.exports = { fileCheck, fileEdit, listCheck, sleepSample, recentLogs, intake, startupChecks, agent, lock, alive, pidOf, nextDelay, transport, capabilities, loginStamp };
+module.exports = { fileCheck, fileEdit, listCheck, sleepSample, recentLogs, intake, startupChecks, agent, announcer, lock, alive, pidOf, holder, nextDelay, transport, capabilities, loginStamp };

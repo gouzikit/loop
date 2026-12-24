@@ -994,7 +994,7 @@ const LPUX = (() => {
     const rows = [{ id: 'local', name: '本机', sub: '这台电脑', on: true }];
     const others = list.filter((n) => n.name !== 'local-pc')
       .sort((a, b) => (Boolean(b.online) - Boolean(a.online)) || String(a.name).localeCompare(String(b.name)));
-    for (const n of others) rows.push({ id: 'node:' + n.name, name: n.name, sub: (n.platform === 'linux' ? 'Linux 节点' : n.platform === 'win32' ? 'Windows 节点' : '节点') + (n.online ? '' : ' · 离线'), on: Boolean(n.online) });
+    for (const n of others) rows.push({ id: 'node:' + n.name, name: n.name, sub: (n.platform === 'linux' ? 'Linux 节点' : n.platform === 'win32' ? 'Windows 节点' : '节点') + (n.online ? '' : n.starting ? ' · 正在连接' : ' · 离线'), on: Boolean(n.online), ...(n.starting && { starting: true }) });
     if (cloud && !others.some((n) => n.platform === 'linux')) rows.push({ id: 'vps-missing', name: 'VPS', sub: '还没接成节点', on: false, hint: true });
     return rows;
   }

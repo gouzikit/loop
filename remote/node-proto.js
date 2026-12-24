@@ -270,6 +270,7 @@ function checkHello(x) {
   }
   if (x.codeVersion !== undefined) need(typeof x.codeVersion === 'string' && /^[0-9a-f]{64}$/.test(x.codeVersion), 'codeVersion');
   checkIssues(x.issues);
+  if (x.warming !== undefined) { arr(x.warming, 'warming', 16); x.warming.forEach(v => id(v, 'warming')); }
   if (x.protection !== undefined) bool(x.protection, 'protection');
   if (x.handoff !== undefined) bool(x.handoff, 'handoff');
   if (x.boardTurns !== undefined) bool(x.boardTurns, 'boardTurns');

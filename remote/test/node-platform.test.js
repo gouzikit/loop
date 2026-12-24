@@ -7,7 +7,7 @@ const path = require('path');
 const cp = require('child_process');
 const platform = require('../platform/index.js');
 const cfg = require('../../local/node-config.js');
-const { lock, alive, pidOf, nextDelay } = require('../../local/node-agent.js');
+const { lock, alive, pidOf, holder, nextDelay } = require('../../local/node-agent.js');
 const { controller } = require('../../local/node-console.js');
 const { run } = require('../../local/node-executor.js');
 const { fixture, write } = require('./helpers/home-node.js');
@@ -88,6 +88,35 @@ test('单实例回收旧锁；清掉 PSModulePath、隧道变量和令牌；断�
   try { for (const k of vars) process.env[k]='sensitive'; const env = cfg.cleanEnv(); for (const k of vars) assert.equal(env[k],undefined); }
   finally { for (const k of vars) if (old[k] === undefined) delete process.env[k]; else process.env[k]=old[k]; }
   assert.deepEqual([1000,2000,4000,8000,16000,30000].map(nextDelay),[2000,4000,8000,16000,30000,30000]);
+});
+const bystander = t => {
+  const p = cp.spawn(process.execPath,['-e','setTimeout(()=>{},120000)'],{stdio:'ignore',windowsHide:true});
+  t.after(()=>p.kill()); return p.pid;
+};
+const age = (dir, ms) => { const at = new Date(Date.now()-ms); fs.utimesSync(path.join(dir,'node.lock'),at,at); };
+test('旧锁的 pid 分给了别的程序：按创建时间认出来并回收；查不到就当仍被占用', t => {
+  const other = bystander(t), later = () => Date.now()+60000, earlier = () => Date.now()-60000;
+  const stale = () => { const a = fixture(t); write(a.dir,'node.lock',JSON.stringify({pid:other})); return a.dir; };
+  const kept = stale(); assert.equal(holder(kept,earlier),other); assert.equal(lock(kept,earlier),null);
+  assert.equal(holder(stale(),()=>null),other);
+  const reused = stale(); assert.equal(holder(reused,later),undefined);
+  const release = lock(reused,later); assert.equal(typeof release,'function'); assert.equal(pidOf(reused),process.pid); release();
+  // 抢锁途中被强杀留下的登记同样会撞上
+  const claim = fixture(t); fs.mkdirSync(path.join(claim.dir,'node-locks')); write(claim.dir,'node.lock','{"pid":2147483647}');
+  fs.writeFileSync(path.join(claim.dir,'node-locks',String(other)),'{}');
+  const got = lock(claim.dir,later); assert.equal(typeof got,'function'); got();
+  let asked = 0; const cached = stale(); for (let i=0;i<3;i++) holder(cached,()=>{asked++; return later();}); assert.equal(asked,1);
+});
+test('真查进程创建时间：旧锁撞上别的程序照样启动节点，强制结束后不留锁', async t => {
+  const other = bystander(t), a = fixture(t), win = process.platform === 'win32';
+  write(a.dir,'node.lock',JSON.stringify({pid:other})); assert.equal(holder(a.dir),other);
+  age(a.dir,3600000); assert.equal(holder(a.dir),win ? undefined : other); // Linux 不查创建时间，按仍被占用算
+  if (!win) fs.rmSync(path.join(a.dir,'node.lock'));
+  platform.privateWrite(path.join(a.dir,'node.token'),'f'.repeat(64)); windowSigner(a.dir);
+  const c = controller(a.dir,()=>17690,async()=>({ok:true})); t.after(()=>c.stop()); c.ensure();
+  let pid; for (let i=0;i<600 && (!(pid=pidOf(a.dir)) || pid===other);i++) await wait(25);
+  assert.ok(pid && pid!==other && alive(pid));
+  c.stop(); assert.equal(pidOf(a.dir),undefined);
 });
 test('控制台启动器退出后节点仍独立存活；停用后释放锁', async t => {
   const a = fixture(t);

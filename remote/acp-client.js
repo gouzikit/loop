@@ -242,7 +242,9 @@ function open({ command, args = [], cwd, env, spawn = cp.spawn, kill = platform.
     return closing;
   }
   return {
-    pid: child.pid, get discarded() { return discarded; },
+    pid: child.pid, get discarded() { return discarded; }, get exited() { return Boolean(exited || closing); },
+    // 备用进程先起好，交给某一轮时才知道会话级更新送去哪
+    onSessionUpdate(fn) { sessionUpdate = fn; },
     get stderr() {
       // 截断可能切掉凭据前缀，残缺的第一行不能原样交付。
       const text = clipped ? tail.toString().replace(/^[^\n]*/, '[已打码]') : tail.toString();
@@ -306,26 +308,30 @@ async function connect(openOpts, {
   signal,
   isStopped,
   onClient,
+  spare, // 备用进程 { client, ready }：先用它，不行就当没有，照常新起
 } = {}) {
   const maxAttempts = Math.max(1, 1 + Math.max(0, Math.floor(Number(retries) || 0)));
   const sessionMode = mode || (sessionId ? 'resume' : 'new');
   const stopped = () => Boolean(signal?.aborted || isStopped?.());
   let lastError;
   for (let attempt = 0; attempt < maxAttempts; attempt++) {
-    if (stopped()) throw Error('ACP 连接已取消');
+    if (stopped()) { await spare?.client.close().catch(() => { /* 用不上了 */ }); throw Error('ACP 连接已取消'); }
     let client = null;
+    const warm = spare; spare = null;
     try {
-      client = open(openOpts);
+      client = warm ? warm.client : open(openOpts);
+      if (warm) client.onSessionUpdate(openOpts.onUpdate);
       onClient?.(client, attempt);
-      const init = await stageTimeout(client.initialize(), initTimeout, 'initialize');
+      const init = await stageTimeout(warm ? warm.ready : client.initialize(), warm ? Math.min(initTimeout, 15e3) : initTimeout, 'initialize');
       if (stopped()) {
         await client.close().catch(() => { /* 已停止时清理旧进程 */ });
         throw Error('ACP 连接已取消');
       }
       let session;
-      if (sessionMode === 'load') session = await stageTimeout(client.loadSession({ ...sessionParams, sessionId }), sessionTimeout, 'session/load');
-      else if (sessionMode === 'resume') session = await stageTimeout(client.resumeSession({ ...sessionParams, sessionId }), sessionTimeout, 'session/resume');
-      else session = await stageTimeout(client.newSession(sessionParams), sessionTimeout, 'session/new');
+      const wait = warm ? Math.min(sessionTimeout, 15e3) : sessionTimeout; // 热的本来 0.1 秒就回，久等不如新起
+      if (sessionMode === 'load') session = await stageTimeout(client.loadSession({ ...sessionParams, sessionId }), wait, 'session/load');
+      else if (sessionMode === 'resume') session = await stageTimeout(client.resumeSession({ ...sessionParams, sessionId }), wait, 'session/resume');
+      else session = await stageTimeout(client.newSession(sessionParams), wait, 'session/new');
       if (stopped()) {
         await client.close().catch(() => { /* 已停止时清理旧进程 */ });
         throw Error('ACP 连接已取消');
@@ -335,6 +341,7 @@ async function connect(openOpts, {
       lastError = err;
       if (client) await client.close().catch(() => { /* 连接失败后尽力杀掉旧进程树 */ });
       if (stopped()) throw err;
+      if (warm) { attempt--; continue; } // 备用进程不行不算一次失败，马上新起
       if (attempt + 1 < maxAttempts) {
         const delay = typeof retryDelay === 'function' ? retryDelay(attempt) : retryDelay;
         await waitRetry(delay, signal);

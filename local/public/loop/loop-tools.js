@@ -30,7 +30,7 @@
 
   // ---- 机器：本机 / 执行机 / VPS（回环个人版只有本机，就不出切换） ----
   function machines() {
-    const L = ((typeof FL === 'object' && FL.nodes) || []).filter((n) => n.name !== 'vps').map((n) => ({ v: n.name, name: n.name === LOCAL ? '本机' : n.name, off: n.online === false }));
+    const L = ((typeof FL === 'object' && FL.nodes) || []).filter((n) => n.name !== 'vps').map((n) => ({ v: n.name, name: n.name === LOCAL ? '本机' : n.name, off: n.online === false, starting: Boolean(n.starting) }));
     return nodeOnly() ? L : [{ v: '', name: 'VPS' }, ...L];
   }
   const changed = '电脑已切换或暂时连不上，请刷新并重新选好电脑再操作。';
@@ -43,11 +43,11 @@
   const isRemote = () => curNode() !== LOCAL;
   // 切换、失联或重新连上都换对象。即使很快切回同名电脑，之前的表和确认框也不能再用。
   function syncMachine() {
-    const node = curNode(), off = machines().find(m => m.v === node)?.off;
-    if (TL.target && TL.target.node === node && TL.target.off === off) return false;
-    TL.target = { node, off }; TL.request++; TL.loading = false; TL.at = 0; TL.data = null; TL.busy = '';
+    const node = curNode(), { off, starting } = machines().find(m => m.v === node) || {};
+    if (TL.target && TL.target.node === node && TL.target.off === off && TL.target.starting === starting) return false;
+    TL.target = { node, off, starting }; TL.request++; TL.loading = false; TL.at = 0; TL.data = null; TL.busy = '';
     TL.err = node === null ? (TL.node ? '找不到原来选的电脑「' + TL.node + '」，请刷新或选择另一台。' : '还没读到电脑列表，请稍后刷新。')
-      : off ? '这台电脑离线了。等它重新连上后点刷新。' : '';
+      : off ? (starting ? '这台电脑正在连接，通常要一分钟左右。连上后点刷新。' : '这台电脑离线了。等它重新连上后点刷新。') : '';
     return true;
   }
   const same = target => Boolean(target && target === TL.target && target.node !== null && !target.off
@@ -280,7 +280,7 @@
     const opt = (v, label, note) => `<label class="lpsc-ck"><input type="radio" name="pn" value="${esc(v)}"${v === cur ? ' checked' : ''}> ${esc(label)}${note ? `<small>${esc(note)}</small>` : ''}</label>`;
     const d = dialog('试跑机器', `${dlgHead('新插件在哪台机器上试跑')}
       <p class="lptl-desc">每天刷新时新发现的插件，要先在一台带沙箱的 Linux 机器上真起一次、能列出工具才上架。选一台你信得过的执行机。</p>
-      <div class="lptl-pn">${L.map((m) => opt(m.v, m.name, m.off ? '现在不在线' : '')).join('')}${opt('', '先不指定', '新发现的插件留着不上架')}</div>
+      <div class="lptl-pn">${L.map((m) => opt(m.v, m.name, m.off ? (m.starting ? '正在连接' : '现在不在线') : '')).join('')}${opt('', '先不指定', '新发现的插件留着不上架')}</div>
       ${L.length ? '' : '<p class="lptl-note">还没有登记执行机。</p>'}
       <p class="lpsc-ferr" role="alert" hidden></p>
       <div class="lpsc-ff"><button type="button" class="lpsc-soft" data-f="close">取消</button><button type="submit" class="lpsc-new">保存</button></div>`);
@@ -471,7 +471,7 @@
     if (!TL.data && !TL.loading && !TL.err) load();
     if (!TL.cat && !TL.catLoading) loadCat();
     const M = machines(), cur = curNode(); TL.machines = JSON.stringify(M);
-    const mach = M.length > 1 || cur === null && M.length ? `<div class="lptl-mach" role="radiogroup" aria-label="看哪台机器">${M.map((m) => `<button type="button" role="radio" aria-checked="${m.v === cur}" data-tl="node" data-v="${esc(m.v)}"${m.off ? ' title="这台机器现在不在线"' : ''}>${esc(m.name)}${m.off ? '（离线）' : ''}</button>`).join('')}</div>` : '';
+    const mach = M.length > 1 || cur === null && M.length ? `<div class="lptl-mach" role="radiogroup" aria-label="看哪台机器">${M.map((m) => `<button type="button" role="radio" aria-checked="${m.v === cur}" data-tl="node" data-v="${esc(m.v)}"${m.off ? ` title="${m.starting ? '这台机器正在连接' : '这台机器现在不在线'}"` : ''}>${esc(m.name)}${m.off ? (m.starting ? '（正在连接）' : '（离线）') : ''}</button>`).join('')}</div>` : '';
     const html = `<div class="lpsc lptl"><div class="lpsc-top lptl-top"><h1>技能与工具</h1><span class="lp-grow"></span>${mach}
         <button type="button" class="lp-ib" data-tl="refresh" aria-label="刷新" title="重新读一遍配置">${I.refresh}</button></div>
       ${TL.err ? `<p class="lpsc-err" role="status">${esc(TL.err)} <button type="button" class="lpsc-link" data-tl="refresh">重新读取</button></p>` : ''}

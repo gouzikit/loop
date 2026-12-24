@@ -283,7 +283,7 @@ function renderNodes() {
   const select = $('#fl-target'), before = select.value;
   flSetHtml($('#fl-nodes'), FL.nodes.map(n => {
     const projects = n.projects.map(p => esc(p.label || p.id) + ' (' + esc(p.path) + ')').join('、');
-    return `<p><span class="badge ${n.online ? 'ok' : 'off'}">● ${n.online ? '在线' : '离线'}</span>${n.oftenOffline ? ` <span class="badge off" title="${esc(flPresenceTip(n))}">常离线</span>` : ''}
+    return `<p><span class="badge ${n.online ? 'ok' : n.starting ? 'warn' : 'off'}">● ${n.online ? '在线' : n.starting ? '正在连接' : '离线'}</span>${n.oftenOffline ? ` <span class="badge off" title="${esc(flPresenceTip(n))}">常离线</span>` : ''}
       <b>${esc(n.name)}</b> · ${esc(n.platform)} ${esc(n.version)} ${n.codeVersion ? '· 代码 ' + esc(n.codeVersion.slice(0, 10)) : ''}${n.codeMismatch ? ' <strong class="badge bad">代码版本与控制面不同</strong>' : ''} · 心跳 ${flAgo(n.lastSeen) || '尚无'}
       · ${n.running} 运行 / ${n.queued} 排队 / 并发 ${n.concurrency} · ${n.requiresApproval ? '每单人批准' : '直接接单'}
       ${Object.entries(n.executorVersions || {}).map(([id,v]) => esc(id + ' ' + v)).join(' · ')}
@@ -1697,10 +1697,19 @@ function fcAllowBar(code, file) {
   const other = ['deny', 'ask'].some((k) => Array.isArray(p[k]) && p[k].length);
   return `<div class="fc-allow" data-allow="${esc(JSON.stringify({ rules, file, other }))}"><button class="btn sm primary" data-fc-allow="all">一键加入白名单</button><button class="btn sm" data-fc-allow="pick">挑选加入…</button><span class="small muted">${rules.length} 条规则</span></div>`;
 }
-// 够用的 Markdown：代码块、行内代码、粗体、列表、标题
-function fcMd(src, { allow = false } = {}) {
+// 行内代码（原样放过）、![说明](地址)、[文字](地址)。地址带空格或一层括号也认，<地址> 也认
+const FC_REF_RE = /(`[^`]+`)|(!?)\[([^\[\]]*)\]\((?:<([^<>]+)>|([^()]+(?:\([^()]*\)[^()]*)*))\)/g;
+// 够用的 Markdown：代码块、行内代码、粗体、列表、标题。ref 给了才认图片和链接，它返回空就照原文显示
+function fcMd(src, { allow = false, ref } = {}) {
   const out = []; let list = null, code = null, near = '';
-  const inl = (s) => esc(s).replace(/`([^`]+)`/g, '<code>$1</code>').replace(/\*\*([^*]+)\*\*/g, '<b>$1</b>');
+  const plain = (s) => esc(s).replace(/`([^`]+)`/g, '<code>$1</code>').replace(/\*\*([^*]+)\*\*/g, '<b>$1</b>');
+  const inl = !ref ? plain : (s) => {
+    const kept = []; // 先换成占位，免得地址里的字符被当成格式
+    return plain(s.replace(/\x01/g, '').replace(FC_REF_RE, (all, tick, bang, text, a, b) => {
+      const h = !tick && ref({ image: Boolean(bang), text, html: plain(text), to: (a || b.replace(/\s+"[^"]*"\s*$/, '')).trim() });
+      return h ? '\x01' + (kept.push(h) - 1) + '\x01' : all;
+    })).replace(/\x01(\d+)\x01/g, (_, i) => kept[i]);
+  };
   const close = () => { if (list) { out.push(`</${list}>`); list = null; } };
   for (const line of String(src).split('\n')) {
     if (code !== null) { if (/^```/.test(line)) { out.push(`<pre>${esc(code.join('\n'))}</pre>` + (allow ? fcAllowBar(code.join('\n'), near) : '')); code = null; } else code.push(line); continue; }

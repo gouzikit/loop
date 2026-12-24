@@ -896,7 +896,7 @@
         <div class="lps-field lps-row">${c.enabled ? '' : '<button class="btn primary sm" data-lps="node-enable">让这台电脑干活</button>'}
           <button class="btn sm ghost" data-lps="node-more" title="执行者程序路径、验收命令、执行者隔离、远程执行节点">更多节点设置</button></div>
         <p class="lps-note" role="status">${esc(P.note)}</p></div>`;
-    const nodeLab = !st || st.failed ? '' : `<p class="lps-st"><span class="lp-pill ${c.enabled ? (st.online ? 'pos' : 'warn') : ''}">${c.enabled ? (st.online ? '在线' : '离线') : '没启用'}</span>
+    const nodeLab = !st || st.failed ? '' : `<p class="lps-st"><span class="lp-pill ${c.enabled ? (st.online ? 'pos' : 'warn') : ''}">${c.enabled ? (st.online ? '在线' : st.starting ? '正在连接' : '离线') : '没启用'}</span>
       <span class="mono">${esc(c.name === 'local-pc' ? '这台电脑' : c.name)}</span>${st.today != null ? ` · 今天跑完 ${esc(st.today)} 单` : ''}${st.running?.length ? ` · 在跑 ${st.running.length} 单` : ''}</p>`;
     const pick = !picking() ? '<div class="lps-panel"><p class="lpa-note">这个版本不查额度，也不自动挑号：派单时自己选账号。</p></div>'
       : `<div class="lps-panel"><div class="lps-sw"><div><b>按额度自动挑号</b><p>派单没指定账号时，挑 5 小时窗口剩得多的号；额度快用完的排到后面，都不够就排队等重置。指定了账号的单不换号。关掉的那家固定用它的当前号。</p></div></div>

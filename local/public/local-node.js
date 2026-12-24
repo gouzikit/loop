@@ -137,7 +137,7 @@ function nodeSettings(st) {
   const c = st.config, box = nodePanel; box.hidden = false;
   const forwarding = st.profileLogin ? '按量 API 转发' : '本机网关';
   const forwardError = st.profileLogin ? '转发没能启动，请到「设置 → 按量 API」查看' : 'gateway.json 读不了或子进程起不来，看节点日志';
-  box.innerHTML = `${nodeIssues(st.issues)}<p>${st.online ? '在线' : '离线'} · 最近连接 ${st.lastSeen ? esc(fmtTime(st.lastSeen)) : '尚未连接'}
+  box.innerHTML = `${nodeIssues(st.issues)}<p>${st.online ? '在线' : st.starting ? '正在连接，通常要一分钟左右' : '离线'} · 最近连接 ${st.lastSeen ? esc(fmtTime(st.lastSeen)) : '尚未连接'}
     · 今天已跑 ${esc(st.today)} 单 · 运行中 ${st.running.map(r => esc(r.id)).join('、') || '无'} ${nodeButton('open','刷新')}</p>
     <p>${forwarding}：${!st.gateway || st.gateway.state === 'unconfigured' ? '没配置（OpenCode 单直连）' : st.gateway.state === 'running' ? '<span class="badge ok">运行中</span> 端口 ' + esc(st.gateway.port) : '<span class="badge bad">出错</span>（' + forwardError + '）'}</p>
     ${st.direct && !st.isolation ? '<p class="notice warn">这台电脑没有沙箱，AI 能读写本机文件。请核对后再允许开跑。已选「以后不用再问」的文件夹，普通任务会直接开始。外部来源的单不会开跑。</p>' : st.platform === 'win32' ? `<p id="node-isolation-risk" class="notice warn">${st.isolation?.sandboxed ? accountNodeRisk : st.profileLogin ? loopNodeRisk : windowsNodeRisk}</p>

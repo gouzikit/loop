@@ -9,10 +9,10 @@ const { readJson, writeJson } = require('../remote/jsonfile.js');
 const settings = require('./node-config.js');
 const slotProxy = require('./slot-proxy.js');
 const { probe, executorEnv } = require('./node-executor.js');
-const { alive, pidOf } = require('./node-agent.js');
+const { pidOf, holder } = require('./node-agent.js');
 const { PS_EXE } = require('./win-ps.js');
 
-function gatewayState(dir, st = readJson(path.join(dir, 'node-status.json'), {}), pid = pidOf(dir), running = alive(pid)) {
+function gatewayState(dir, st = readJson(path.join(dir, 'node-status.json'), {}), pid = holder(dir), running = Boolean(pid)) {
   const configured = fs.existsSync(path.join(platform.nodeGatewayDir(dir), 'gateway.json'));
   return !configured ? { state: 'unconfigured' } : running && st.gatewayPid === pid && st.gateway?.state === 'running' &&
     Number.isInteger(st.gateway.port) && st.gateway.port > 0 && st.gateway.port <= 65535 ?
@@ -144,7 +144,7 @@ function hardenSlots(executor, slots) {
 function controller(dir, getPort, signedPost, direct, { schedule = platform.windows && platform.scheduleLogon, ssh = require('../remote/platform/worker-ssh.js'), transfer = ssh.transfer, wait = require('timers/promises').setTimeout, opencodeTool = {} } = {}) {
   const file = path.join(dir, 'node.json'), secret = path.join(dir, 'node.token');
   const runner = (!direct || direct.loop) && process.platform === 'win32' && require('./win-box/maintenance.js').maintenance(dir, () => settings.read(dir));
-  let child, updating = false;
+  let child, spawnedAt = 0, updating = false;
   // 本机登记只在窗口服务启动时走文件系统，不向 HTTP 交付节点令牌。
   function bootstrap(caller, signer) {
     if (!direct || require('./caller-auth.js').readToken(direct.callerDir) !== caller) throw Error('需要本机调用令牌');
@@ -174,23 +174,31 @@ function controller(dir, getPort, signedPost, direct, { schedule = platform.wind
     if (!fs.existsSync(file)) settings.save(dir, { ...settings.defaults(), name, enabled: true });
   }
   function stop() {
-    if (child?.pid) platform.killTree(child.pid);
+    const pid = child?.pid;
+    if (!pid) return;
+    platform.killTree(pid);
+    // 强制结束的节点来不及自己删锁。留着的话，这个 pid 以后分给别的程序，节点就起不来。
+    try { if (pidOf(dir) === pid) fs.rmSync(path.join(dir, 'node.lock'), { force: true }); } catch { /* 下次启动按创建时间识别 */ }
   }
   function ensure() {
-    if (!fs.existsSync(secret) || child || alive(pidOf(dir)) || !settings.read(dir).enabled) return;
+    if (!fs.existsSync(secret) || child || !settings.read(dir).enabled || holder(dir)) return;
     child = spawn(process.execPath, [path.join(__dirname, 'node-agent.js'), dir, String(getPort())],
       { detached: true, windowsHide: true, stdio: direct ? ['ignore', 'ignore', 'ignore', 'ipc'] : 'ignore', env: { ...settings.cleanEnv(), ...(direct?.loop && { VPSC_EDITION: 'loop' }) } });
+    spawnedAt = Date.now();
     child.once('exit', () => { child = null; });
     child.once('error', () => { child = null; }); child.unref();
   }
   function status() {
     const config = settings.read(dir), st = readJson(path.join(dir, 'node-status.json'), {});
-    const pid = pidOf(dir), running = alive(pid);
+    const pid = holder(dir), running = Boolean(pid);
     const gateway = gatewayState(dir, st, pid, running);
+    const online = config.enabled && Boolean(st.online) && running && Date.now() - st.lastSeen < 90000;
+    const since = running ? fs.statSync(path.join(dir, 'node.lock'), { throwIfNoEntry: false })?.mtimeMs : child && spawnedAt;
+    const starting = config.enabled && !online && Date.now() - (since || 0) < 180000;
     const { slots, validEffective } = require('../remote/run-slots.js');
     const effective = validEffective(st.effective) ? st.effective :
       { ...slots({ cap: settings.capOf(config), auto: config.autoConcurrency, running: 0, queued: 0 }), memFree: null, cpu: null };
-    return { config: settings.publicConfig(config), effective, autoCap: settings.autoCap(), maxRun: settings.MAX_RUN, gateway, ...(direct && { direct: true }), ...(ocOn() && { opencodeDl: ocDl().view() }), ...(direct?.loop && { profileLogin: true }), ...(runner && { isolation: runner.status(config, st.isolation, running ? pid : null) }), platform: process.platform, registered: fs.existsSync(secret), online: config.enabled && Boolean(st.online) && running && Date.now() - st.lastSeen < 90000,
+    return { config: settings.publicConfig(config), effective, autoCap: settings.autoCap(), maxRun: settings.MAX_RUN, gateway, ...(direct && { direct: true }), ...(ocOn() && { opencodeDl: ocDl().view() }), ...(direct?.loop && { profileLogin: true }), ...(runner && { isolation: runner.status(config, st.isolation, running ? pid : null) }), platform: process.platform, registered: fs.existsSync(secret), online, ...(starting && { starting: true }),
       disk: st.disk, issues: st.issues || [], checks: st.checks || {}, logs: (st.logs || []).slice(-50), running: st.running || [], lastSeen: st.lastSeen || 0,
       today: st.day === new Date().toLocaleDateString() ? st.today : 0 };
   }

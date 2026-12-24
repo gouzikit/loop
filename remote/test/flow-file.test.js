@@ -123,11 +123,11 @@ test('C9 图片魔数、扩展名、SVG、二进制及两种大小上限', async
     assert.equal(r.text,kind === 'text' ? b.toString() : undefined);
     assert.equal(r.sha256,sum(b)); assert.equal(r.size,b.length);
   }
-  for (const [name,size] of [['a.md',1<<20],['a.png',5<<20]]) {
+  for (const [name,size] of [['a.md',1<<20],['a.png',20<<20]]) {
     const b = Buffer.alloc(size,65); if (name.endsWith('png')) png.copy(b);
     const file = path.join(a.wt,name); fs.writeFileSync(file,b); a.j.files = [{path:name}];
     assert.equal((await ok(a.req(name))).size,size);
-    fs.appendFileSync(file,'x'); assert.deepEqual(await a.req(name),[413,{error:'文件太大，不预览'}]);
+    fs.appendFileSync(file,'x'); assert.deepEqual(await a.req(name),[413,{error:name === 'a.md' ? '文件太大，不预览' : '图片超过 20 MB，请到文件夹里打开'}]);
   }
 });
 test('C9 patch 用封存的临时基线还原新建、修改、中文改名及二进制，删除 404，失败整块 409', async t => {

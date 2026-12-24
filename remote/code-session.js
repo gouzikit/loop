@@ -476,6 +476,7 @@ module.exports = function codeSession({
     acpRetryDelay,
     acpTimeout,
     acpMaxTimeout,
+    acpStandby: platformName === 'win32' && spawn === childProcess.spawn, // 测试换了 spawn 的不备
     now,
     // 回环每次启动首个 caps 要等两家慢探测约 5 秒：结果落盘，下次先用盘上的再后台刷新
     probeCacheFile: CONF_DIR ? path.join(CONF_DIR, 'flow', 'exec-probe-cache.json') : '',
@@ -6734,7 +6735,7 @@ module.exports = function codeSession({
             ...nodeWhere(s),
             path: q.get('path') || '',
             ...(q.get('since') && { since: q.get('since') }),
-          });
+          }, 60000);
           return [200, fileRes];
         }
         const fileRes = await codeView.readSessionFile(s.cwd, q.get('path') || '', { since: q.get('since') || undefined, platformName });

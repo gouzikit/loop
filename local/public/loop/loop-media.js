@@ -63,14 +63,15 @@
   }
   function gallery(project, items, before = []) {
     if (!items.length) return '';
-    return `<div class="lp-media-grid" data-originals="${esc(JSON.stringify(before))}">${items.map(({ path, size, job }, i) => {
-      const type = kind(path), label = { image: '查看图片', video: '播放视频', audio: '播放声音' }[type];
-      const cmp = type === 'video' && before.length ? ' · 前后对比' : '';
-      const bytes = Number.isFinite(size) ? LPUX.byteText(size) : '';
-      return `<button type="button" class="lp-media-card" data-lpm="view" data-project="${esc(project)}" data-path="${esc(path)}" data-index="${i}" data-job="${esc(job || '')}" title="${esc(path)}" aria-label="${label} ${esc(path)}${cmp}">
+    return `<div class="lp-media-grid" data-originals="${esc(JSON.stringify(before))}">${items.map((f, i) => card(project, f, i, before.length)).join('')}</div>`;
+  }
+  function card(project, { path, size, job, title }, i = 0, compare = 0) {
+    const type = kind(path), label = { image: '查看图片', video: '播放视频', audio: '播放声音' }[type];
+    const cmp = type === 'video' && compare ? ' · 前后对比' : '';
+    const bytes = Number.isFinite(size) ? LPUX.byteText(size) : '';
+    return `<button type="button" class="lp-media-card" data-lpm="view" data-project="${esc(project)}" data-path="${esc(path)}" data-index="${i}" data-job="${esc(job || '')}" title="${esc(path)}" aria-label="${label} ${esc(path)}${cmp}">
         <span class="lp-media-thumb">${type === 'audio' ? '♫' : '<img alt="" hidden>'}${type === 'video' ? '<i aria-hidden="true">▶</i>' : ''}</span>
-        <span class="lp-media-name">${esc(name(path))}</span><small>${label}${cmp}${bytes ? ' · ' + esc(bytes) : ''}</small></button>`;
-    }).join('')}</div>`;
+        <span class="lp-media-name">${esc(title || name(path))}</span><small>${label}${cmp}${bytes ? ' · ' + esc(bytes) : ''}</small></button>`;
   }
 
   const shots = [['concat', '把这个文件夹的镜头拼起来'], ['subtitle', '给这个视频加字幕']];
@@ -118,8 +119,40 @@
     const p = matches.sort((a, b) => b.path.length - a.path.length)[0];
     if (p) return { project: p.id, prefix: (cwd + '/').slice(clean(p.path).length + 1) };
   }
+  const elsewhere = s => s.dirMissing || s.node && s.node !== 'local-pc' || s.env && !['local', 'node:local-pc'].includes(s.env);
+  const slashes = x => x.replace(/\\/g, '/');
+  // 回复里写的文件：完整路径换成会话文件夹里的相对路径。文件夹外面的、网址以外的协议都不认。
+  function locate(s, to) {
+    let p = to.replace(/^file:\/\/(?:localhost)?(?=\/)/i, '');
+    if (/^[a-z][a-z\d+.-]+:/i.test(p)) return;
+    try { p = decodeURIComponent(p); } catch { /* 文件名里本来就有百分号 */ }
+    p = slashes(p).replace(/^\/(?=[a-z]:\/)/i, '').replace(/(?:#L\d+(?:-L?\d+)?|:\d+(?::\d+)?)$/i, '');
+    if (/^(?:[a-z]:)?\//i.test(p)) {
+      const cwd = slashes(s.cwd || '').replace(/\/+$/, '') + '/', win = /^(?:[a-z]:|\/\/)/i.test(cwd);
+      const at = p.slice(0, cwd.length);
+      if (cwd === '/' || (win ? at.toLowerCase() !== cwd.toLowerCase() : at !== cwd)) return;
+      p = p.slice(cwd.length);
+    } else p = p.replace(/^(?:\.\/)+/, '');
+    return /[:\0]/.test(p) || p.split('/').some(x => !x || x === '.' || x === '..') ? undefined : p;
+  }
+  // Code 回复里的图片和链接。本机已登记的文件夹走媒体通道，大图也能看。其余图片用 thumb（经会话读，有大小上限）。
+  // 独立副本里的文件和登记的文件夹不是同一份，也走会话读。key 变了，按文字记住的旧 HTML 就不能再用。
+  function reply(s, thumb) {
+    const m = elsewhere(s) || s.forkOf?.copy ? undefined : codeProject(s);
+    function ref({ image, text, html, to }) {
+      if (/^https?:\/\//i.test(to)) return `<a href="${esc(to)}" target="_blank" rel="noopener noreferrer">${html || esc(to)}</a>`;
+      const path = locate(s, to);
+      if (!path) return '';
+      const media = m && kind(path) && (!/\.ts$/i.test(path) || path.startsWith('输出/'));
+      if (image && media) return `<span class="lp-media-grid" data-originals="[]">${card(m.project, { path: m.prefix + path, title: text })}</span>`;
+      if (image && /\.(?:png|jpe?g|gif|webp)$/i.test(path)) return thumb(path);
+      const act = media ? `data-lpm="view" data-project="${esc(m.project)}" data-path="${esc(m.prefix + path)}" data-index="0" data-job=""` : `data-cm="open-file" data-v="${esc(path)}"`;
+      return `<button type="button" class="lp-path" ${act} title="看 ${esc(path)}">${html || esc(name(path))}</button>`;
+    }
+    return { ref, key: [s.id, s.cwd, m?.project, m?.prefix].join('\n') };
+  }
   function code(s, turn) {
-    if (s.dirMissing || s.node && s.node !== 'local-pc' || s.env && !['local', 'node:local-pc'].includes(s.env)) return '';
+    if (elsewhere(s)) return '';
     const paths = new Map(), deleted = new Set();
     function take(f, change = false) {
       const path = typeof f === 'string' ? f : f?.path;
@@ -270,7 +303,7 @@
     const html = `<header><h2></h2><div class="lp-view-acts">${type !== 'audio' ? `<button type="button" class="btn sm" data-view="wide" aria-pressed="false">展宽</button>` : ''}${btn('close', '关闭')}</div></header>
       ${compare ? `<div class="lp-view-switch" role="group" aria-label="前后对比">${btn('before', '原片')}${btn('after', '成品')}${originals.length > 1
         ? `<select aria-label="选择对比的原片">${originals.map((f, i) => `<option value="${i}">${esc(f)}</option>`).join('')}</select>` : ''}</div>` : ''}
-      <div class="lp-view-stage"></div><footer><div role="status"></div><div>${btn('system', type === 'image' ? '用电脑上的看图工具打开' : '用电脑上的播放器打开')}</div></footer>`;
+      <div class="lp-view-stage"></div><footer><div role="status"></div><div>${window.LoopPhone ? '' : btn('save', '下载原文件')}${btn('system', type === 'image' ? '用电脑上的看图工具打开' : '用电脑上的播放器打开')}</div></footer>`;
     d.innerHTML = html; // guard:ok 只在打开预览时创建一份，不随任务轮询重画
     document.body.append(d);
     const $ = s => d.querySelector(s), stage = $('.lp-view-stage'), info = $('[role="status"]'), pick = $('select');
@@ -342,6 +375,12 @@
         const wb = $('[data-view="wide"]');
         if (wb) { wb.textContent = wide ? '收回' : '展宽'; wb.setAttribute('aria-pressed', String(wide)); }
       }
+      if (k === 'save') {
+        const a = document.createElement('a');
+        a.href = url(project, current); a.download = name(current);
+        d.append(a); a.click(); a.remove();
+        return;
+      }
       if (k === 'system') return desktop({ project, path: current }, info);
       if (k === 'before' || k === 'after') switchTo(k === 'before');
     };
@@ -353,7 +392,7 @@
     const b = e.target.closest?.('[data-lpm]'); if (!b) return;
     const { lpm, project, job } = b.dataset;
     if (lpm === 'folder') return desktop({ project, job });
-    if (lpm === 'view') view(b.dataset, JSON.parse(b.closest('.lp-media-grid').dataset.originals));
+    if (lpm === 'view') view(b.dataset, JSON.parse(b.closest('.lp-media-grid')?.dataset.originals || '[]'));
   });
-  window.LPMedia = { detail, receipt, job, code, mount };
+  window.LPMedia = { detail, receipt, job, code, reply, mount };
 })();

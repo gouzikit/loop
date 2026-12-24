@@ -108,7 +108,7 @@
     return rows.map((r) => {
       const e = E.find((x) => x.id === r.id);
       if (e?.supported === false) return { ...r, on: false, why: e.unsupportedReason || '还不能在这里跑' };
-      if (!r.hint && (e?.online === false || !r.on)) return { ...r, on: false, why: '这台电脑已离线，请等它上线或重新选择' };
+      if (!r.hint && (e?.online === false || !r.on)) return { ...r, on: false, why: r.starting ? '这台电脑正在连接，通常要一分钟左右' : '这台电脑已离线，请等它上线或重新选择' };
       return r;
     });
   }
@@ -146,7 +146,7 @@
   const envText = () => { const s = S0(), e = envOf(curEnv()), d = s ? base(s.cwd) : dirName(CM.env, CM.dir); return e.name + (d ? ' · ' + d : ''); };
   const time = (t) => (typeof fcTime === 'function' ? fcTime(t) : '');
   const ago = (t) => (t && typeof flAgo === 'function' ? flAgo(t) : '');
-  const md = (t) => (typeof fcMd === 'function' ? fcMd(t || '') : esc(t || ''));
+  const md = (t, ref) => (typeof fcMd === 'function' ? fcMd(t || '', { ref }) : esc(t || ''));
   const fail = (e) => {
     if (e && e.code === 'pc_only') {
       const m = String(e.message || '').trim();
@@ -174,7 +174,7 @@
   // ---- 接口 ----
   const api = (p, body) => {
     const version = CM.version;
-    const result = vps('/flow/code/' + p, body ? { method: 'POST', body } : { timeout: 15000 });
+    const result = vps('/flow/code/' + p, body ? { method: 'POST', body } : { timeout: p.startsWith('file?') ? 65000 : 15000 }); // 大图要整张传回来
     if (p !== 'session' || body?.action !== 'stop') return result;
     return result.then(r => {
       // 只用当前会话的应答。先撤下运行提示，再由 act 补读详情。增量底稿仍只认上次详情。
@@ -1134,8 +1134,9 @@
   // 回复的 Markdown：同一段字只渲染一次（每 1.2 秒拼一遍对话流，长会话里几百条回复不用反复解析）
   const MDC = new Map();
   const mdReply = (t) => {
-    const k = String(t || ''); let h = MDC.get(k);
-    if (h === undefined) { h = UX.linkPaths(md(k)); MDC.set(k, h); if (MDC.size > 400) MDC.delete(MDC.keys().next().value); }
+    const v = String(t || ''), s = v.includes('](') && S0(), at = s && window.LPMedia?.reply(s, thumb); // 图片和链接要按会话文件夹找文件
+    const k = at ? at.key + '\n' + v : v; let h = MDC.get(k);
+    if (h === undefined) { h = UX.linkPaths(md(v, at?.ref)); MDC.set(k, h); if (MDC.size > 400) MDC.delete(MDC.keys().next().value); }
     return h;
   };
   // 整段 HTML（测试、旧调用方用）；页面上走 streamParts + UX.patchKeyed 按块更新
@@ -1499,7 +1500,7 @@
   async function imgUrl(p) {
     const k = CM.id + '\n' + p;
     if (CM.imgs.has(k)) return CM.imgs.get(k);
-    const pr = api('file?' + q({ id: CM.id, path: p })).then((r) => (r.path === p && r.kind === 'image' && r.base64 ? `data:${r.mime};base64,${r.base64}` : '')).catch(() => '');
+    const pr = api('file?' + q({ id: CM.id, path: p })).then((r) => (r.path === p && r.kind === 'image' && r.base64 ? `data:${r.mime};base64,${r.base64}` : '')).catch((e) => { CM.imgWhy = friendlyErr(e); return ''; });
     pr.then((u) => { if (!u && CM.imgs.get(k) === pr) CM.imgs.delete(k); });
     CM.imgs.set(k, pr);
     if (CM.imgs.size > 60) CM.imgs.delete(CM.imgs.keys().next().value);
@@ -1532,9 +1533,10 @@
   }
   async function bigImg(p, im) {
     const version = CM.version, seq = CM.imgSeq = (CM.imgSeq || 0) + 1;
+    CM.imgWhy = '';
     const u = im ? im.src || await loadAttachment(im) : await imgUrl(p);
     if (!onCode() || version !== CM.version || seq !== CM.imgSeq || document.querySelector('dialog[open]')) return;
-    if (!u) return toast('图片没读到，再点一次可以重试。', 'err');
+    if (!u) return toast(CM.imgWhy ? '图片没读到：' + CM.imgWhy : '图片没读到，再点一次可以重试。', 'err');
     const d = document.createElement('dialog');
     d.className = 'cm-guide cm-lightbox'; d.setAttribute('aria-label', p);
     d.innerHTML = `<div class="cm-panel-close"><button type="button" class="btn sm">关闭大图</button><button type="button" class="btn sm" data-zoom>放大图片</button></div><figure><img src="${esc(u)}" alt="${esc(p)}" title="点一下放大 / 缩回"><figcaption class="mono">${esc(p)}<span> · 点图放大，按 Esc 关闭</span></figcaption></figure>`;
@@ -4631,6 +4633,7 @@
     if (k === 'edit-cancel') { editDrafts.delete(editKey()); CM.editN = 0; return paintPad(); }
     if (k === 'edit-save') return editSave(n);
     if (k === 'img') return bigImg(b.dataset.v);
+    if (k === 'open-file') return pCan('GET', '/flow/code/file') ? openFile(b.dataset.v) : copy(b.dataset.v);
     if (k === 'chg-open') return jumpDiff(b.dataset.v, b.dataset.turn);
     if (k === 'revert-file') return revertFile(b.dataset.v, b.dataset.turn || '', b);
     if (k === 'revert-turn') return revertTurn(b.dataset.v, b);

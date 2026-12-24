@@ -159,6 +159,7 @@ function createNodeCodeSessions({
     ),
     redact: safeRedact,
     baseEnv: executorBaseEnv,
+    acpStandby: hostPlatform === 'win32' && !codeSpawn, // 测试换了 spawn 的不备
     now,
   };
   const driver = createCodeDriver(driverOptions);
@@ -554,7 +555,7 @@ function createNodeCodeSessions({
           upstream: configFile.boxUpstream(cfg, spec.executor, spec.slot || 'default') });
         runCwd = box.WORK;
         refDirs = entry.box.refDirs;
-        turnDriver = entry.boxDriver = createCodeDriver({ ...driverOptions, ...entry.box.driverOptions, redact: cleanText });
+        turnDriver = entry.boxDriver = createCodeDriver({ ...driverOptions, ...entry.box.driverOptions, acpStandby: false, redact: cleanText });
       }
       step('探测权限');
       signal.throwIfAborted();
@@ -1358,6 +1359,7 @@ function createNodeCodeSessions({
     handleRead,
     running,
     hasActive,
+    hasStandby: driver.hasStandby,
     flush,
     stop,
     tasks,

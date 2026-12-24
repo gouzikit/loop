@@ -22,6 +22,7 @@ const { isPrivatePath } = require('./actions.js');
 const { accountHome } = require('./node-proto.js');
 const { agyEnv, executable: accountCliExecutable } = require('./platform/account-cli.js');
 const { open: openAcp, connect: connectAcp } = require('./acp-client.js');
+const { createStandby } = require('./acp-standby.js');
 
 // Codex 的用量 → 上下文占用。它的 inputTokens 已含命中缓存 / 写缓存的部分，outputTokens 已含思考（实录 totalTokens = input + output）：
 // 合计不能再加一遍，分项要拆开
@@ -574,6 +575,7 @@ function createCodeDriver({
   warmExit = null, // 空跑探测前先把默认号出口的本地转接开好（socks5 出口才有）
   permSocket = '', // Linux 执行节点每轮独享的 Unix 套接字，不开放宿主回环网络
   now = Date.now,
+  acpStandby = false, // 反重力跑完一轮后备一个热好的进程（只给本机 Windows 开），见 acp-standby.js
   probeCacheFile = '', // 慢探测结果落盘位置；不给就只在内存里缓存（与以前一样）
 } = {}) {
   const WIN = platformName === 'win32';
@@ -593,6 +595,7 @@ function createCodeDriver({
   const defaultToolsInflight = new Map();
   const ctxProcs = new Map();
   const activeProbeProcs = new Set();
+  const standby = acpStandby ? createStandby({ enough: () => os.freemem() > 2 * 1024 ** 3, ...(typeof acpStandby === 'object' && acpStandby) }) : null;
   const permHandlers = new Map(); // token -> { sessionId, fn }
   const gateHandlers = new Map(); // 写闸门钩子令牌（只能等闸门，不能批准任何操作）-> { sessionId, fn }
   let closed = false;
@@ -924,6 +927,21 @@ function createCodeDriver({
     if (isExecSpec(bin)) return bin;
     if (typeof bin === 'string' && /\.[cm]?js$/i.test(bin)) return { cmd: process.execPath, args: [bin] };
     return bin;
+  }
+
+  // 备用进程还能不能用：程序、登录、环境（含出口）、全局配置有一样变了就不能。没登录返回空，不备。
+  // 登录只看刷新令牌：访问令牌每小时自己换一次，不算换号。
+  function standbyStamp(executor, slot, bin, extra) {
+    const env = buildExecutorEnv(executor, slot), home = env.HOME || HOME, caps = capsOf(executor);
+    const login = caps.credentialFiles.map((f) => {
+      let text; try { text = fs.readFileSync(path.join(home, f), 'utf8'); } catch { return ''; }
+      try { return JSON.parse(text).token?.refresh_token || text; } catch { return text; }
+    });
+    if (!login.some(Boolean)) return '';
+    const config = [caps.tools.configFile, ['.gemini', 'antigravity-cli', 'settings.json'], ['.gemini', 'GEMINI.md']].map((f) => {
+      const st = fs.statSync(path.join(home, ...f), { throwIfNoEntry: false }); return st ? st.size + ':' + st.mtimeMs : '';
+    });
+    return crypto.createHash('sha256').update(JSON.stringify([binKeyOf(bin), binStamp(bin), Object.entries(env).sort(), login, config, extra])).digest('hex');
   }
 
   function buildExecutorEnv(executor, slot, extra = {}) {
@@ -2051,7 +2069,7 @@ function createCodeDriver({
     let curModel = ctx.model || '';
     let curInit = ctx.init || null;
     let contextLost = false;
-    let swarmTimer = null, swarmClose = () => {}, quietTimer = null;
+    let swarmTimer = null, swarmClose = () => {}, quietTimer = null, finished = false;
     const connectAbort = new AbortController();
     run.abortConnect = connectAbort;
     run.abortForSaveError = (err) => {
@@ -2115,7 +2133,11 @@ function createCodeDriver({
         }
       },
     };
+    const who = executor + ' ' + (slot || 'default'), stampNow = () => standbyStamp(executor, slot, bin, openOpts.elicitation);
+    let spare = null;
+    if (standby) { let stamp = ''; try { stamp = stampNow(); } catch { /* 读不到就不用备用的 */ } spare = standby.take(who, stamp); }
     const connectOnce = (resumeSid) => connectAcp(openOpts, {
+      spare,
       sessionParams: { cwd, mcpServers: [] },
       sessionId: resumeSid || '',
       mode: resumeSid ? 'resume' : 'new',
@@ -2142,6 +2164,7 @@ function createCodeDriver({
           client = null;
           resumeSid = '';
           contextLost = true;
+          spare = null;
           onContextLost?.();
           promptText = ctx.freshPrompt?.() || promptText;
           conn = await connectOnce('');
@@ -2485,6 +2508,7 @@ function createCodeDriver({
         }
       }
       onContext?.(ctxPatch);
+      finished = true;
       return { ok: !run.stopped, failed: false, cost: 0, tok, errText: '', ...(contextLost && { contextLost }) };
     } catch (e) {
       flushText();
@@ -2496,6 +2520,12 @@ function createCodeDriver({
       clearTimeout(quietTimer);
       swarmClose(run.stopped ? 'done' : 'error');
       if (client) await client.close().catch(() => { /* 已关闭 */ });
+      // 这一轮跑通了才备下一个。放在自己的空文件夹里起，不占着会话文件夹（Windows 上会删不掉、改不了名）
+      if (standby && finished && !closed) standby.prime(who, stampNow, () => {
+        const idle = path.join(CONF_DIR || os.tmpdir(), 'acp-idle');
+        fs.mkdirSync(idle, { recursive: true });
+        return { ...openOpts, cwd: idle, env: buildExecutorEnv(executor, slot), onUpdate: undefined };
+      });
     }
   }
 
@@ -2917,6 +2947,7 @@ function createCodeDriver({
       permUrl = '';
       permStarting = null;
     }
+    if (standby) exits.push(standby.close());
     let t;
     return Promise.race([Promise.all(exits), new Promise((r) => { t = setTimeout(r, 5000); t.unref?.(); })]).finally(() => clearTimeout(t));
   }
@@ -2956,6 +2987,7 @@ function createCodeDriver({
   }
 
   return {
+    hasStandby: () => Boolean(standby?.size),
     resolveBinInfo,
     forkSession,
     resolveBin,

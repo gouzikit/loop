@@ -7,10 +7,11 @@ const { execFile, spawn } = require('node:child_process');
 const exec = require('node:util').promisify(execFile);
 const { privateOutput } = require('./flow-private-output.js');
 
-const TEXT_MAX = 1 << 20, IMAGE_MAX = 5 << 20;
+// 图片编码后胀三分之一：20 MB 约 28 MB，执行机回传一次最多 32 MB（flow-nodes 的 code-read / file-check）
+const TEXT_MAX = 1 << 20, IMAGE_MAX = 20 << 20;
 const fault = (status, message) => Object.assign(Error(message), { status });
 const busy = () => fault(409, '正在写入');
-const large = () => fault(413, '文件太大，不预览');
+const large = image => fault(413, image ? '图片超过 20 MB，请到文件夹里打开' : '文件太大，不预览');
 const secret = () => fault(403, '文件含私密字段，不预览');
 const missing = () => fault(404, '文件不存在');
 const badPatch = why => fault(409, '补丁无法应用：' + why);
@@ -126,7 +127,7 @@ async function inspect(stream, req, sensitive) {
   }
   const ext = path.extname(req.path).toLowerCase(), sig = imageType(head), expected = extensions[ext];
   const kind = sig && sig === expected ? 'image' : sig || expected || nul || req.entry.bin ? 'binary' : 'text';
-  if (kind === 'image' && size > IMAGE_MAX || kind === 'text' && size > TEXT_MAX) throw large();
+  if (kind === 'image' && size > IMAGE_MAX || kind === 'text' && size > TEXT_MAX) throw large(kind === 'image');
   const sha256 = hash.digest('hex');
   const result = { path: req.path, kind, mime: 'application/octet-stream', size, sha256, source: req.source, at: Date.now() };
   if (kind === 'text') {
