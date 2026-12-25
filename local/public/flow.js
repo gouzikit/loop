@@ -764,6 +764,7 @@ function flParse(patch) {
   let p = flParseCache.get(patch);
   if (!p) {
     p = jvDiffRows(patch, flGitPath);
+    p.words = jvWords(p.rows);
     flParseCache.set(patch, p);
     if (flParseCache.size > 6) flParseCache.delete(flParseCache.keys().next().value);
   }
@@ -787,14 +788,34 @@ function flDiffHtml(patch, id, opt = {}) {
   const fileOf = (r) => P.files[r.fi];
   const hidden = (r) => r.fi >= 0 && seen.has(fileOf(r).file) && r.i !== fileOf(r).head;
   const can = (r) => id && r.ln != null && r.file;
-  const cls = (r) => [{ add: 'add', del: 'del', at: 'at', h: 'h' }[r.c] || '', can(r) ? 'cl' : '', sel && r.i >= sel.i && r.i <= sel.i2 ? 'fl-sel' : '',
+  const isHead = (r) => r.fi >= 0 && r.i === fileOf(r).head;
+  // git 的原始头（index、---、+++ 这些）收起来，头一行画成文件栏；按文件分卡片的地方自己有标题，文件栏也不要
+  const quiet = (r) => r.c === 'h' && r.fi >= 0 && (opt.bar === false || !isHead(r));
+  const cls = (r) => [{ add: 'add', del: 'del', at: 'at', h: 'h', meta: 'h' }[r.c] || '', quiet(r) ? 'fl-quiet' : r.c === 'h' && r.fi >= 0 ? 'fl-fh' : '', can(r) ? 'cl' : '', sel && r.i >= sel.i && r.i <= sel.i2 ? 'fl-sel' : '',
     hidden(r) ? 'fl-hide' : '', r.fi >= 0 && r.i === fileOf(r).head && seen.has(fileOf(r).file) ? 'fl-seenh' : ''].filter(Boolean).join(' ');
   const attrs = (r) => (can(r) ? ` data-act="fl-note" data-id="${id}" data-i="${r.i}" title="点一下写批注；按住 Shift 再点同一段里的另一行，连续几行一起批注"` : '')
     // 文件标签点过来找的是这个文件的 diff 头：头那一行记下还原后的路径（删掉的文件记旧路径）
     + (r.fi >= 0 && r.i === fileOf(r).head ? ` data-f="${esc(fileOf(r).file)}"` : '')
     // 回环回复里的「路径:行号」点过来按行号找这一行（新文件那一侧）
-    + (r.n != null ? ` data-r="${r.i}"` : '');
-  const body = (r, bare) => ['add', 'del', 'ctx'].includes(r.c) ? (bare ? '' : esc(r.raw[0] || '')) + jvHl(r.raw.slice(1), r.file) : esc(r.raw);
+    + (r.n != null ? ` data-r="${r.i}"` : '')
+    // 行号只画不进文字：复制出来还是代码，逐行批注比对原文也不受影响
+    + (!split && r.hunk >= 0 && r.c !== 'at' && r.c !== 'meta' ? ` data-o="${r.o ?? ''}" data-l="${r.n ?? ''}"` : '');
+  const words = P.words || new Map();
+  const barHtml = (f) => {
+    const cutAt = f.file.lastIndexOf('/') + 1;
+    const st = f.bin ? '二进制文件' : f.st === 'A' ? '新建' : f.st === 'D' ? '删除' : f.st === 'R' && f.from ? '原名 ' + f.from : '';
+    return `<em>${esc(f.file.slice(0, cutAt))}</em><b>${esc(f.file.slice(cutAt))}</b>${st ? `<em class="st">${esc(st)}</em>` : ''}${f.add || f.del ? `<i class="n"><i class="jv-add">+${f.add}</i> <i class="jv-del">−${f.del}</i></i>` : ''}`;
+  };
+  // 「@@ -8,8 +8,10 @@ 函数名」→ 「第 8–17 行  函数名」，原文留在提示里
+  const hunkHtml = (r) => {
+    const m = /^@@ -\d+(?:,\d+)? \+(\d+)(?:,(\d+))? @@ ?(.*)$/.exec(r.raw);
+    if (!m) return esc(r.raw);
+    const from = +m[1], n = m[2] === undefined ? 1 : +m[2];
+    return `<i class="hk">${n > 1 ? `第 ${from}–${from + n - 1} 行` : `第 ${from} 行`}</i>${m[3] ? `<i class="hx">${esc(m[3])}</i>` : ''}`;
+  };
+  const body = (r, bare) => ['add', 'del', 'ctx'].includes(r.c)
+    ? (bare ? '' : `<i class="sg">${esc(r.raw[0] || '')}</i>`) + jvHl(r.raw.slice(1), r.file, words.get(r.i))
+    : r.c === 'at' ? hunkHtml(r) : r.c === 'h' && isHead(r) && opt.bar !== false && fileOf(r).file ? barHtml(fileOf(r)) : esc(r.raw);
   const noteHtml = (r) => notes.filter((n) => (n.i2 ?? n.i) === r.i).map((n) => `<span class="fl-note${hidden(r) ? ' fl-hide' : ''}">批注${n.end && n.end !== n.line ? `（${n.line}–${n.end} 行）` : ''}：${esc(n.text)} <button class="link" data-act="fl-note-edit" data-id="${id}" data-i="${n.i}">改</button> <button class="link" data-act="fl-note-del" data-id="${id}" data-i="${n.i}">删</button></span>`);
   const row = (r) => `<span class="${cls(r)}"${attrs(r)}>${body(r)}</span>`;
   const out = [];
@@ -807,9 +828,8 @@ function flDiffHtml(patch, id, opt = {}) {
       const any = e.l || e.r;
       out.push(`<span class="sp${hidden(any) ? ' fl-hide' : ''}">${cell(e.l, 'L')}${cell(e.r, 'R')}</span>`, ...(e.l ? noteHtml(e.l) : []), ...(e.r && e.r !== e.l ? noteHtml(e.r) : []));
     }
-    return out.join(''); // 并排时每行本身是块，再用换行连会多出空行
   }
-  return out.join('\n');
+  return out.join(''); // 每行本身是块，再用换行连会多出空行
 }
 // 改动区整块：顶上一排看法开关 + 补丁。canNote = 这一单能写批注
 // 看哪份改动（第 5 批 C3）：本单补丁 / 项目里还没提交的 / 某次提交；后两种只看不批注，切换只记在这次打开里
@@ -966,7 +986,7 @@ function flNoteBar(id, d) {
   const all = flNotes(id), stale = all.filter((x) => flIsStale(x, d)), n = all.length - stale.length;
   const staleHtml = stale.length ? `<div class="notice warn fl-stale"><b>差异已更新，请重新选行</b>：下面 ${stale.length} 条批注是对着旧版改动写的，行号可能对不上，删掉后在新的改动里重新点。<ol>${stale.map((x) => `<li><code>${esc(x.file)}:${x.line}${x.end && x.end !== x.line ? '-' + x.end : ''}</code> ${esc(x.text)}</li>`).join('')}</ol><button class="btn sm" data-act="fl-note-stale-clear" data-id="${id}">删掉这些旧批注</button></div>` : '';
   const sendBtn = flPhoneCan('POST', '/flow/action', 'rework') ? `<button class="btn sm primary" data-act="fl-rework" data-id="${id}"${stale.length ? ' disabled title="先处理对着旧版写的批注"' : ''}>带着批注返工</button>` : '';
-  return `<div class="fl-nbar"><span class="small muted">点改动里任意一行写批注（按住 Shift 再点同一段里的另一行，连续几行一起批注），写完一起发回给执行者改${d.status === 'applied' ? '（已合并：会在合并后的目录上接着改）' : '（会在这版改动的基础上改，不从头来）'}</span>${n ? `<b>已写 ${n} 条</b>${sendBtn}<button class="btn sm" data-act="fl-note-clear" data-id="${id}">清空</button>` : ''}</div>${staleHtml}`;
+  return `<div class="fl-nbar"><span class="small muted" title="按住 Shift 再点同一段里的另一行，连续几行一起批注">点一行写批注，写完一起发回给执行者改${d.status === 'applied' ? '（已合并：会在合并后的目录上接着改）' : '（会在这版改动的基础上改，不从头来）'}</span>${n ? `<b>已写 ${n} 条</b>${sendBtn}<button class="btn sm" data-act="fl-note-clear" data-id="${id}">清空</button>` : ''}</div>${staleHtml}`;
 }
 const flRisk = text => text.startsWith('触犯红线') ? '<strong class="badge bad">' + esc(text) + '</strong>' : esc(text);
 // 批准确认框里的「要改什么」一行：哪一单、改几个文件、合进哪个项目

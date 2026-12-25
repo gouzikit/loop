@@ -64,8 +64,23 @@
       + (opts.chap !== undefined ? b('m-chap', I.flag, opts.chap ? '取消章节' : '标记为章节', ` aria-pressed="${Boolean(opts.chap)}"`) : '')
       + '</div>';
   };
-  // 等你处理（#7）：琥珀色三角叹号代替圆点，读屏读「等你处理」
-  const needIc = '<span class="lp-needic" role="img" aria-label="等你处理"><svg aria-hidden="true" viewBox="0 0 24 24"><path d="M10.3 3.9 1.8 18a2 2 0 0 0 1.7 3h17a2 2 0 0 0 1.7-3L13.7 3.9a2 2 0 0 0-3.4 0z"/><path d="M12 9v4M12 17h.01"/></svg></span>';
+  // 等你处理（#7）：环缺一口、缺口里亮着一点（扣环语言，见 loop.css .lp-dot），读屏读「等你处理」
+  const needIc = '<span class="lp-needic" role="img" aria-label="等你处理"><svg aria-hidden="true" viewBox="0 0 24 24"><path d="M20.5 13.5A8.6 8.6 0 1 1 10.5 3.5"/><circle cx="18" cy="6" r="3" fill="currentColor" stroke="none"/></svg></span>';
+  // 审单卡的三环：写完、检查、你批准。返回 { html, tip }；只有本次会话里亲眼看着批准的才播一次合拢
+  const ringSeen = new Map();
+  const ringsHtml = (id, d, s, vr) => {
+    const wait = s === 'awaiting' || s === 'conflict', done = s === 'applied' && !d.reverted;
+    if (wait) ringSeen.set(id, 0);
+    else if (s === 'applied' && ringSeen.get(id) === 0) ringSeen.set(id, Date.now());
+    const join = done && Date.now() - (ringSeen.get(id) || 0) < 900;
+    const chk = s === 'verifying' ? ['run', '正在检查'] : !d.verify ? ['', '没有自动检查'] : !vr ? ['', '检查还没跑'] : vr.code === 0 ? ['on', '检查通过'] : ['bad', '检查没过'];
+    const you = done ? ['on', '你已批准'] : wait ? ['you', '等你批准'] : ['', d.reverted ? '已撤销' : s === 'rejected' ? '你拒绝了' : '没有批准'];
+    const ring = (n, cx, cls) => `<g class="r${n} ${cls === 'on' ? 'on' : 'open ' + cls}"><circle class="gap" cx="${cx}" cy="12" r="7.5"/><circle class="ln" cx="${cx}" cy="12" r="7.5" pathLength="100"/>${cls === 'on' ? '' : `<circle class="pt" cx="${cx + 5.3}" cy="6.7" r="1.5"/>`}</g>`;
+    // 相扣：后一环压着前一环，再把前一环上面那个交点补画到最上层
+    const over = (dx, cls) => `<g class="ov ${cls}"><path class="gap" d="M${13.17 + dx} 5.2A7.5 7.5 0 0 1 ${17.05 + dx} 9.43"/><path class="ln" d="M${13.17 + dx} 5.2A7.5 7.5 0 0 1 ${17.05 + dx} 9.43"/></g>`;
+    const all = chk[0] === 'on' && you[0] === 'on';
+    return { tip: `写完了，${chk[1]}，${you[1]}`, html: `<svg class="lp-rings${all ? ' all' : ''}${join ? ' join' : ''}" viewBox="0 0 42 24" aria-hidden="true">${ring(1, 10, 'on')}${ring(2, 21, chk[0])}${ring(3, 32, you[0])}${over(0, 'on')}${chk[0] === 'on' ? over(11, 'on') : ''}</svg>` };
+  };
   window.lpNeedIc = needIc; // 外壳左栏也用
   const jobs = () => (FL.st && FL.st.jobs) || [];
   const jobOf = (id) => jobs().find((j) => j.id === id);
@@ -589,8 +604,9 @@
     const rk = UX.jobRiskLevel ? UX.jobRiskLevel(d) : null;
     const riskLine = rk ? `<p class="lp-risk-line lp-risk-${rk.level}"><span class="lp-risk-tag">${esc(rk.label)}</span><span>${esc(rk.text)}</span></p>` : '';
     // 改动卡片（点了开合右侧面板）+ 回复末尾的批准条（验收 / 预审 / 风险、批准、拒绝）
-    if (files.length) c += `<div class="lp-change">
-        <button class="lp-art" data-lpt="ws" aria-expanded="${T.ws}"><span class="ic">${I.file}</span><span class="w"><b>改了 ${chg.n} 个文件</b><small>${files.map((f) => esc(String(f.path || '').split('/').pop())).join('、')} · <span class="mono lp-add">+${chg.add}</span> <span class="mono lp-del">−${chg.del}</span></small></span><span class="go">${T.ws ? '收起改动' : '看改动'}</span></button>
+    const rings = files.length ? ringsHtml(id, d, s, vr) : null;
+    if (files.length) c += `<div class="lp-change${s === 'awaiting' || s === 'conflict' ? ' lp-await' : ''}">
+        <button class="lp-art" data-lpt="ws" aria-expanded="${T.ws}" title="${esc(rings.tip)}">${rings.html}<span class="w"><b>改了 ${chg.n} 个文件</b><small>${files.map((f) => esc(String(f.path || '').split('/').pop())).join('、')} · <span class="mono lp-add">+${chg.add}</span> <span class="mono lp-del">−${chg.del}</span></small></span><span class="go">${T.ws ? '收起改动' : '看改动'}</span></button>
         <div class="lp-decide">${riskLine}${chips.length ? `<div class="verify">${chips.join('')}${vr && vr.base && vr.base.code && vr.base.n ? `<span class="muted">起点就挂 ${esc(vr.base.n)} 条</span>` : ''}</div>` : ''}
         ${d.risk && d.risk.length ? `<p class="risk">${d.risk.map(flRisk).join('；')}</p>` : ''}
         ${d.previewCut ? '<p class="notice warn">改动太长，右边只显示了一部分，请看完整改动后再批准。</p>' : ''}
@@ -1040,9 +1056,9 @@
       : '说要做什么，主控 Claude 会先看文件、拆成几单派给执行者，派出的单会出现在对话里和左栏。用的是你本机登录的 Claude 账号（订阅或 API key）。';
     setHtml('lp-col', `<h1 class="lp-hello">今天要做什么？</h1>
       <div class="lp-finding">${w === 'chat' ? chatNote
-        : (f ? `已带入「${esc(f.title || '')}」的说明。请核对下方的文件夹、权限和模型后再派。` : '处理视频可以直接点模板。也可以写下要做的事，选一个文件夹交给 AI。') + execNote()}</div>
+        : (f ? `已带入「${esc(f.title || '')}」的说明。请核对下方的文件夹、权限和模型后再派。` : '写下要做的事，选一个文件夹交给 AI。') + execNote()}</div>
       ${ob ? '' : noProj() ? (!pCan('POST', '/api/local-node') ?'<p class="lp-noproj lp-noproj-phone">还没有允许过的文件夹，请到电脑上允许一次，手机上就能直接派单。</p>' : '<p class="lp-noproj">还没有项目：<button class="btn sm" data-lpt="addproj">添加项目文件夹</button>' + (pCan('POST', '/api/practice-folder') ? ' <button class="btn sm ghost" data-lpt="playground">先拿练习文件夹试试</button>' : '') + (window.lpGithub?.available() ? ' <button class="btn sm ghost" data-lpt="ghconnect">' + lpGithub.icon + '连接 GitHub</button>' : '') + '</p>') : ''}
-      ${window.LPTemplates?.chips('lpt') || ''}${egHtml()}${ob}
+      <div class="lp-starts">${window.LPTemplates?.chips('lpt') || ''}${egHtml()}</div>${ob}
       ${w === 'chat' ? history + recent : `<p class="muted lp-gap">要串几个执行者（写完换人审查）、填验收命令、等别的单做完再开工，去 <button class="btn ghost sm" data-lpt="more">工作流派单页</button></p>`}`);
   }
   function paintNew() {
@@ -1107,8 +1123,9 @@
       }
       return '';
     };
-    return `<section class="lp-ob" aria-label="三分钟跑通第一单"><div class="lp-ob-h"><b>${r.all ? '四步都做完了' : '三分钟跑通第一单'}</b><span class="muted">${r.n} / ${UX.OB_STEPS.length}</span>
-      <button class="btn ghost sm" data-lpt="ob-off" title="${r.all ? '收起，以后不再显示' : '收起清单；设置页「关于」里能重新显示'}">${r.all ? '收起' : '不用了'}</button></div>
+    if (r.all) return `<section class="lp-ob lp-ob-all" aria-label="三分钟跑通第一单"><div class="lp-ob-h">${I.check}<b>四步都做完了</b><button class="btn ghost sm" data-lpt="ob-off" title="收起，以后不再显示">收起</button></div></section>`;
+    return `<section class="lp-ob" aria-label="三分钟跑通第一单"><div class="lp-ob-h"><b>三分钟跑通第一单</b><span class="muted">${r.n} / ${UX.OB_STEPS.length}</span>
+      <button class="btn ghost sm" data-lpt="ob-off" title="收起清单；设置页「关于」里能重新显示">不用了</button></div>
       <ol>${r.steps.map((s, i) => `<li class="${s.done ? 'done' : 'todo'}"><span class="ck" aria-hidden="true">${s.done ? I.check : i + 1}</span><div class="w"><b>${OB_TEXT[s.k][0]}</b><small>${OB_TEXT[s.k][1]}</small></div><span class="a">${act(s)}</span><span class="lp-sr">${s.done ? '已完成' : '未完成'}</span></li>`).join('')}</ol></section>`;
   }
   window.lpObReset = () => { UX.obSet({ done: UX.obGet().done, off: false }); T.obJust = true; T.obAt = 0; }; // 设置页「重新显示上手清单」
@@ -2003,6 +2020,8 @@
       if (fine) fine.textContent = mode.hidden ? '主控只能看这台电脑上的文件夹。要用其他电脑，请直接派单。'
         : mode.value === 'read' ? '这一单只看文件，不会修改。要改文件，请点「只读」切换到「可改文件」。'
           : '这一单可以改文件。请看完改动再批准。';
+      // 平时权限按钮上已经写着「可改文件」，这行只留给读屏；换成只读、换成主控才露出来
+      fine?.classList.toggle('lp-sr', !mode.hidden && mode.value !== 'read');
       const [, label, note] = PERMS.find(([v]) => v === mode.value) || PERMS[0];
       bperm.querySelector('.lp-pk-t').textContent = label; bperm.title = '权限：' + note + '（点开切换）';
     }

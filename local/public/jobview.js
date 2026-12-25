@@ -237,10 +237,15 @@ function jvDiffRows(patch, gitPath, max = 3000) {
       if (raw.startsWith('diff ')) {
         file = ''; aPath = '';
         const m = /^diff --git a\/(\S+) b\/(\S+)$/.exec(raw); // 二进制文件没有 ---/+++，先按头行猜
-        cur = { head: i, file: m && m[1] === m[2] ? m[2] : '', add: 0, del: 0, text: [] };
+        cur = { head: i, file: m && m[1] === m[2] ? m[2] : '', add: 0, del: 0, st: 'M', from: '', bin: false, text: [] };
         files.push(cur);
       } else if (raw.startsWith('+++ ')) { file = strip(gp(raw.slice(4)), 'b') || aPath; if (cur) cur.file = file; } // 删掉的文件「+++ /dev/null」，行归到旧路径
       else if (raw.startsWith('--- ')) { aPath = strip(gp(raw.slice(4)), 'a'); if (cur && !cur.file) cur.file = aPath; }
+      else if (cur && raw.startsWith('new file mode')) cur.st = 'A';
+      else if (cur && raw.startsWith('deleted file mode')) cur.st = 'D';
+      else if (cur && raw.startsWith('rename from ')) { cur.st = 'R'; cur.from = gp(raw.slice(12)); }
+      else if (cur && raw.startsWith('rename to ')) cur.file = gp(raw.slice(10));
+      else if (cur && /^(Binary files |GIT binary patch)/.test(raw)) cur.bin = true;
     }
     r.file = file; r.fi = files.length - 1;
     if (cur) cur.text.push(raw);
@@ -248,8 +253,39 @@ function jvDiffRows(patch, gitPath, max = 3000) {
   });
   return {
     rows, cut: all.length > max,
-    files: files.map((f) => ({ file: f.file, head: f.head, add: f.add, del: f.del, hash: jvHash(f.text.join('\n')) })),
+    files: files.map((f) => ({ file: f.file, head: f.head, add: f.add, del: f.del, st: f.st, from: f.from, bin: f.bin, hash: jvHash(f.text.join('\n')) })),
   };
+}
+// 一行里改了哪几个字：同一块里删几行又加几行、行数一样时按顺序配对，掐掉头尾相同的部分。
+// 返回 Map（行 i → [起, 止]，按去掉 +/- 后的列算）；整行都不像的不标，免得满屏都是深底
+function jvWords(rows) {
+  const out = new Map();
+  let dels = [], adds = [];
+  const flush = () => {
+    if (dels.length === adds.length) dels.forEach((d, k) => {
+      const a = d.raw.slice(1), b = adds[k].raw.slice(1), max = Math.min(a.length, b.length);
+      if (a.length > 400 || b.length > 400 || a === b) return;
+      let p = 0, s = 0;
+      while (p < max && a[p] === b[p]) p++;
+      while (s < max - p && a[a.length - 1 - s] === b[b.length - 1 - s]) s++;
+      // 退到词的边上：改了 size → sizes 时整个词一起标
+      const word = /[\p{L}\p{N}_$]/u;
+      while (p > 0 && word.test(a[p - 1]) && (word.test(a[p] || '') || word.test(b[p] || ''))) p--;
+      while (s > 0 && word.test(a[a.length - s]) && (word.test(a[a.length - s - 1] || '') || word.test(b[b.length - s - 1] || ''))) s--;
+      const same = (a.slice(0, p) + a.slice(a.length - s)).replace(/\s/g, '').length;
+      if (same * 5 < Math.max(a.trim().length, b.trim().length) * 2) return; // 相同的不到四成：当成整行重写
+      if (a.length - s > p) out.set(d.i, [p, a.length - s]);
+      if (b.length - s > p) out.set(adds[k].i, [p, b.length - s]);
+    });
+    dels = []; adds = [];
+  };
+  for (const r of rows) {
+    if (r.c === 'del') { if (adds.length) flush(); dels.push(r); }
+    else if (r.c === 'add') adds.push(r);
+    else flush();
+  }
+  flush();
+  return out;
 }
 // 并排：块内连续的删 / 增按顺序左右配对，上下文两边都放；文件头和 @@ 占整行（{ full }）
 function jvSplit(rows) {
@@ -284,7 +320,8 @@ function jvRange(rows, a, b) {
     code: body.map((r) => (r.c === 'del' ? '（删掉的行）' : '') + r.raw.slice(1)).join('\n').slice(0, 1200),
   };
 }
-const JV_LANG = { js: 'js', mjs: 'js', cjs: 'js', ts: 'js', tsx: 'js', jsx: 'js', json: 'json', css: 'css', html: 'html', htm: 'html', md: 'md', py: 'py', rs: 'rs', go: 'go', sh: 'sh', bash: 'sh', ps1: 'ps', psm1: 'ps' };
+const JV_LANG = { js: 'js', mjs: 'js', cjs: 'js', ts: 'js', tsx: 'js', jsx: 'js', json: 'json', css: 'css', html: 'html', htm: 'html', md: 'md', py: 'py', rs: 'rs', go: 'go', sh: 'sh', bash: 'sh', ps1: 'ps', psm1: 'ps',
+  sql: 'sql', yml: 'yml', yaml: 'yml', toml: 'yml', java: 'c', kt: 'c', cs: 'c', c: 'c', h: 'c', cc: 'c', cpp: 'c', hpp: 'c', swift: 'c', php: 'c', rb: 'rb', vue: 'html', svelte: 'html' };
 const JV_KW = {
   js: 'break case catch class const continue debugger default delete do else export extends finally for from function if import in instanceof let new of return static super switch this throw try typeof var void while with yield async await null undefined true false',
   json: 'true false null',
@@ -292,6 +329,10 @@ const JV_KW = {
   rs: 'as async await break const continue crate else enum extern false fn for if impl in let loop match mod move mut pub ref return self Self static struct super trait true type unsafe use where while',
   go: 'break case chan const continue default defer else fallthrough for func go goto if import interface map package range return select struct switch type var nil true false',
   sh: 'if then else elif fi for while do done case esac in function return local export exit',
+  c: 'abstract as auto bool break case catch char class const continue default do double else enum extends extern false final float for foreach fun func function if implements import in int interface internal let long namespace new nil null nullptr override package private protected public return sealed short static string struct super switch template this throw throws true try typedef typename using val var virtual void when where while yield',
+  rb: 'and begin break case class def do else elsif end ensure false for if in module next nil not or redo rescue retry return self super then true undef unless until when while yield',
+  yml: 'true false null yes no',
+  sql: 'add all alter and as asc begin between by case check column commit constraint create cross default delete desc distinct drop else end exists foreign from full group having if in index inner insert into is join key left like limit not null offset on or order outer primary references returning right rollback select set table then transaction union unique update using values view when where with',
   ps: 'if else elseif foreach for while do switch function param return try catch finally throw begin process end',
 };
 const jvLang = (file) => { const m = /\.([A-Za-z0-9]+)$/.exec(String(file || '')); return (m && JV_LANG[m[1].toLowerCase()]) || ''; };
@@ -301,34 +342,50 @@ function jvLexer(lang) {
   const p = [];
   const dq = '"(?:[^"\\\\]|\\\\.)*"?', sq = "'(?:[^'\\\\]|\\\\.)*'?", bq = '`(?:[^`\\\\]|\\\\.)*`?';
   const num = '\\b(?:0[xX][0-9a-fA-F]+|\\d[\\d_]*(?:\\.\\d+)?(?:[eE][+-]?\\d+)?)\\b';
-  if (['js', 'rs', 'go'].includes(lang)) p.push(['c', '\\/\\/.*|\\/\\*.*?(?:\\*\\/|$)']);
-  if (['py', 'sh', 'ps'].includes(lang)) p.push(['c', '#.*']);
+  if (['js', 'rs', 'go', 'c'].includes(lang)) p.push(['c', '\\/\\/.*|\\/\\*.*?(?:\\*\\/|$)']);
+  if (['py', 'sh', 'ps', 'rb', 'yml'].includes(lang)) p.push(['c', '(?:^|(?<=\\s))#.*']);
+  if (lang === 'sql') p.push(['c', '--.*|\\/\\*.*?(?:\\*\\/|$)']);
   if (lang === 'css') p.push(['c', '\\/\\*.*?(?:\\*\\/|$)']);
   if (lang === 'html' || lang === 'md') p.push(['c', '<!--.*?(?:-->|$)']);
   if (lang === 'md') p.push(['k', '^#{1,6}\\s.*'], ['s', '`[^`]*`']);
   else if (lang) {
+    // 键名：JSON 的 "键":、YAML 的 键:、CSS 的 属性:
+    if (lang === 'json') p.push(['f', '"(?:[^"\\\\]|\\\\.)*"(?=\\s*:)']);
+    if (lang === 'yml') p.push(['f', '^\\s*(?:- )?[\\w.-]+(?=\\s*[:=])']);
+    if (lang === 'css') p.push(['f', '(?:^|(?<=[\\s;{]))-{0,2}[a-z][\\w-]*(?=\\s*:\\s)']);
     p.push(['s', lang === 'rs' ? dq : lang === 'js' || lang === 'go' ? dq + '|' + sq + '|' + bq : dq + '|' + sq]);
     if (lang === 'html') p.push(['k', '<\\/?[A-Za-z][\\w-]*|\\/?>']);
     if (lang === 'css') p.push(['n', '#[0-9a-fA-F]{3,8}\\b']);
     p.push(['n', num]);
     if (JV_KW[lang]) p.push(['k', '\\b(?:' + JV_KW[lang].split(' ').join('|') + ')\\b']);
+    if (['js', 'py', 'rs', 'go', 'c', 'rb', 'ps'].includes(lang)) p.push(['f', '(?:\\b|(?<=\\W)(?=\\$))[A-Za-z_$][\\w$]*(?=\\()']);
   }
-  return (JV_RE[lang] = p.length ? { re: new RegExp(p.map(([, s]) => '(' + s + ')').join('|'), 'g'), kinds: p.map(([k]) => k) } : null);
+  return (JV_RE[lang] = p.length ? { re: new RegExp(p.map(([, s]) => '(' + s + ')').join('|'), lang === 'sql' ? 'gi' : 'g'), kinds: p.map(([k]) => k) } : null);
 }
-// 一行代码 → 转义过的 HTML，记号包 <i class="tk|ts|tc|tn">；认不出的语言或太长的行只转义
-function jvHl(text, file) {
+// 一行代码 → 转义过的 HTML，记号包 <i class="tk|ts|tc|tn|tf">；认不出的语言或太长的行只转义。
+// mark = [起, 止]：这一段另外加 wd 类（行里真正改了的字）
+function jvHl(text, file, mark) {
   text = String(text);
   const lx = text.length <= 400 && jvLexer(jvLang(file));
-  if (!lx) return jvEsc(text);
   let out = '', at = 0, m;
-  lx.re.lastIndex = 0;
-  while ((m = lx.re.exec(text))) {
-    if (!m[0]) { lx.re.lastIndex++; continue; }
-    const k = lx.kinds[m.slice(1).findIndex((g) => g !== undefined)];
-    out += jvEsc(text.slice(at, m.index)) + '<i class="t' + k + '">' + jvEsc(m[0]) + '</i>';
-    at = m.index + m[0].length;
+  const put = (s, k) => {
+    const from = at; at += s.length;
+    const a = mark ? Math.min(Math.max(mark[0] - from, 0), s.length) : 0, b = mark ? Math.min(Math.max(mark[1] - from, a), s.length) : 0;
+    for (const [part, wd] of b > a ? [[s.slice(0, a), 0], [s.slice(a, b), 1], [s.slice(b), 0]] : [[s, 0]]) {
+      const cls = [k && 't' + k, wd && 'wd'].filter(Boolean).join(' ');
+      if (part) out += cls ? '<i class="' + cls + '">' + jvEsc(part) + '</i>' : jvEsc(part);
+    }
+  };
+  if (lx) {
+    lx.re.lastIndex = 0;
+    while ((m = lx.re.exec(text))) {
+      if (!m[0]) { lx.re.lastIndex++; continue; }
+      put(text.slice(at, m.index), '');
+      put(m[0], lx.kinds[m.slice(1).findIndex((g) => g !== undefined)]);
+    }
   }
-  return out + jvEsc(text.slice(at));
+  put(text.slice(at), '');
+  return out;
 }
 
 // 主控对话里连续的工具调用合成一张卡（第 6 批 C7）：msgs = [{ text, tool }]，按工具名归类计数
@@ -442,4 +499,4 @@ function jvMarkdown(src, depth = 0) {
   return out.join('\n');
 }
 
-if (typeof module === 'object' && module.exports) module.exports = { jvFirstPara, jvSteps, jvProcess, jvTrace, jvTraceHtml, jvRootCauses, jvChange, jvVerdict, jvBoardSummary, jvMoney, jvMoneyPair, jvCrew, jvDeps, jvPickLine, jvHash, jvDiffRows, jvSplit, jvRange, jvLang, jvHl, jvToolSum, jvMarkdown };
+if (typeof module === 'object' && module.exports) module.exports = { jvFirstPara, jvSteps, jvProcess, jvTrace, jvTraceHtml, jvRootCauses, jvChange, jvVerdict, jvBoardSummary, jvMoney, jvMoneyPair, jvCrew, jvDeps, jvPickLine, jvHash, jvDiffRows, jvSplit, jvRange, jvLang, jvHl, jvWords, jvToolSum, jvMarkdown };

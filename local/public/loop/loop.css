@@ -28,25 +28,32 @@ html[data-loop] {
   /* 动效令牌（动效语言）：新动效一律从这里取，只动 transform / opacity；减少动态时文件末尾统一压成静止 */
   --ease-out: cubic-bezier(0.22, 1, 0.36, 1); --dur-1: 180ms; --dur-2: 320ms; --dur-3: 440ms;
   --lp-glass: rgb(251 251 249 / .74); --lp-glass-line: rgb(207 204 196 / .55);
+  /* 抬升阴影：只给输入台、等你批准的卡、弹层；其余靠留白和细线 */
+  --lift: 0 1px 2px #1d1c1a0d, 0 10px 28px -16px #1d1c1a38;
+  /* 纸墨语法色：关键字赭红、字符串松绿、数字土黄、函数黛蓝、注释淡墨；在增删行的淡底上也 ≥ 4.5:1（loop-look.test.js 盯着） */
+  --syn-k: #963d1a; --syn-s: #22603f; --syn-n: #7c4f00; --syn-f: #2a5882; --syn-c: #66635b;
   color-scheme: light;
 }
 /* style.css 在 :root:not([data-theme="dark"]) 里把这两个蓝色调深了一档，同级压不住，要多一个属性 */
 html[data-loop]:not([data-theme="dark"]) { --k-a5d6ff: #6b6962; --k-79c0ff: #6b6962; }
 html[data-loop][data-theme="dark"] {
-  --bg: #1f1e1c; --panel: #272623; --card: #2e2d2a; --panel2: #34322f; --line: #3a3935; --line-2: #504e49; --hover: #363531;
+  /* 夜墨四层：外框最深，纸面、槽、卡片逐级抬亮，层次靠明度不靠描边 */
+  --bg: #161513; --panel: #1e1d1b; --card: #2a2926; --panel2: #262522; --line: #33312d; --line-2: #4d4b45; --hover: #33312d;
   --text: #ecebe7; --text-2: #cfcdc7; --muted: #a3a09a; --ov: #ffffff;
   --accent: #d27a52; --lp-accent: #d27a52; --lp-link: #ed9f78; --accent-2: #ecebe7; --on-accent: #1d1c1a; --primary-hover: #cfcdc7; --accent-soft: #ecebe70d; --focus: #d27a52;
   --ok: #4cc38a; --warn: #e0a458; --bad: #f47a7f;
   --ok-text: #7fdcaa; --warn-text: #f3cf96; --bad-text: #ffb4b4; --link: #cfcdc7;
-  --gray-450: #a3a09a; --gray-500: #a3a09a; --gray-600: #a3a09a; --gray-950: #1f1e1c;
-  --tm-bot: #363531; --tm-blue-soft: #363531; --tm-lead: #cfcdc7;
+  --gray-450: #a3a09a; --gray-500: #a3a09a; --gray-600: #a3a09a; --gray-950: #161513;
+  --tm-bot: #33312d; --tm-blue-soft: #33312d; --tm-lead: #cfcdc7;
   --k-a5d6ff: #a3a09a; --k-79c0ff: #a3a09a;
   --hairline: color-mix(in srgb, var(--text) 9%, transparent); --quiet: #95928c;
   --focus-line: #c98a6b; --focus-halo: color-mix(in srgb, var(--focus-line) 16%, transparent); --focus-glow: color-mix(in srgb, var(--focus-line) 8%, transparent);
   --ctl-edge: #85827b; --meta: #a19e97;
-  --air-c: #2a2926; --air-e: #242320;
+  --air-c: #211f1d; --air-e: #1b1a18;
   --sw-track: color-mix(in srgb, var(--text) 16%, transparent); --sw-knob: #cfcdc7;
-  --lp-glass: rgb(46 45 42 / .72); --lp-glass-line: rgb(80 78 73 / .6);
+  --lp-glass: rgb(42 41 38 / .74); --lp-glass-line: rgb(77 75 69 / .6);
+  --lift: 0 1px 2px #0000004d, 0 12px 32px -16px #000000b3;
+  --syn-k: #edb298; --syn-s: #a3cfab; --syn-n: #e0bd80; --syn-f: #a2c3e2; --syn-c: #a5a199;
   color-scheme: dark;
 }
 /* VPS 版自己的界面（工作流五页、弹窗、悬浮窗、搜索框、提示条）：--accent 换成墨色，陶土色不外溢 */
@@ -149,15 +156,17 @@ html[data-loop]:has(:is(#page-lp, #page-claude, #page-settings).on) .lp-head { d
 .lp-job .m { grid-column: 2; font-size: var(--fs-small); line-height: 1.35; color: var(--muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .lp-job .m:empty { display: none; }
 .lp-none { padding: 4px 8px; color: var(--muted); font-size: var(--fs-mono); margin: 0; }
-.lp-dot { width: 8px; height: 8px; border-radius: 50%; flex: none; box-sizing: border-box; }
-.lp-dot.run { background: var(--lp-accent); }
-.lp-dot.wait { position: relative; width: 10px; height: 10px; margin-left: -1px; border: 1.5px solid var(--warn); background: color-mix(in srgb, var(--warn) 14%, transparent); }
-.lp-dot.wait::after { content: ''; position: absolute; inset: 1.5px; border-radius: 50%; background: var(--warn); }
+/* 扣环：回环的图标是三个相扣的环，状态就用一个环说话。开口 = 还没完，扣上 = 完成，缺口里亮着一点 = 差你这一下；
+   出错是实心圆（环断了），不靠颜色也分得清。开口朝右上：四段边框里有一段变淡，再转 45 度 */
+.lp-dot { position: relative; width: 10px; height: 10px; margin: 0 -1px; border: 2px solid transparent; border-radius: 50%; flex: none; box-sizing: border-box; transform: rotate(45deg); }
+.lp-dot.run { border-color: var(--lp-accent); border-top-color: color-mix(in srgb, var(--lp-accent) 24%, transparent); }
+.lp-dot.wait { border-color: var(--warn); border-top-color: transparent; }
+.lp-dot.wait::after { content: ''; position: absolute; left: 50%; top: -2.5px; width: 3px; height: 3px; margin-left: -1.5px; border-radius: 50%; background: var(--warn); }
 .lp-side .lp-job { position: relative; }
 .lp-side .lp-job:has(> .lp-dot.wait, > .lp-needic)::before { content: ''; position: absolute; left: 0; top: 6px; bottom: 6px; width: 2px; border-radius: 1px; background: var(--warn); }
-.lp-dot.queue { border: 1.5px solid var(--muted); }
-.lp-dot.ok { background: var(--muted); }
-.lp-dot.bad { background: var(--bad); }
+.lp-dot.queue { border-color: color-mix(in srgb, var(--muted) 34%, transparent); border-right-color: var(--muted); }
+.lp-dot.ok { border-color: color-mix(in srgb, var(--muted) 62%, transparent); }
+.lp-dot.bad { border-color: var(--bad); background: var(--bad); transform: scale(.8); }
 /* 左栏单子第一行固定几列（12-16 借鉴 orca P1-5）：家图标 | 标题 | 模型短签 | 右对齐短时间。
    模型短签只在左栏拉宽（列表 ≥ 300px）时露出，默认宽度先保标题；悬停的提示里总有模型 */
 #lp-tasks { container-type: inline-size; }
@@ -173,8 +182,8 @@ html[data-loop]:has(:is(#page-lp, #page-claude, #page-settings).on) .lp-head { d
 .lp-jmd { position: absolute; width: 1px; height: 1px; flex: none; max-width: 84px; overflow: hidden; clip: rect(0 0 0 0); text-overflow: ellipsis; white-space: nowrap; font: 11px/1.4 var(--mono); color: var(--muted); }
 @container (min-width: 300px) { .lp-jmd { position: static; width: auto; height: auto; clip: auto; } }
 .lp-ago { flex: none; min-width: 2.6em; text-align: right; font-size: 11.5px; line-height: 1.4; color: var(--meta); font-variant-numeric: tabular-nums; white-space: nowrap; }
-/* 做完了还没看：绿点 + 标题加粗；点开就恢复成灰点、正常字重（出错没看：红点 + 加粗） */
-.lp-dot.new { background: var(--ok); }
+/* 做完了还没看：绿环 + 标题加粗；点开就恢复成灰环、正常字重（出错没看：红点 + 加粗） */
+.lp-dot.new { border-color: var(--ok); }
 .lp-fresh .t { font-weight: 600; color: var(--text); }
 /* 父子行（借鉴 orca P1-4）：主控对话是父行，它派出的单缩进 12px、不放家图标；多了收成「+N」 */
 .lp-kid { padding-left: 20px; }
@@ -253,8 +262,8 @@ html[data-loop]:has(:is(#page-lp, #page-claude, #page-settings).on) .lp-head { d
 .lp-proc summary:hover { color: var(--text); }
 .lp-proc ol, .lp-steps { margin: 4px 0 8px; padding: 0; list-style: none; }
 .lp-proc li, .lp-steps li { display: grid; grid-template-columns: 64px 1fr; gap: 8px; padding: 2px 0; }
-/* 结论、回答：Loop Serif 正文，16px / 1.75 / 500（只带了 500 一个字重，屏幕上 400 偏淡；粗体由浏览器合成） */
-.lp-finding, .lp-answer { font: 500 16px/1.75 var(--serif); color: var(--text); overflow-wrap: anywhere; }
+/* 结论、回答：无衬线正文 15px / 1.75。衬线只留给大标题：普通屏上小字号的宋体笔画发虚，长回复读着累 */
+.lp-finding, .lp-answer { font: 400 15px/1.75 var(--sans); color: var(--text); overflow-wrap: anywhere; }
 .lp-finding { margin-top: 14px; }
 .lp-finding .lp-pill { margin-right: 4px; }
 .lp-answer { margin-top: 8px; }
@@ -326,12 +335,29 @@ html[data-loop] :is(.lp-answer, .lp-md, .lp-mdv) :not(pre) > code { font-family:
 /* 改动：一张卡片（左边文件图标块、粗体「改了 N 个文件」、下面一行灰字），点卡片开合右侧面板 */
 /* 去盒化：改动卡不再是白底描边卡，只留左边文件图标块当锚点；悬停只提亮图标块和「看改动」 */
 .lp-change { margin-top: 20px; }
+/* 只有等你点头的那一张才抬起来：一屏里唯一有阴影的卡片，批准完就落回正文里 */
+.lp-change.lp-await { padding: 14px 18px 16px; border: 1px solid var(--line); border-radius: 14px; background: var(--card); box-shadow: var(--lift); }
+.lp-change.lp-await .lp-art { max-width: none; }
+.lp-change.lp-await .lp-decide .notice, .lp-change.lp-await .lp-cmd { background: var(--panel2); }
+/* 三环：写完、检查、你批准。前两环扣上，第三环开口等你；批准后合上并一起变绿 */
+svg.lp-rings { width: 56px; height: 32px; flex: none; overflow: visible; fill: none; --ring-bg: var(--panel); }
+.lp-await svg.lp-rings { --ring-bg: var(--card); }
+.lp-rings .gap { stroke: var(--ring-bg); stroke-width: 3.9; }
+.lp-rings .ln { stroke: var(--quiet); stroke-width: 2.4; stroke-linecap: round; }
+.lp-rings .r3 .ln, .lp-rings .ov .ln { stroke-linecap: butt; }
+.lp-rings .on .ln { stroke: var(--text-2); }
+.lp-rings .open .ln { stroke-dasharray: 75 25; }
+.lp-rings .open .pt { fill: var(--quiet); }
+.lp-rings .run .ln { stroke: var(--lp-accent); } .lp-rings .run .pt { fill: none; }
+.lp-rings .you .ln { stroke: var(--warn); } .lp-rings .you .pt { fill: var(--warn); }
+.lp-rings .bad .ln { stroke: var(--bad); } .lp-rings .bad .pt { fill: var(--bad); }
+.lp-rings.all .on .ln { stroke: var(--ok); }
+.lp-rings.join .r3 .ln { animation: lp-ring-join var(--dur-3) var(--ease-out); }
+@keyframes lp-ring-join { from { stroke-dasharray: 75 25; stroke: var(--warn); } to { stroke-dasharray: 100 0; } }
+@media (prefers-reduced-motion: reduce) { .lp-rings.join .r3 .ln { animation: none; } }
 .lp-art { display: flex; align-items: center; gap: 12px; width: 100%; max-width: 440px; padding: 6px 0; border: 0; border-radius: 0; background: none;
   color: var(--text); text-align: left; font: inherit; cursor: pointer; }
-.lp-art:hover .ic { background: var(--hover); color: var(--text); }
 .lp-art:hover .go { color: var(--text); text-decoration: underline; text-underline-offset: 2px; }
-.lp-art .ic { width: 40px; height: 40px; border-radius: 9px; background: var(--panel2); color: var(--muted); display: grid; place-items: center; flex: none; }
-.lp-art .ic svg { width: 18px; height: 18px; }
 .lp-art .w { flex: 1; min-width: 0; line-height: 1.35; }
 .lp-art .w b { display: block; font-size: var(--fs-body); font-weight: 600; }
 .lp-art .w small { display: block; margin-top: 2px; font-size: 12.5px; color: var(--muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
@@ -453,7 +479,7 @@ html.lp-khint .lp-row[data-kn]::after { content: attr(data-kn); position: absolu
 /* 弹窗里填回了上次没交的草稿（LPUX.dlgDraft） */
 .lp-dlg-draft { margin: 0 0 8px; font-size: var(--fs-small); color: var(--muted); }
 .lp-dlg-clear { padding: 0; border: 0; background: none; font: inherit; color: var(--lp-link); cursor: pointer; text-decoration: underline; text-underline-offset: 2px; }
-.lp-box { max-width: 680px; margin: 0 auto; border: 1px solid var(--line-2); border-radius: 20px; background: var(--card); }
+.lp-box { max-width: 680px; margin: 0 auto; border: 1px solid var(--line-2); border-radius: 20px; background: var(--card); box-shadow: var(--lift); }
 .lp-box:has(textarea:focus-visible) { border-color: var(--focus-line); box-shadow: 0 0 0 4px var(--focus-halo), 0 0 16px 4px var(--focus-glow); }
 .lp-box textarea { display: block; width: 100%; border: 0; border-radius: 20px 20px 0 0; resize: none; background: none; padding: 14px 16px 4px; min-height: 52px; outline: none;
   color: var(--text); font: 15px/1.6 var(--sans); box-shadow: none; }
@@ -461,6 +487,10 @@ html.lp-khint .lp-row[data-kn]::after { content: attr(data-kn); position: absolu
 .lp-box textarea[aria-busy="true"] { color: var(--muted); cursor: progress; } /* 正在派单：字留着但先锁住 */
 .lp-box textarea::placeholder { color: var(--muted); }
 .lp-bar { display: flex; align-items: center; gap: 2px; padding: 4px 10px 10px; flex-wrap: wrap; }
+/* 任务页那一排带一段说明字：说明让位、省略，发送键永远留在右端同一行 */
+.lp-bar:has(> .lp-static) { flex-wrap: nowrap; }
+.lp-bar > .lp-static { flex: 0 1 auto; min-width: 0; }
+.lp-bar:has(> .lp-static) > .lp-hint { flex: 0 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .lp-chip { height: 30px; display: inline-flex; align-items: center; gap: 4px; padding: 0 8px; border: 0; border-radius: 8px; background: none; color: var(--muted); font-size: var(--fs-ui);
   cursor: pointer; max-width: 220px; width: auto; min-height: 0; box-shadow: none; }
 select.lp-chip { appearance: none; -webkit-appearance: none; field-sizing: content; padding-right: 22px; text-overflow: ellipsis;
@@ -507,6 +537,9 @@ select.lp-chip option { color: var(--text); background: var(--card); }
 .lp-ob li .a { flex: none; display: flex; align-items: center; gap: 6px; }
 @media (max-width: 560px) { .lp-ob li { flex-wrap: wrap; } .lp-ob li .a { margin-left: 32px; } }
 .lp-sr { position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0 0 0 0); white-space: nowrap; }
+/* 四步都做完：只留一行，不再占半屏 */
+.lp-newcol > .lp-ob.lp-ob-all { width: fit-content; margin-top: 28px; }
+.lp-ob-all .lp-ob-h > svg { width: 14px; height: 14px; color: var(--ok-text); fill: none; stroke: currentColor; stroke-width: 2.4; }
 .lp-newcol > .lp-gap { margin-top: 32px; text-align: center; font-size: var(--fs-small); line-height: 1.8; color: var(--quiet); }
 .lp-newcol > .lp-recent { margin-top: 28px; }
 
@@ -578,6 +611,31 @@ select.lp-chip option { color: var(--text); background: var(--card); }
 /* 改动里的批注：不再是黄底黄框的小盒子，换成左侧一道暖色竖线 + 很淡的底，意思不变 */
 html[data-loop] .lp-ws .fl-diff .fl-note { border: 0; border-left: 2px solid color-mix(in srgb, var(--warn) 55%, transparent); border-radius: 0; background: color-mix(in srgb, var(--warn) 8%, transparent); }
 .lp-ws .fl-dtools { border-bottom: 1px solid var(--hairline); }
+/* 看改动的分段控件：和 .lp-seg 一个样子；「自动换行」是偏好，退到右边当文字按钮 */
+html[data-loop] .fl-seg { gap: 2px; padding: 2px; border: 0; border-radius: 8px; background: var(--panel2); overflow: visible; }
+html[data-loop] .fl-seg .btn { height: 26px; min-height: 26px; padding: 0 10px; border: 0; border-radius: 6px; background: none; box-shadow: none; color: var(--muted); font-size: 12.5px; }
+html[data-loop] .fl-seg .btn:hover { color: var(--text); }
+html[data-loop] .fl-seg .btn[aria-pressed="true"] { background: var(--card); color: var(--text); font-weight: 500; box-shadow: 0 1px 2px color-mix(in srgb, #000 12%, transparent); }
+html[data-loop] .fl-dtools > .btn[aria-pressed] { margin-left: auto; border-color: transparent; background: none; box-shadow: none; color: var(--muted); font-size: 12.5px; }
+html[data-loop] .fl-dtools > .btn[aria-pressed]:hover { color: var(--text); background: var(--hover); }
+html[data-loop] .fl-dtools > .btn[aria-pressed="true"] { color: var(--text); }
+/* 改动正文：字用墨色，增删只靠淡底 + 左边一道细条，语法色才看得清；改动的那几个字再深一档 */
+html[data-loop] .fl-diff { background: var(--card); font: 12.5px/1.65 var(--mono); }
+html[data-loop] .fl-diff :is(.add, .del) { color: var(--text); }
+html[data-loop] .fl-diff .add { background: color-mix(in srgb, var(--ok) 9%, transparent); }
+html[data-loop] .fl-diff .del { background: color-mix(in srgb, var(--bad) 8%, transparent); }
+html[data-loop] .fl-diff .add:not(.fl-sel) { box-shadow: inset 2px 0 0 color-mix(in srgb, var(--ok) 70%, transparent); }
+html[data-loop] .fl-diff .del:not(.fl-sel) { box-shadow: inset 2px 0 0 color-mix(in srgb, var(--bad) 62%, transparent); }
+html[data-loop] .fl-diff .fl-sel { background: var(--accent-soft); }
+html[data-loop] .fl-diff .add .wd { background: color-mix(in srgb, var(--ok) 17%, transparent); }
+html[data-loop] .fl-diff .del .wd { background: color-mix(in srgb, var(--bad) 15%, transparent); }
+html[data-loop] .fl-diff .add i.sg { color: var(--ok-text); } html[data-loop] .fl-diff .del i.sg { color: var(--bad-text); }
+html[data-loop] .fl-diff .at { padding-top: 5px; padding-bottom: 5px; background: var(--panel); color: var(--quiet); font-family: var(--sans); font-size: var(--fs-small); }
+html[data-loop] .fl-diff .fl-fh { background: var(--panel2); font: var(--fs-ui)/1.5 var(--sans); font-variant-numeric: tabular-nums; }
+html[data-loop] .fl-diff .fl-fh b { font-weight: 600; }
+html[data-loop] .fl-diff i.tk { color: var(--syn-k); } html[data-loop] .fl-diff i.ts { color: var(--syn-s); }
+html[data-loop] .fl-diff i.tn { color: var(--syn-n); } html[data-loop] .fl-diff i.tf { color: var(--syn-f); } html[data-loop] .fl-diff i.tc { color: var(--syn-c); }
+html[data-loop] .fl-diff i.tc.wd { color: var(--text-2); }
 .lp-ws .fl-rounds, .lp-ws .fl-used { margin: 0; padding: 8px 16px; flex: none; border-bottom: 1px solid var(--hairline); max-height: 40vh; overflow: auto; }
 .lp-ws .fl-used { border-radius: 0; }
 .lp-sub .lp-mile { color: var(--muted); }
@@ -815,7 +873,7 @@ html[data-loop] .tm-frame.active[style*="--idc"], html[data-loop] .tm-frame.lead
 /* ---- 第 6 批 回环主界面（O2 需要你处理、C7 工具卡、C6 拖宽、C5 锁参数、C4 上下文环、O4 拖文件） ---- */
 .lp-needs-h { color: var(--text); }
 .lp-needs-n { min-width: 18px; height: 18px; padding: 0 5px; border-radius: 9px; background: var(--bad); color: var(--on-accent); font-size: var(--fs-small); line-height: 18px; text-align: center; font-variant-numeric: tabular-nums; }
-.lp-dot.off { border: 1.5px dashed var(--muted); }
+.lp-dot.off { border: 1.5px dashed var(--muted); transform: none; }
 .lp-need .m { color: var(--muted); }
 
 .lp-tools { margin-top: 8px; font-size: var(--fs-ui); color: var(--muted); }
@@ -865,13 +923,16 @@ html.lp-dragging, html.lp-dragging * { cursor: col-resize !important; user-selec
   background: color-mix(in srgb, var(--card) 88%, var(--lp-accent)); color: var(--lp-accent); font-size: var(--fs-ui); font-weight: 500; pointer-events: none; }
 .lp-filedrag .lp-dropmask { display: grid; }
 /* 新任务示范胶囊：低视觉重量，输入框正下方 */
-.lp-newcol > .lp-eg { margin-top: 12px; display: flex; flex-wrap: wrap; justify-content: center; gap: 8px; }
-.lp-eg[hidden] { display: none; }
+.lp-newcol > .lp-starts { margin-top: 16px; display: flex; flex-wrap: wrap; justify-content: center; gap: 8px; }
+.lp-starts > :is(.lp-eg, .lp-video-chips) { display: contents; }
+.lp-starts > .lp-video-chips > span { position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0 0 0 0); white-space: nowrap; }
+.lp-starts > .lp-video-chips .lp-egb::before { content: '▸'; margin-right: 5px; font-size: 10px; color: var(--quiet); }
+.lp-starts > .lp-eg[hidden], .lp-eg[hidden] { display: none; }
 .lp-egb { height: 28px; padding: 0 12px; border: 1px solid var(--line); border-radius: 14px; background: none; color: var(--muted); font: var(--fs-small)/1 var(--sans); cursor: pointer; }
 .lp-egb:hover { border-color: var(--line-2); color: var(--text); background: var(--hover); }
-/* 等你处理：琥珀三角叹号 */
+/* 等你处理：琥珀色的环缺一口，缺口里亮着一点（和 .lp-dot.wait 同一个样子，大一号） */
 .lp-needic { display: inline-grid; place-items: center; width: 14px; height: 14px; flex: none; color: var(--warn); }
-.lp-needic svg { width: 14px; height: 14px; fill: none; stroke: currentColor; stroke-width: 2.2; stroke-linecap: round; stroke-linejoin: round; }
+.lp-needic svg { width: 14px; height: 14px; fill: none; stroke: currentColor; stroke-width: 3.4; stroke-linecap: round; stroke-linejoin: round; }
 .lp-tab.need { color: var(--warn-text); }
 /* 标签栏末尾：刚关的 / N 待处理 */
 .lp-tabx { height: 26px; display: inline-flex; align-items: center; gap: 5px; padding: 0 9px; border: 1px solid var(--line); border-radius: 8px; background: none; color: var(--muted); font: 12.5px/1 var(--sans); cursor: pointer; white-space: nowrap; }

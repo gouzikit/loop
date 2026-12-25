@@ -650,7 +650,25 @@ pre.lg-out { max-height: calc(100vh - 290px); min-height: 240px; overflow: auto;
 .fl-st { font-family: var(--mono); font-size: 11px; }
 .fl-st.A { color: var(--ok-text); } .fl-st.D { color: var(--bad-text); } .fl-st.M { color: var(--warn-text); } .fl-st.R { color: var(--k-a5d6ff); }
 .fl-diff { margin: 0; background: var(--bg); border: 1px solid var(--line); border-radius: 6px; padding: 8px 0; font: 12px/1.5 ui-monospace, Consolas, monospace; max-height: 460px; overflow: auto; white-space: pre; }
-.fl-diff span { display: inline-block; min-width: 100%; padding: 0 12px; }
+.fl-diff { display: grid; grid-template-columns: minmax(100%, max-content); align-content: start; }
+.fl-diff.fl-wrap, .fl-diff.fl-split { grid-template-columns: minmax(0, 1fr); }
+.fl-diff span { display: block; min-width: 0; padding: 0 12px; }
+.fl-diff span.fl-quiet { display: none; }
+.fl-diff:has(> .fl-fh) { padding-top: 0; }
+/* 双列行号：旧 | 新，只画在伪元素里。折行时代码自己对齐，不钻到行号底下 */
+.fl-diff > span[data-l] { position: relative; padding-left: calc(9ch + 32px); }
+.fl-diff > span[data-l]::before, .fl-diff > span[data-l]::after { position: absolute; top: 0; width: 4.5ch; text-align: right; color: var(--muted); opacity: .75; user-select: none; pointer-events: none; }
+.fl-diff > span[data-l]::before { content: attr(data-o); left: 4px; }
+.fl-diff > span[data-l]::after { content: attr(data-l); left: calc(4.5ch + 8px); }
+.fl-diff i { font-style: normal; }
+.fl-diff i.sg { display: inline-block; width: 14px; margin-left: -14px; user-select: none; }
+.fl-diff .wd { border-radius: 2px; }
+.fl-diff .add .wd { background: color-mix(in srgb, var(--ok) 26%, transparent); } .fl-diff .del .wd { background: color-mix(in srgb, var(--bad) 24%, transparent); }
+.fl-diff span.fl-fh { position: sticky; top: 0; z-index: 1; display: flex; align-items: baseline; gap: 0; padding: 7px 12px; background: var(--panel2); color: var(--text); white-space: nowrap; }
+.fl-diff .fl-fh em { font-style: normal; color: var(--muted); min-width: 0; overflow: hidden; text-overflow: ellipsis; }
+.fl-diff .fl-fh em.st { margin-left: 10px; flex: none; }
+.fl-diff .fl-fh .n { margin-left: auto; padding-left: 16px; flex: none; }
+.fl-diff .at .hk { margin-right: 12px; } .fl-diff .at .hx { opacity: .8; }
 .fl-diff .add { background: color-mix(in srgb, var(--ok) 15%, transparent); color: var(--k-aff5b4); } .fl-diff .del { background: color-mix(in srgb, var(--bad) 15%, transparent); color: var(--k-ffdcd7); }
 .fl-diff .at { color: var(--k-a5d6ff); } .fl-diff .h { color: var(--muted); }
 @media (max-width: 1100px) { .fl-grid { grid-template-columns: 1fr; } }
@@ -818,7 +836,7 @@ pre.lg-out { max-height: calc(100vh - 290px); min-height: 240px; overflow: auto;
 .fl-vsum { margin: 2px 0 6px; }
 .fl-diff.fl-wrap { white-space: pre-wrap; word-break: break-all; }
 .fl-diff.fl-nowrap { white-space: pre; }
-.fl-diff span.fl-hide, .fl-diff.fl-split > span.fl-hide { display: none; }
+.fl-diff span.fl-hide, .fl-diff.fl-split > span.fl-hide, .fl-diff > span[data-l].fl-hide { display: none; }
 .fl-diff span.fl-seenh { opacity: .6; }
 .fl-diff span.fl-seenh::after { content: '  ✓ 已看，内容已折叠'; color: var(--muted); }
 .fl-diff span.fl-sel { box-shadow: inset 3px 0 0 var(--accent); background: color-mix(in srgb, var(--accent) 14%, transparent); }
@@ -826,13 +844,15 @@ pre.lg-out { max-height: calc(100vh - 290px); min-height: 240px; overflow: auto;
 .fl-diff i.ts { font-style: normal; color: var(--k-a5d6ff); }
 .fl-diff i.tn { font-style: normal; color: var(--k-79c0ff); }
 .fl-diff i.tc { color: var(--muted); }
+.fl-diff i.tf { color: var(--k-d2a8ff); }
 .fl-diff.fl-split > span { display: block; }
+.fl-diff.fl-split > span.fl-quiet { display: none; } .fl-diff.fl-split > span.fl-fh { display: flex; }
 .fl-diff span.sp { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); padding: 0; }
-.fl-diff span.sp > .sc { min-width: 0; padding: 0 8px 0 0; overflow: hidden; }
+.fl-diff span.sp > .sc { position: relative; min-width: 0; padding: 0 8px 0 calc(4.5ch + 16px); overflow: hidden; }
 .fl-diff.fl-nowrap span.sp > .sc { text-overflow: ellipsis; }
 .fl-diff span.sp > .sc + .sc { border-left: 1px solid var(--line); }
 .fl-diff .sc.emp { background: color-mix(in srgb, var(--muted) 6%, transparent); }
-.fl-diff .sc i.ln { display: inline-block; width: 4.5ch; margin-right: 8px; padding-right: 4px; text-align: right; font-style: normal; color: var(--muted); opacity: .7; user-select: none; }
+.fl-diff .sc i.ln { position: absolute; left: 0; top: 0; width: 4.5ch; text-align: right; font-style: normal; color: var(--muted); opacity: .7; user-select: none; }
 .fl-files .fl-fw, .lp-fw { display: inline-flex; align-items: center; gap: 2px; }
 /* 很深的路径：标签在卡片里折行，不被改动区的 overflow: clip 切掉 */
 .fl-files .fl-fw { max-width: 100%; min-width: 0; }

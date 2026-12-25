@@ -840,6 +840,19 @@ html.lp-narrow .lp-ws .lp-diff span.cl {
   padding-bottom: 4px;
   min-height: 32px;
 }
+/* 窄屏只留一列行号（改后的），宽度让给代码 */
+html.lp-narrow .fl-diff > span[data-l] {
+  padding-left: calc(4.5ch + 24px);
+}
+html.lp-narrow .fl-diff > span[data-l]::before {
+  display: none;
+}
+html.lp-narrow .fl-diff > span[data-l]::after {
+  left: 2px;
+}
+html.lp-narrow .lp-ws .lp-diff > span.cl[data-l]::after {
+  top: 4px;
+}
 html.lp-narrow .lp-ws .fl-diff .fl-note {
   padding: 6px 12px;
   font-size: var(--fs-ui);

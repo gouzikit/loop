@@ -1732,3 +1732,14 @@ test('上一条还在派单时再点发送要说明；别的机器上的单不�
   assert.match(info('vps'), /不是仓库/); assert.doesNotMatch(info('exec-la'), /不是仓库/);
   assert.match(info('vps'), /data-lp-nav="tools"/);
 });
+
+test('审单卡三环：等你时第三环开口、卡片抬起；亲眼看着批准的才合拢，刷新进来的已批准单不播', () => {
+  const h = task(), base = { fileList: [{ path: 'a.js', add: 1, del: 0 }], files: 1, verify: 'npm test', verifyResult: { code: 0 } };
+  const draw = (id, status) => { const d = { ...sample(id, status), ...base }; return h.colHtml(id, d, d); };
+  const wait = draw('jr1', 'awaiting');
+  assert.match(wait, /lp-change lp-await/); assert.match(wait, /class="r3 open you"/); assert.match(wait, /写完了，检查通过，等你批准/);
+  const done = draw('jr1', 'applied');
+  assert.doesNotMatch(done, /lp-await/); assert.match(done, /class="r3 on"/); assert.match(done, /class="lp-rings all join"/); assert.match(done, /你已批准/);
+  assert.match(draw('jr2', 'applied'), /class="lp-rings all"/);
+  assert.match(draw('jr3', 'rejected'), /你拒绝了/);
+});

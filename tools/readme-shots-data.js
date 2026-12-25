@@ -273,6 +273,7 @@ function route(state, method, p, q, body) {
   }
   // 额度（loop-pages.js 的 wins() 换算）：Codex 回 five_hour / weekly 的已用百分比，Claude 走 /usage 回 utilization
   if (p === '/api/vps/ai/quota' && method === 'GET') return { at: NOW, data: { plan: 'plus', five_hour: { percent: 22, resetsAt: NOW + 160 * M }, weekly: { percent: 41, resetsAt: NOW + 3 * 864e5 } } };
+  if (p === '/api/vps-hosts' && method === 'GET') return { list: [] }; // 设置页「执行机（VPS）」：还没添加
   if (p === '/api/vps/usage' && method === 'GET') return { at: NOW, data: { five_hour: { utilization: 18, resets_at: new Date(NOW + 130 * M).toISOString() }, seven_day: { utilization: 35, resets_at: new Date(NOW + 4 * 864e5).toISOString() } } };
   if (flow === null) return undefined;
   if (flow === 'cloud') {

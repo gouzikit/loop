@@ -2214,7 +2214,7 @@
       if (open) {
         const chunk = byFile.get(f.path) || (f.from && byFile.get(f.from)) || '';
         const diff = chunk && typeof flDiffHtml === 'function'
-          ? `<pre class="fl-diff lp-diff ${wrap ? 'fl-wrap' : 'fl-nowrap'}" data-vf="${esc(f.path)}">${flDiffHtml(chunk, '', { job: '', split: false })}</pre>`
+          ? `<pre class="fl-diff lp-diff ${wrap ? 'fl-wrap' : 'fl-nowrap'}" data-vf="${esc(f.path)}">${flDiffHtml(chunk, '', { job: '', split: false, bar: false })}</pre>`
           : `<p class="cm-none">${f.bin ? '二进制文件，不显示行级差异' : d.previewCut ? '改动太长，这个文件没显示出来' : '这个文件没有可显示的文字差异'}</p>`;
         const revBtn = fileCan && narrow ? `<div class="cm-vf-acts"><button type="button" class="btn sm ghost cm-vf-rev" ${revAttrs}>${I.back}撤销</button></div>` : '';
         body = `<div class="cm-vf-body">${revBtn}${diff}</div>`;
