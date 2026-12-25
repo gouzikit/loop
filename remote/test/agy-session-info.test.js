@@ -11,7 +11,7 @@ function fakeAgy(sessionResult) {
   const box = { child: null };
   const driver = createCodeDriver({
     bins: { agy: process.execPath },
-    execFileSync: () => '1.6.1',
+    execCli: () => '1.6.1',
     spawn() {
       const reply = (id, result) => setImmediate(() => box.child.stdout.emit('data', JSON.stringify({ jsonrpc: '2.0', id, result }) + '\n'));
       const stdin = Object.assign(new EventEmitter(), {

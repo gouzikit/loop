@@ -89,7 +89,7 @@ async function agyTurn(t, h, sid, promptText) {
   const driver = createCodeDriver({
     HOME: h,
     bins: { agy: process.execPath },
-    execFileSync: () => '1.0.0',
+    execCli: () => '1.0.0',
     spawn() {
       const stdin = Object.assign(new EventEmitter(), {
         writes: [],

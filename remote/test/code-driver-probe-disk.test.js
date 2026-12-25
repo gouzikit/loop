@@ -8,7 +8,7 @@ const path = require('node:path');
 const readline = require('node:readline');
 const { EventEmitter } = require('node:events');
 const { PassThrough } = require('node:stream');
-const { createCodeDriver } = require('../code-driver');
+const { createCodeDriver, runCli } = require('../code-driver');
 
 // 轮询等条件成立，不硬等固定时间
 async function until(ok, ms = 5000) {
@@ -52,7 +52,7 @@ function setup(t) {
   const file = path.join(dir, 'conf', 'flow', 'exec-probe-cache.json');
   const io = {
     dir, file, claudeBin, agyBin,
-    claudeSpawns: 0, agySpawns: 0,
+    claudeSpawns: 0, agySpawns: 0, helps: 0, helpGate: null, helpFail: false,
     gate: null, // 设成 deferred() 时，假 CLI 在放行前不回探测结果
     claudeTools: ['Read', 'Edit', 'Bash'], claudeFail: false,
     agyModes: ['default', 'accept-edits', 'auto'], agyFail: false,
@@ -87,15 +87,20 @@ function setup(t) {
     return p;
   }
   // --help 不给 --mode 取值列表，反重力才会走 ACP 会话探测
-  const execFileSync = (exe) => (exe === claudeBin
+  const execCli = async (exe) => {
+    io.helps++;
+    if (io.helpGate) await io.helpGate.promise;
+    if (io.helpFail) throw Error('超时');
+    return exe === claudeBin
     ? 'claude 2.1.0\n  --permission-mode <mode> (default, auto)\n  --permission-prompt-tool <tool>\n'
-    : 'agy 1.5.27\n  --help  Show help\n');
+    : 'agy 1.5.27\n  --help  Show help\n';
+  };
   io.make = (extra = {}) => {
     const driver = createCodeDriver({
       HOME: dir,
       CONF_DIR: path.join(dir, 'conf'),
       bins: { claude: claudeBin, agy: agyBin, codex: '' },
-      spawn, execFileSync, killTree: () => {},
+      spawn, execCli, killTree: () => {},
       probeCacheFile: file,
       ...extra,
     });
@@ -216,7 +221,8 @@ test('探测失败不落盘；坏文件当空，照旧探测并写回好文件',
   await d.ensureAllProbed();
   assert.equal(d.getCachedClaudeToolsProbe('claude', io.claudeBin).ok, false);
   assert.equal((await d.probeAcpAvailableModes('agy', io.agyBin)).supportsAuto, false);
-  assert.equal(fs.existsSync(io.file), false, '失败结果不写盘');
+  assert.equal(claudeKey(io), undefined, '失败结果不写盘');
+  assert.equal(agyKey(io), undefined, '失败结果不写盘');
 
   fs.mkdirSync(path.dirname(io.file), { recursive: true });
   fs.writeFileSync(io.file, '{坏的 json');
@@ -253,4 +259,82 @@ test('注入的 cliCaps 优先于盘上结果；不给落盘位置时不读不�
   assert.equal(io.claudeSpawns, 1);
   assert.equal(io.agySpawns, 1);
   assert.equal(fs.existsSync(io.file), false);
+});
+
+test('帮助也落盘：再启动不起任何进程就能答，读的时候从不起进程', async (t) => {
+  const io = setup(t);
+  const cold = io.make();
+  assert.deepEqual(cold.cliInfo('claude', io.claudeBin), {});
+  assert.equal(cold.gateSupport('claude', 'ask').ok, false, '没查到就先存底再开跑');
+  assert.equal(io.helps, 0, '读只看缓存');
+  await cold.ensureAllProbed();
+  assert.equal(io.helps, 2);
+
+  io.helps = 0; io.claudeSpawns = 0; io.agySpawns = 0;
+  const d = io.make({ probeRefreshDelay: 60e3 });
+  await d.ensureAllProbed();
+  assert.equal(d.cliInfo('claude', io.claudeBin).supportsPromptTool, true);
+  assert.equal(d.permModesFor('agy').auto.supported, true);
+  for (let i = 0; i < 20; i++) await new Promise((r) => setImmediate(r));
+  assert.deepEqual([io.helps, io.claudeSpawns, io.agySpawns], [0, 0, 0], '复探没到点');
+});
+
+test('查帮助不挡主线程，同时来的只查一次', async (t) => {
+  const io = setup(t);
+  io.helpGate = deferred();
+  const d = io.make();
+  const both = Promise.all([d.ensureCli('claude', io.claudeBin), d.ensureCli('claude', io.claudeBin)]);
+  for (let i = 0; i < 20; i++) await new Promise((r) => setImmediate(r)); // 还卡着，主线程照跑
+  assert.equal(io.helps, 1);
+  io.helpGate.release();
+  const [a, b] = await both;
+  assert.equal(a.version, '2.1.0');
+  assert.equal(a, b);
+});
+
+test('帮助没查成不当结果记：一分钟内不重试，之后能恢复；盘上的模式照用', async (t) => {
+  const io = setup(t);
+  await io.make().ensureAllProbed();
+  const disk = io.disk();
+  for (const k of Object.keys(disk.entries)) if (k.startsWith('help ')) delete disk.entries[k];
+  fs.writeFileSync(io.file, JSON.stringify(disk));
+  io.helpFail = true; io.helps = 0;
+  const d = io.make({ probeRefreshDelay: 60e3 });
+  assert.deepEqual(await d.ensureCli('claude', io.claudeBin), {});
+  await d.ensureCli('claude', io.claudeBin);
+  assert.equal(io.helps, 1);
+  assert.equal((await d.probeAcpAvailableModes('agy', io.agyBin)).supportsAuto, true, '版本没查到也认盘上的模式');
+  assert.equal(Object.keys(io.disk().entries).some((k) => k.startsWith('help ')), false);
+
+  io.helpFail = false;
+  const real = Date.now;
+  t.mock.method(Date, 'now', () => real() + 61e3);
+  assert.equal((await d.ensureCli('claude', io.claudeBin)).version, '2.1.0');
+});
+
+test('运行中更新了程序：下次查会重查，不用旧帮助', async (t) => {
+  const io = setup(t);
+  const d = io.make();
+  await d.ensureCli('claude', io.claudeBin);
+  await d.ensureCli('claude', io.claudeBin);
+  assert.equal(io.helps, 1);
+  fs.appendFileSync(io.claudeBin, '-new');
+  await d.ensureCli('claude', io.claudeBin);
+  assert.equal(io.helps, 2);
+});
+
+test('runCli：拿到输出、带回错误输出、超时连子进程一起结束', async (t) => {
+  const run = (code, opts) => runCli(process.execPath, ['-e', code], opts);
+  assert.equal(await run("process.stdout.write('你好')"), '你好');
+  await assert.rejects(run("process.stderr.write('unknown x'); process.exitCode = 2"), (e) => /退出码 2/.test(e.message) && e.stderr === 'unknown x');
+  await assert.rejects(runCli(path.join(os.tmpdir(), '没有这个程序.exe'), []), /ENOENT/);
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'run-cli-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const pidFile = path.join(dir, 'pid');
+  // 外层起一个占着管道的内层，模拟 npm 包装脚本
+  const inner = `require('fs').writeFileSync(${JSON.stringify(pidFile)}, String(process.pid)); setInterval(() => {}, 1000)`;
+  const outer = `require('child_process').spawn(process.execPath, ['-e', ${JSON.stringify(inner)}], { stdio: 'inherit' })`;
+  await assert.rejects(run(outer, { timeout: 3000 }), /超时/);
+  const pid = Number(fs.readFileSync(pidFile, 'utf8'));
+  await until(() => { try { process.kill(pid, 0); return false; } catch { return true; } });
 });

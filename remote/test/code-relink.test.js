@@ -102,7 +102,7 @@ const DONE = "n('item/completed', { item: { type: 'agentMessage', id: 'm', text:
 function codex(t, turn, stallMs = 400) {
   const keep = setInterval(() => {}, 60000); t.after(() => clearInterval(keep));
   const x = setup(t, 'codex', CODEX(turn));
-  const driver = createCodeDriver({ bins: { codex: process.execPath }, execFileSync: () => '1.0.0', stallMs,
+  const driver = createCodeDriver({ bins: { codex: process.execPath }, execCli: () => '1.0.0', stallMs,
     spawn: (_exe, _args, o) => cp.spawn(process.execPath, [x.file], { ...o, shell: false }) });
   t.after(() => driver.close());
   x.turn = () => driver.runCodexTurn({ sessionId: 's', turnN: 1, executor: 'codex', cwd: x.dir, run: {}, promptText: '原来的问题', permMode: 'ask', permCap: { native: 'untrusted', sandbox: 'read-only' }, ...x.on });

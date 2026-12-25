@@ -175,7 +175,7 @@ module.exports = { WORK, RUNTIME, supported, probe, prepare, command, innerPath,
 
 // Code 是交互式长进程。异步准备好本轮代理和固定的程序前缀后，驱动的同步探测、
 // ACP 和 app-server 也必须经过同一层 bwrap；只允许在程序名之后追加参数。
-async function codeTurn({ state, owner, spec, work, refs, imgDir, bin, resourceLimits, spawn, execFileSync, upstream = '' }) {
+async function codeTurn({ state, owner, spec, work, refs, imgDir, bin, resourceLimits, spawn, execCli, upstream = '' }) {
   const { executor, slot = 'default' } = spec;
   const { protocol } = require('../remote/code-driver.js').DRIVERS[executor];
   const { limitCommand } = require('../remote/platform/linux.js');
@@ -265,7 +265,7 @@ async function codeTurn({ state, owner, spec, work, refs, imgDir, bin, resourceL
     }
     return { close, refDirs, imageDir, sensitive: login.sensitive, driverOptions: {
       HOME: workerHome, permSocket, getBins: () => ({ [executor]: bin }), baseEnv: () => ({}),
-      spawn: wrap(spawn || child.spawn), execFileSync: wrap(execFileSync || child.execFileSync),
+      spawn: wrap(spawn || child.spawn), execCli: wrap(execCli || require('../remote/code-driver.js').runCli),
     } };
   } catch (e) { await close(); throw e; }
 }

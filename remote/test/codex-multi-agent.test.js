@@ -14,7 +14,7 @@ async function replay(t, events) {
   let child, lastMainDone = false, closedEarly = false;
   const driver = createCodeDriver({
     bins: { codex: process.execPath },
-    execFileSync: () => '1.0.0',
+    execCli: () => '1.0.0',
     spawn() {
       const stdin = Object.assign(new EventEmitter(), {
         writes: [],

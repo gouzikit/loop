@@ -23,7 +23,6 @@ const { accountHome } = require('./node-proto.js');
 const { agyEnv, executable: accountCliExecutable } = require('./platform/account-cli.js');
 const { open: openAcp, connect: connectAcp } = require('./acp-client.js');
 const { createStandby } = require('./acp-standby.js');
-const { track } = require('./stall.js');
 
 // Codex 的用量 → 上下文占用。它的 inputTokens 已含命中缓存 / 写缓存的部分，outputTokens 已含思考（实录 totalTokens = input + output）：
 // 合计不能再加一遍，分项要拆开
@@ -48,6 +47,7 @@ const writeGate = require('./code-write-gate.js');
 // 断线后重连：执行者说「正在重连」以后这么久一点动静都没有，就是连上了却没人回话。Codex 要干等 5 分钟才试下一次、
 // Claude 要 10 分钟（12-23 用真程序实测），所以由回环关掉它重开、续上同一个会话接着做。一轮最多重开 3 次
 const STALL_MS = 120e3, MAX_RELINK = 3;
+const CLI_RETRY_MS = 60e3; // 查帮助没查成（多半是刚开机太慢），隔多久再查
 const RELINK_TEXT = '刚才网络断了，已经重新连上。接着上一条消息没做完的继续做，已经做完的不要重做。';
 const RELINK_NOTE = '连接断了一直没有回应，已经重新连上接着做。';
 const NON_CLAUDE_BREAKDOWN_REASON = '这家 CLI 不提供按来源的分项';
@@ -490,6 +490,31 @@ function isExecSpec(b) {
   return Boolean(b && typeof b === 'object' && typeof b.cmd === 'string' && b.cmd);
 }
 
+// 跑一次命令行程序拿标准输出，不挡主线程。超时结束整棵进程树：npm 包装脚本底下还有真程序，只杀外层会一直等管道。
+// 刚开机 `agy --version` 实测要 22 秒，所以默认等 30 秒。
+function runCli(exe, argv, { timeout = 30e3, kill = platform.killTree, onSpawn, ...opts } = {}) {
+  return new Promise((resolve, reject) => {
+    const p = childProcess.spawn(exe, argv, { ...opts, windowsHide: true, detached: platform.processGroup, stdio: ['ignore', 'pipe', 'pipe'] });
+    const text = { stdout: '', stderr: '' };
+    for (const k of Object.keys(text)) {
+      p[k].setEncoding('utf8');
+      p[k].on('data', (d) => { if (text[k].length < 1 << 20) text[k] += d; });
+    }
+    const fail = (e) => { clearTimeout(timer); reject(Object.assign(e, { stderr: text.stderr })); };
+    const timer = setTimeout(() => {
+      fail(Error('命令行程序超时'));
+      try { kill(p.pid); } catch { /* 可能刚好退出 */ }
+      p.stdout.destroy(); p.stderr.destroy();
+    }, timeout);
+    p.once('error', fail);
+    p.once('close', (code) => {
+      if (code !== 0) return fail(Error('命令行程序退出码 ' + code));
+      clearTimeout(timer); resolve(text.stdout);
+    });
+    onSpawn?.(p);
+  });
+}
+
 function binKeyOf(bin) {
   if (isExecSpec(bin)) return JSON.stringify([bin.cmd, Array.isArray(bin.args) ? bin.args : []]);
   return String(bin || '');
@@ -562,7 +587,7 @@ function createCodeDriver({
   cliCaps = null,
   platformName = process.platform,
   spawn = childProcess.spawn,
-  execFileSync = childProcess.execFileSync,
+  execCli = runCli, // 查帮助、版本用；测试里可换成同步函数
   killTree = platform.killTree,
   accountExecutable = null,
   localAppData = process.env.LOCALAPPDATA || '',
@@ -577,7 +602,8 @@ function createCodeDriver({
   permSocket = '', // Linux 执行节点每轮独享的 Unix 套接字，不开放宿主回环网络
   now = Date.now,
   acpStandby = false, // 反重力跑完一轮后备一个热好的进程（只给本机 Windows 开），见 acp-standby.js
-  probeCacheFile = '', // 慢探测结果落盘位置；不给就只在内存里缓存（与以前一样）
+  probeCacheFile = '', // 探测结果落盘位置；不给就只在内存里缓存
+  probeRefreshDelay = 0, // 用了盘上的结果后，隔多久再后台复探（避开刚开机抢磁盘的时候）
 } = {}) {
   const WIN = platformName === 'win32';
   const resolveAccountExe = accountExecutable || ((tool, home, conf) => (
@@ -591,6 +617,10 @@ function createCodeDriver({
   };
 
   const probeCache = new Map();
+  const probeStamps = new Map(); // 程序 -> 查帮助时的文件大小和修改时间；运行中更新了程序就重查
+  const cliInflight = new Map();
+  const cliFailedAt = new Map();
+  const refreshTimers = new Set();
   const acpProbeInflight = new Map();
   const defaultToolsCache = new Map();
   const defaultToolsInflight = new Map();
@@ -601,7 +631,7 @@ function createCodeDriver({
   const gateHandlers = new Map(); // 写闸门钩子令牌（只能等闸门，不能批准任何操作）-> { sessionId, fn }
   let closed = false;
 
-  // 慢探测（Claude 默认工具、反重力 ACP 模式，各要 5 秒上下）结果落盘：重启后先用盘上的，后台再探一次刷新。
+  // 探测结果（命令行帮助、Claude 默认工具、反重力 ACP 模式）落盘：重启后先用盘上的，后台再探一次刷新。
   // 只存成功结果；程序文件大小 / 修改时间或版本任何一项对不上就当没有，照旧等探测
   let diskProbes = null; // 懒读一次：键 -> { stamp, version, value, at }
   const diskRefreshed = new Set(); // 每个执行者每进程只后台复探一次
@@ -630,10 +660,11 @@ function createCodeDriver({
     return diskProbes;
   }
 
+  // version 为空是帮助没查到，只凭程序文件对得上来认
   function diskProbeGet(executor, bin, stamp, version) {
     if (!probeCacheFile || !stamp) return null;
     const e = diskEntries().get(diskProbeKey(executor, bin));
-    if (!e || typeof e !== 'object' || e.stamp !== stamp || e.version !== String(version || '')) return null;
+    if (!e || typeof e !== 'object' || e.stamp !== stamp || (version && e.version !== String(version))) return null;
     return e.value && typeof e.value === 'object' ? e.value : null;
   }
 
@@ -653,7 +684,11 @@ function createCodeDriver({
     const k = diskProbeKey(executor, bin);
     if (diskRefreshed.has(k) || closed) return;
     diskRefreshed.add(k);
-    Promise.resolve().then(run).catch(() => { /* 后台复探失败不影响已给出的结果 */ });
+    const go = () => Promise.resolve().then(run).catch(() => { /* 后台复探失败不影响已给出的结果 */ });
+    if (!probeRefreshDelay) return void go();
+    const timer = setTimeout(() => { refreshTimers.delete(timer); if (!closed) go(); }, probeRefreshDelay);
+    timer.unref?.();
+    refreshTimers.add(timer);
   }
 
   function killProc(p) {
@@ -830,7 +865,7 @@ function createCodeDriver({
     if (permMode === 'plan') return { ok: true }; // 计划档只读
     if (d.protocol === 'claude-stream') {
       if (permSocket) return { ok: false, why: '沙箱模式还没接钩子' };
-      const probed = probeExecutorCli(executor, resolveBin(executor)) || {};
+      const probed = cliInfo(executor, resolveBin(executor)) || {};
       return probed.supportsSettings ? { ok: true } : { ok: false, why: '这个 Claude 版本不认 --settings，装不了钩子' };
     }
     // Codex「自动」档改工作区不发批准请求；反重力没有能拦的「自动」档：都先存底再开跑
@@ -968,25 +1003,64 @@ function createCodeDriver({
     return env;
   }
 
-  function probeExecutorCli(executor, bin, step) {
-    return track('查 ' + executor + ' 的命令行帮助', () => probeExecutorCliNow(executor, bin, step));
-  }
-  function probeExecutorCliNow(executor, bin, step) {
-    const driver = DRIVERS[executor];
-    if (!driver) return null;
-    if (cliCaps && Object.hasOwn(cliCaps, executor)) {
-      return cliCaps[executor];
-    }
+  // 查和读分开。读（cliInfo）是同步的，只看内存和盘上的结果，不起进程；查（ensureCli）一律异步。
+  // 以前读的时候会当场同步起程序，刚开机一次卡 10–16 秒，整个控制面不回话（12-24 卡顿记录）。
+  function cliInfo(executor, bin) {
+    if (!DRIVERS[executor]) return null;
+    if (cliCaps && Object.hasOwn(cliCaps, executor)) return cliCaps[executor];
     if (!bin) return null;
     const key = binKeyOf(bin);
     if (probeCache.has(key)) return probeCache.get(key);
-    let info = {};
+    const stamp = binStamp(bin), saved = diskProbeGet('help ' + executor, bin, stamp);
+    if (!saved?.probed) return {}; // 还没查过，或刚才没查成
+    probeCache.set(key, saved);
+    probeStamps.set(key, stamp);
+    refreshInBackground('help ' + executor, bin, async () => {
+      const info = await queryCli(executor, bin);
+      if (!info || closed || JSON.stringify(info) === JSON.stringify(saved)) return;
+      probeCache.set(key, info);
+      diskProbePut('help ' + executor, bin, stamp, info.version, info);
+    });
+    return saved;
+  }
+
+  async function ensureCli(executor, bin, step) {
+    if (!DRIVERS[executor] || !bin || (cliCaps && Object.hasOwn(cliCaps, executor))) return cliInfo(executor, bin);
+    const key = binKeyOf(bin), stamp = binStamp(bin);
+    if (probeStamps.has(key) && probeStamps.get(key) !== stamp) { probeCache.delete(key); probeStamps.delete(key); }
+    const known = cliInfo(executor, bin);
+    if (probeCache.has(key)) return known;
+    if (cliInflight.has(key)) { step?.('等已有探测'); return cliInflight.get(key); }
+    if (Date.now() - (cliFailedAt.get(key) ?? -Infinity) < CLI_RETRY_MS) return known;
+    const task = queryCli(executor, bin, step).then((info) => {
+      if (!info) { cliFailedAt.set(key, Date.now()); return known; } // 没查成不当结果记，过一会儿再查
+      cliFailedAt.delete(key);
+      probeCache.set(key, info);
+      probeStamps.set(key, stamp);
+      diskProbePut('help ' + executor, bin, stamp, info.version, info);
+      return info;
+    }).finally(() => cliInflight.delete(key));
+    cliInflight.set(key, task);
+    return task;
+  }
+
+  async function cliOut(exe, argv) {
+    let proc = null;
+    try {
+      return await execCli(exe, argv, { kill: killTree, onSpawn: (p) => { proc = p; activeProbeProcs.add(p); } });
+    } finally { if (proc) activeProbeProcs.delete(proc); }
+  }
+
+  // 真去跑一次 --help（没写版本再跑 --version）；超时、起不来返回 null
+  async function queryCli(executor, bin, step) {
+    const driver = DRIVERS[executor];
+    let info = null;
     try {
       step?.('查程序帮助');
       const [exe, argv] = driver.protocol === 'codex-app-server'
         ? (isExecSpec(bin) ? directCommand(bin, ['app-server', '--help']) : platform.accountCommand(bin, ['app-server', '--help']))
         : directCommand(bin, ['--help']);
-      const out = execFileSync(exe, argv, { encoding: 'utf8', timeout: 5000, windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'] });
+      const out = await cliOut(exe, argv);
       if (driver.protocol === 'claude-stream') {
         const permSection = /--permission-mode[^\n]*(?:\n[^\n-][^\n]*)*/i.exec(out)?.[0] || '';
         const hasPermMode = /--permission-mode/i.test(out);
@@ -997,7 +1071,7 @@ function createCodeDriver({
         if (!version) {
           try {
             const [vExe, vArgv] = directCommand(bin, ['--version']);
-            const vOut = execFileSync(vExe, vArgv, { encoding: 'utf8', timeout: 3000, windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'] });
+            const vOut = await cliOut(vExe, vArgv);
             version = /\b(\d+\.\d+\.\d+(?:[-+][\w.]+)?)\b/.exec(vOut)?.[1] || '';
           } catch { /* --version 不可用时忽略 */ }
         }
@@ -1013,7 +1087,7 @@ function createCodeDriver({
           try {
             step?.('查程序版本');
             const [vExe, vArgv] = directCommand(bin, ['--version']);
-            const vOut = execFileSync(vExe, vArgv, { encoding: 'utf8', timeout: 3000, windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'] });
+            const vOut = await cliOut(vExe, vArgv);
             version = /\b(\d+\.\d+\.\d+(?:[-+][\w.]+)?)\b/.exec(vOut)?.[1] || '';
           } catch { /* --version 不可用时忽略 */ }
         }
@@ -1027,14 +1101,10 @@ function createCodeDriver({
         };
       }
     } catch (e) {
-      if (driver.protocol === 'codex-app-server') {
-        const stderr = String(e?.stderr || '');
-        if (/unrecognized|unknown|invalid/i.test(stderr)) {
-          info = { appServer: false, probed: true };
-        }
+      if (driver.protocol === 'codex-app-server' && /unrecognized|unknown|invalid/i.test(String(e?.stderr || ''))) {
+        info = { appServer: false, probed: true };
       }
     }
-    probeCache.set(key, info);
     return info;
   }
 
@@ -1042,8 +1112,9 @@ function createCodeDriver({
     const driver = DRIVERS[executor];
     if (!driver || driver.protocol !== 'acp' || !bin) return null;
     if (cliCaps && Object.hasOwn(cliCaps, executor)) return cliCaps[executor];
-    const base = probeExecutorCli(executor, bin, step) || {};
-    if (base.helpModeFound || Array.isArray(base.availableModes) || base.acpProbed) return base;
+    const base = await ensureCli(executor, bin, step) || {};
+    const retry = base.acpFailedAt && Date.now() - base.acpFailedAt > 600e3; // 探测失败过，隔十分钟再试
+    if (base.helpModeFound || Array.isArray(base.availableModes) || (base.acpProbed && !retry)) return base;
     const key = binKeyOf(bin);
     if (acpProbeInflight.has(key)) {
       step?.('等已有探测');
@@ -1109,7 +1180,7 @@ function createCodeDriver({
         return next;
       } catch {
         if (background) return probeCache.get(key) || base;
-        const next = { ...base, supportsAuto: false, supportsTurbo: false, acpProbed: true, probed: true };
+        const next = { ...base, supportsAuto: false, supportsTurbo: false, acpProbed: true, acpFailedAt: Date.now(), probed: true };
         probeCache.set(key, next);
         return next;
       } finally {
@@ -1135,7 +1206,7 @@ function createCodeDriver({
       }
       return { ok: false, defaultTools: null, tools: null, reason: null, skipped: true };
     }
-    const probed = probeExecutorCli(executor, bin) || {};
+    const probed = cliInfo(executor, bin) || {};
     const cacheKey = `${binKeyOf(bin)}@${probed.version || 'unknown'}`;
     const hit = defaultToolsCache.get(cacheKey);
     if (hit && !hit.ok && Date.now() - (hit.at || 0) > 600e3) { defaultToolsCache.delete(cacheKey); return null; }
@@ -1173,9 +1244,9 @@ function createCodeDriver({
   async function probeClaudeDefaultTools(executor, bin) {
     const driver = DRIVERS[executor];
     if (!driver || driver.protocol !== 'claude-stream' || !bin) return null;
+    const probed = await ensureCli(executor, bin) || {}; // 先查到版本，工具清单按版本存
     const hit = getCachedClaudeToolsProbe(executor, bin);
     if (hit) return hit;
-    const probed = probeExecutorCli(executor, bin) || {};
     const cacheKey = `${binKeyOf(bin)}@${probed.version || 'unknown'}`;
     if (defaultToolsInflight.has(cacheKey)) return defaultToolsInflight.get(cacheKey);
     const stamp = binStamp(bin);
@@ -1280,7 +1351,7 @@ function createCodeDriver({
     if (!bin) return;
     if (driver.protocol === 'acp') {
       await probeAcpAvailableModes(executor, bin, step);
-    }
+    } else await ensureCli(executor, bin, step);
   }
 
   async function ensureAllProbed() {
@@ -1290,6 +1361,7 @@ function createCodeDriver({
       if (!bin) return;
       if (driver.protocol === 'acp') await probeAcpAvailableModes(id, bin);
       else if (driver.protocol === 'claude-stream') await probeClaudeDefaultTools(id, bin);
+      else await ensureCli(id, bin);
     }));
   }
 
@@ -1297,7 +1369,7 @@ function createCodeDriver({
     const driver = DRIVERS[executor];
     if (!driver) throw fault(400, '不支持的执行者：' + executor);
     const bin = resolveBin(executor);
-    const probed = probeExecutorCli(executor, bin) || {};
+    const probed = cliInfo(executor, bin) || {};
     if (driver.protocol === 'claude-stream') {
       const autoOk = probed.supportsAuto !== false;
       const askOk = probed.supportsPromptTool !== false;
@@ -1489,7 +1561,7 @@ function createCodeDriver({
     let hook = null;
     // 视频文件夹（watchPaths）闸门开了也挂钩子：改大文件之前先完整复制一份（J3）
     if ((gate?.pending || gate?.watchPaths) && permMode !== 'plan') {
-      if (!permSocket && (probeExecutorCli(executor, bin) || {}).supportsSettings) {
+      if (!permSocket && (cliInfo(executor, bin) || {}).supportsSettings) {
         const calls = [];
         const token = registerGateHandler(sessionId, async ({ toolName, toolUseId, path: file }) => {
           if (run.stopped) return { go: false, reason: '本轮已停止' };
@@ -1529,8 +1601,8 @@ function createCodeDriver({
     };
 
     // 这一轮中途能不能再送话进去。命令和 @ 引用照旧走原来的输入方式，免得解析不一样
-    const into = Boolean((probeExecutorCli(executor, bin) || {}).supportsInto) && !/^\s*\/|@/.test(promptText);
-    const partial = Boolean((probeExecutorCli(executor, bin) || {}).supportsPartial);
+    const into = Boolean((cliInfo(executor, bin) || {}).supportsInto) && !/^\s*\/|@/.test(promptText);
+    const partial = Boolean((cliInfo(executor, bin) || {}).supportsPartial);
     let relinks = 0;
     const runOnce = (resumeSid, allowFallback) => new Promise((resolve) => {
       const env = buildExecutorEnv(executor, slot, permSocket ? {
@@ -2204,7 +2276,7 @@ function createCodeDriver({
           probed: true,
         });
         // 真会话看到的模式也落盘：下次启动读能力清单不用再等探测
-        if (availModes.length) diskProbePut(executor, bin, binStamp(bin), (probeExecutorCli(executor, bin) || {}).version, { ...(agentVersion && { version: agentVersion }), availableModes: availModes.map(String) });
+        if (availModes.length) diskProbePut(executor, bin, binStamp(bin), (cliInfo(executor, bin) || {}).version, { ...(agentVersion && { version: agentVersion }), availableModes: availModes.map(String) });
         if (permMode === 'auto' && !availModes.includes(targetMode)) {
           if (availModes.includes('auto')) targetMode = 'auto';
           else if (availModes.includes('turbo')) targetMode = 'turbo';
@@ -2943,6 +3015,8 @@ function createCodeDriver({
       killProc(p);
     }
     activeProbeProcs.clear();
+    for (const timer of refreshTimers) clearTimeout(timer);
+    refreshTimers.clear();
     permHandlers.clear();
     gateHandlers.clear();
     if (permServer) {
@@ -2998,7 +3072,8 @@ function createCodeDriver({
     directCommand,
     acpCommandOf,
     buildExecutorEnv,
-    probeExecutorCli,
+    cliInfo,
+    ensureCli,
     gateSupport,
     probeAcpAvailableModes,
     getCachedClaudeToolsProbe,
@@ -3036,6 +3111,7 @@ function createCodeDriver({
 
 module.exports = {
   createCodeDriver,
+  runCli,
   waitStartup,
   toolOutputText,
   stepExtras,

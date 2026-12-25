@@ -392,7 +392,7 @@ module.exports = function codeSession({
   sideChatAsk = null,
   onEvent = null,
   spawn = childProcess.spawn,
-  execFileSync = childProcess.execFileSync,
+  execCli = undefined, // 查命令行帮助用，不给就用驱动自带的
   bins = {},
   cliCaps = null,
   platformName = process.platform,
@@ -467,7 +467,7 @@ module.exports = function codeSession({
     cliCaps,
     platformName,
     spawn,
-    execFileSync,
+    execCli,
     killTree,
     accountExecutable,
     localAppData,
@@ -478,8 +478,9 @@ module.exports = function codeSession({
     acpMaxTimeout,
     acpStandby: platformName === 'win32' && spawn === childProcess.spawn, // 测试换了 spawn 的不备
     now,
-    // 回环每次启动首个 caps 要等两家慢探测约 5 秒：结果落盘，下次先用盘上的再后台刷新
+    // 回环每次启动首个 caps 要等几家探测：结果落盘，下次先用盘上的，两分钟后再后台刷新
     probeCacheFile: CONF_DIR ? path.join(CONF_DIR, 'flow', 'exec-probe-cache.json') : '',
+    probeRefreshDelay: 120e3,
   });
 
   const sessions = new Map();

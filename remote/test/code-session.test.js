@@ -1241,7 +1241,7 @@ test('手机 Code 新建途中撤回目录授权、发送途中撤销配对，�
 test('手机 Code 能分清反重力冷启动的各段探测，用过同一程序就不重新探测', async t => {
   const cliCaps = { agy: {} }, commands = [];
   const { make, post, get, children } = phoneCode(t, {
-    cliCaps, execFileSync(_exe, args) {
+    cliCaps, execCli(_exe, args) {
       commands.push(args.at(-1));
       return args.at(-1) === '--version' ? '1.2.3' : '没有列出可用档位';
     },

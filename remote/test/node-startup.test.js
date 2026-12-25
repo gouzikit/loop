@@ -267,7 +267,7 @@ test('卡顿记录：迟到够久才报，带上最久的同步操作', () => {
     assert.throws(() => track('等 PowerShell', () => { clockAt += 8000; throw Error('坏'); }), /坏/);
   } finally { performance.now = real; }
   at += 11000; fn(); assert.deepEqual(got, [[10, '最久的一步是等 PowerShell（8 秒）']]);
-  at += 21000; fn(); assert.deepEqual(got[1], [20, '']);
+  at += 21000; fn(); assert.equal(got[1][0], 20); assert.match(got[1][1], /没有哪个同步操作超过 1 秒/);
   stop(); assert.equal(fn, null);
 });
 

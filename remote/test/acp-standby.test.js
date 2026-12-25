@@ -16,7 +16,7 @@ function setup(t, { login = 'refresh-1', behave = () => {}, acpStandby = { enoug
   fs.mkdirSync(path.dirname(token), { recursive: true });
   if (login) signIn(login);
   const driver = createCodeDriver({
-    HOME: home, CONF_DIR: home, bins: { agy: process.execPath }, execFileSync: () => '1.6.1', acpRetryDelay: 0, acpStandby,
+    HOME: home, CONF_DIR: home, bins: { agy: process.execPath }, execCli: () => '1.6.1', acpRetryDelay: 0, acpStandby,
     killTree: async () => {},
     spawn(_exe, _args, opts) {
       const calls = [], n = procs.length;

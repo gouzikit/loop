@@ -65,7 +65,7 @@ function cli(t, cap = true) {
   const io = { killed: 0, code: 0 };
   const opts = {
     bins: { claude: process.execPath }, cliCaps: cap ? { claude: {} } : null,
-    execFileSync: () => '1.0.0',
+    execCli: () => '1.0.0',
     spawn() {
       const p = Object.assign(new EventEmitter(), {
         stdout: new EventEmitter(), stderr: new EventEmitter(), kill() { io.killed++; },
@@ -136,7 +136,7 @@ test('L2-01：每轮独立令牌按令牌绑定会话、不进主进程 env、�
   const driver = createCodeDriver({
     bins: { claude: process.execPath },
     cliCaps: { claude: {} },
-    execFileSync: () => '1.0.0',
+    execCli: () => '1.0.0',
     spawn(_exe, args, opts) {
       const p = Object.assign(new EventEmitter(), {
         stdout: new EventEmitter(), stderr: new EventEmitter(), kill() {},
@@ -238,7 +238,7 @@ test('L2-02：auto-edit 拦 Codex move_path 越界/.git/hooks、Claude 多路径
   const driver = createCodeDriver({
     bins: { claude: process.execPath, codex: process.execPath, agy: process.execPath },
     cliCaps: { claude: {} },
-    execFileSync: () => '1.0.0',
+    execCli: () => '1.0.0',
     spawn(_exe, args) {
       const idx = args.indexOf('--mcp-config');
       if (idx >= 0) claudeTok = JSON.parse(require('node:fs').readFileSync(args[idx + 1], 'utf8')).mcpServers.vpsc_perm.env.VPSC_CODE_PERM_TOKEN;
@@ -279,7 +279,7 @@ test('L2-02：auto-edit 拦 Codex move_path 越界/.git/hooks、Claude 多路径
   let codexChild;
   const codexDriver = createCodeDriver({
     bins: { codex: process.execPath },
-    execFileSync: () => '1.0.0',
+    execCli: () => '1.0.0',
     spawn() {
       const stdin = Object.assign(new EventEmitter(), {
         writes: [],
@@ -331,7 +331,7 @@ test('L2-02：auto-edit 拦 Codex move_path 越界/.git/hooks、Claude 多路径
   let acpChild;
   const acpDriver = createCodeDriver({
     bins: { agy: process.execPath },
-    execFileSync: () => '1.0.0',
+    execCli: () => '1.0.0',
     spawn() {
       const stdin = Object.assign(new EventEmitter(), {
         writes: [],
@@ -421,7 +421,7 @@ test('L2-03a：probeClaudeCommands 启动参数包含 --strict-mcp-config 与 --
 test('Codex 断线会自己重连：说了还会重试就接着等，半句话不重复；不再重试才算失败', async (t) => {
   const rig = async () => {
     const x = { acts: [], texts: [], done: false }; let child;
-    const driver = createCodeDriver({ bins: { codex: process.execPath }, execFileSync: () => '1.0.0',
+    const driver = createCodeDriver({ bins: { codex: process.execPath }, execCli: () => '1.0.0',
       spawn() {
         const reply = (id, result) => setImmediate(() => x.emit({ id, result }));
         const stdin = Object.assign(new EventEmitter(), { end() {}, write(s) {
@@ -463,7 +463,7 @@ test('Claude 中途补充：输入一直开着，回放才算收到；出结果�
   t.mock.method(require('node:http'), 'createServer', () => Object.assign(new EventEmitter(), { address: () => ({ port: 3347 }), close() {}, unref() {}, listen(_p, _h, ready) { ready(); } }));
   const rig = (supportsInto, promptText = '改一下', intoWaitMs) => {
     const x = { writes: [], ended: 0, args: null, costs: [], texts: [], run: {} };
-    const driver = createCodeDriver({ bins: { claude: process.execPath }, cliCaps: { claude: { supportsInto } }, execFileSync: () => '1.0.0', ...(intoWaitMs && { intoWaitMs }),
+    const driver = createCodeDriver({ bins: { claude: process.execPath }, cliCaps: { claude: { supportsInto } }, execCli: () => '1.0.0', ...(intoWaitMs && { intoWaitMs }),
       spawn(_exe, args) {
         x.args = args;
         x.proc = Object.assign(new EventEmitter(), { stdout: new EventEmitter(), stderr: new EventEmitter(), kill() {},

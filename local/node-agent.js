@@ -1,5 +1,6 @@
 #!/usr/bin/env node
 'use strict';
+if (require.main === module) require('../remote/stall.js').trackSpawns(); // 要赶在各模块取 spawn 之前
 const { capsOf, slotsOn, reportedCaps } = require('../remote/executor-caps.js');
 const http = require('http');
 const fs = require('fs');
@@ -475,7 +476,7 @@ function announcer(post, node, { every = 10000, retry = 1000, tries = 3, now = D
   void supported();
   return { get supported() { return supported(); }, get seen() { return seen; }, stop() { stopped = true; timers.clearInterval(timer); } };
 }
-function agent({ announce, dir, token, publicKey, post = transport(token), inspect = capabilities, inspectQuick = inspect === capabilities ? quickCheck : null, loginRevision = loginStamp, owner = require('os').homedir(), powerStatus = platform.windows && platform.powerStatus, disk = diskSpace, cleanIdle = sweepIdle, selfCheck = startupChecks, inspectIsolation = examine, inspectBox = linuxBox.probe, hostPlatform = process.platform, gatewayService, leaseFactory, gatewaySync, planTransport = planConnection, runJob = executeJob, loginDevice = require('./node-executor.js').deviceLogin, power = hostPlatform === 'win32' && platform.windows && runJob === executeJob && platform.jobPower, verifyProject = require('./node-work.js').verifyProject, privateText = () => false, registrationCurrent = () => true, now = Date.now, modelRefreshMs = 10 * 60e3, readRunCounters, gatewayStatus, freeProbe, codexModels = inspect === capabilities && (config => probeModels('codex', config.executors.codex?.bin, dir)), codeBins = null, codeCliCaps = null, codeSpawn, codeExecFileSync, codeKillTree, codeAcpRetryDelay, codeAcpTimeout, codeAcpMaxTimeout, codeGitBin, agyUpdateRun = runJob === executeJob ? require('./node-executor.js').run : null }) {
+function agent({ announce, dir, token, publicKey, post = transport(token), inspect = capabilities, inspectQuick = inspect === capabilities ? quickCheck : null, loginRevision = loginStamp, owner = require('os').homedir(), powerStatus = platform.windows && platform.powerStatus, disk = diskSpace, cleanIdle = sweepIdle, selfCheck = startupChecks, inspectIsolation = examine, inspectBox = linuxBox.probe, hostPlatform = process.platform, gatewayService, leaseFactory, gatewaySync, planTransport = planConnection, runJob = executeJob, loginDevice = require('./node-executor.js').deviceLogin, power = hostPlatform === 'win32' && platform.windows && runJob === executeJob && platform.jobPower, verifyProject = require('./node-work.js').verifyProject, privateText = () => false, registrationCurrent = () => true, now = Date.now, modelRefreshMs = 10 * 60e3, readRunCounters, gatewayStatus, freeProbe, codexModels = inspect === capabilities && (config => probeModels('codex', config.executors.codex?.bin, dir)), codeBins = null, codeCliCaps = null, codeSpawn, codeExecCli, codeKillTree, codeAcpRetryDelay, codeAcpTimeout, codeAcpMaxTimeout, codeGitBin, agyUpdateRun = runJob === executeJob ? require('./node-executor.js').run : null }) {
   const checksRunning = new Map();
   const toolsChecksPending = new Map();
   let toolsCheckChain = Promise.resolve();
@@ -572,7 +573,7 @@ function agent({ announce, dir, token, publicKey, post = transport(token), inspe
     },
     publicKey,
     onNeedFlush: () => { if (!closing) void codeSessions.flush().catch(() => { /* 下次定时器补发 */ }); },
-    codeBins, codeCliCaps, codeSpawn, codeExecFileSync, codeKillTree,
+    codeBins, codeCliCaps, codeSpawn, codeExecCli, codeKillTree,
     codeAcpRetryDelay, codeAcpTimeout, codeAcpMaxTimeout, gitBin: codeGitBin, now,
     // 终端互切开窗口：只在本机节点（这台电脑就是用户自己的桌面）、不隔离账号时；别的节点只回命令，不往别人桌面上弹窗
     canWindow: () => hostPlatform === 'win32' && cfg?.name === 'local-pc' && !isolated(),
@@ -1333,7 +1334,7 @@ function agent({ announce, dir, token, publicKey, post = transport(token), inspe
     const timer = setInterval(() => flush().catch(() => { log('节点配置读取失败'); stop(); }), 1000);
     const booted = performance.now(); // 从进程启动算起
     if (booted >= 1000) laps.push(`程序启动 ${(booted / 1000).toFixed(1)} 秒`);
-    const unwatch = require('../remote/stall.js').watch((secs, what) => log(`卡住了 ${secs} 秒，${what || '原因没记到（电脑睡眠也会这样）'}`));
+    const unwatch = require('../remote/stall.js').watch((secs, what) => log(`卡住了 ${secs} 秒，${what}`));
     // 本机设置页看状态文件认心跳
     const beatTimer = setInterval(() => { if (announce?.seen > (state.beatAt || 0)) { state.beatAt = announce.seen; save(); } }, 5000);
     const codeFlushTimer = setInterval(() => {

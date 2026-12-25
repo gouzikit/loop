@@ -89,7 +89,7 @@ test('code-driver 反重力单轮：表单转成提问卡，选项文字认回 c
     let child;
     const driver = createCodeDriver({
       bins: { agy: process.execPath },
-      execFileSync: () => '1.0.0',
+      execCli: () => '1.0.0',
       spawn() {
         const stdin = Object.assign(new EventEmitter(), {
           writes: [],

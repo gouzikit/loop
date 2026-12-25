@@ -130,7 +130,7 @@ test('无人值守 Code 的探测和正式进程都经 bwrap，临时家目录�
   const runner = require('../../local/node-code-session.js').createNodeCodeSessions({
     dir, owner: root, hostPlatform: 'linux', executionMode: () => 'bwrap', gitBin: 'unused',
     codeBins: { claude: { cmd: process.execPath, args: ['--test-cli'] } },
-    codeExecFileSync(exe, args, opts) {
+    codeExecCli(exe, args, opts) {
       calls.push({ exe, args, opts });
       return '2.1.3 --permission-mode <mode> (default, auto) --permission-prompt-tool';
     },

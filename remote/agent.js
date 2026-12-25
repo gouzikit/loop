@@ -8,6 +8,7 @@
 //
 // 提供：账号槽位 / Claude 余量 / 服务器资源 / tmux 会话 / 远程桌面开关 / 文件
 // ============================================================================
+if (process.env.VPSC_LOCAL_CONTROL === '1') require('./stall.js').trackSpawns(); // 要赶在各模块取 spawn 之前
 require('./abort-timeout.js'); // Node 18 AbortSignal.timeout 退出时空转的规避，先于其它模块
 const http = require('http');
 const fs = require('fs');

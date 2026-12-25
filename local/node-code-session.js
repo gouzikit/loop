@@ -55,7 +55,7 @@ function createNodeCodeSessions({
   codeBins = null,
   codeCliCaps = null,
   codeSpawn,
-  codeExecFileSync,
+  codeExecCli,
   codeKillTree,
   codeAcpRetryDelay,
   codeAcpTimeout,
@@ -148,7 +148,7 @@ function createNodeCodeSessions({
     cliCaps: codeCliCaps,
     platformName: hostPlatform,
     ...(codeSpawn && { spawn: codeSpawn }),
-    ...(codeExecFileSync && { execFileSync: codeExecFileSync }),
+    ...(codeExecCli && { execCli: codeExecCli }),
     ...(codeKillTree && { killTree: codeKillTree }),
     ...(codeAcpRetryDelay !== undefined && { acpRetryDelay: codeAcpRetryDelay }),
     ...(codeAcpTimeout !== undefined && { acpTimeout: codeAcpTimeout }),
@@ -160,6 +160,9 @@ function createNodeCodeSessions({
     redact: safeRedact,
     baseEnv: executorBaseEnv,
     acpStandby: hostPlatform === 'win32' && !codeSpawn, // 测试换了 spawn 的不备
+    // 和控制面各存各的，免得两个进程抢写一个文件；复探也错开一分钟
+    probeCacheFile: codeSpawn ? '' : path.join(dir, 'node-probe-cache.json'),
+    probeRefreshDelay: 180e3,
     now,
   };
   const driver = createCodeDriver(driverOptions);
@@ -551,11 +554,11 @@ function createNodeCodeSessions({
         if (!bin) throw Error(reason);
         const [cmd, args] = driver.directCommand(bin, []);
         entry.box = await box.codeTurn({ state: dir, owner, spec, work: cwd, refs: refDirs, imgDir,
-          bin: { cmd, args }, resourceLimits: cfg.resourceLimits, spawn: codeSpawn, execFileSync: codeExecFileSync,
+          bin: { cmd, args }, resourceLimits: cfg.resourceLimits, spawn: codeSpawn, execCli: codeExecCli,
           upstream: configFile.boxUpstream(cfg, spec.executor, spec.slot || 'default') });
         runCwd = box.WORK;
         refDirs = entry.box.refDirs;
-        turnDriver = entry.boxDriver = createCodeDriver({ ...driverOptions, ...entry.box.driverOptions, acpStandby: false, redact: cleanText });
+        turnDriver = entry.boxDriver = createCodeDriver({ ...driverOptions, ...entry.box.driverOptions, acpStandby: false, probeCacheFile: '', redact: cleanText });
       }
       step('探测权限');
       signal.throwIfAborted();
