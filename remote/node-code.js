@@ -7,7 +7,7 @@ const shared = [
   'node-code.js', 'tools-policy.js', 'tools-policy.json', 'actions.js', 'executor-caps.js', 'tools.js', 'tools-quarantine.js', 'tools-switch.js', 'tools-toml.js', 'node-proto.js', 'flow-view.js', 'flow-file.js', 'node-protection.js', 'node-output.js', 'node-gateway.js', 'flow-gateway.js', 'run-slots.js', 'platform/run-sampler.js',
   'flow-acct-cost.js', 'flow-classify.js', 'flow-context.js', 'flow-model.js', 'flow-private-output.js',
   'flow-recovery.js', 'flow-relay.js', 'flow-verify.js', 'redlines.js', 'window-proof.js', 'sandbox.js', 'workspace-sandbox-guard.mjs', 'release-manifest.js',
-  'agy-progress.js', 'agy-readonly.js', 'exec-act.js', 'proc-cpu.js', 'free-health.js', 'ai.js', 'claude-quota.js', 'jsonfile.js', 'stall.js', 'file-update.js', 'opencode-auth.js',
+  'spawn-relay.js', 'agy-progress.js', 'agy-readonly.js', 'exec-act.js', 'proc-cpu.js', 'free-health.js', 'ai.js', 'claude-quota.js', 'jsonfile.js', 'stall.js', 'file-update.js', 'opencode-auth.js',
   'platform/index.js', 'platform/paths.js', 'platform/linux.js', 'platform/win32.js', 'platform/account-cli.js',
   'platform/job-power.ps1', 'platform/node-logon.ps1', 'platform/node-activity.ps1', 'platform/worker-update.js',
   'platform/worker-ssh.js', 'platform/ssh-env.js', 'platform/account-lockers.ps1', 'platform/account-procs.js', 'platform/agy-credential.ps1',

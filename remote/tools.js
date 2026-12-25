@@ -1279,6 +1279,7 @@ function scan(home = os.homedir(), accounts, options = {}) {
         const reason = e.detail ? `${e.message}（${e.detail}）` : (e.message || '解析失败');
         toolErr = '读不了：' + scrubSecrets(reason);
       }
+      if (options.mcpOnly) continue;
       items.push(...scanSkillsForSlot(home, tool, slot));
       items.push(...scanPluginsForSlot(home, tool, slot));
     }
@@ -3039,7 +3040,7 @@ function wirePluginNames(names) {
 
 function communityPluginsByTool(home = os.homedir(), accounts) {
   const raw = {};
-  const scanned = scan(home, accounts);
+  const scanned = scan(home, accounts, { mcpOnly: true });
   for (const item of scanned.items) {
     if (item.kind !== 'mcp' || item.trust !== 'community') continue;
     (raw[item.source.tool] ||= []).push(item.name);

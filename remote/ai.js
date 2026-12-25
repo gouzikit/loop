@@ -19,13 +19,14 @@ const fs = require('fs');
 const fsp = fs.promises;
 const path = require('path');
 const { spawn } = require('child_process');
-const { writeText } = require('./jsonfile.js');
+const { writeText, readJson, writeJson } = require('./jsonfile.js');
 const { agyEnv } = require('./platform/account-cli.js');
 const slotExit = require('./slot-exit.js');
 const hostPlatform = require('./platform/index.js');
 
 const TOOLS = new Set(['codex', 'agy']);
 const QUOTA_MIN = 60e3, QUOTA_FORCE = 15e3;
+const LAST_KEEP = 24 * 3600e3, START_HOLD = 60e3; // 上次的额度最多用一天；刚启动时最多等执行机一分钟再查
 const PLAN_KEEP = 12 * 3600e3, PLAN_RETRY = 10 * 60e3; // 套餐名：查到的留半天，没查到的 10 分钟后才再试
 const KEEP_MS = 31 * 864e5;          // 统计最多看 30 天
 const AGY_LINKS = ['.gitconfig', '.ssh', '.local', 'bin', '.config', '.npm', '.cache', '.bashrc', '.profile', 'vps-console'];
@@ -92,7 +93,7 @@ module.exports.parseAgyUsage = parseAgyUsage;
 module.exports.claudeCost = claudeCost; // 成本月账也按这张价目估
 
 function ai({ HOME, CONF_DIR, NAME_RE, listSlotNames, slotPaths, flow, busyChat, clearClaudeQuota, balanceRequest,
-  loop = false, openLoginWindow = slotExit.openWindow, quotaEnv = null, /* 节点查额度时由调用方给出口；回环主进程不给，自己按号开（slot-exit.js） */ agyUsageCmd = null, spawn: spawnFn = spawn, platform = hostPlatform, features = require('./features.js').enabled(loop ? 'loop' : undefined), loginConsole = platform.loginConsole, accountProfileIssue = platform.accountProfileIssue, log = console.log, beat = () => {} }) {
+  loop = false, openLoginWindow = slotExit.openWindow, quotaEnv = null, /* 节点查额度时由调用方给出口；回环主进程不给，自己按号开（slot-exit.js） */ agyUsageCmd = null, spawn: spawnFn = loop && hostPlatform.windows ? require('./spawn-relay.js').spawn : spawn, nodeReady = null, /* 回环：本机执行机上线了没有。没上线前不为额度起程序 */ platform = hostPlatform, features = require('./features.js').enabled(loop ? 'loop' : undefined), loginConsole = platform.loginConsole, accountProfileIssue = platform.accountProfileIssue, log = console.log, beat = () => {} }) {
   const { presets, readKey, storeDir } = require('./opencode-auth.js');
   const authStore = storeDir(HOME, loop && process.env.XDG_DATA_HOME);
   const providerKey = provider => readKey(authStore, provider);
@@ -220,6 +221,27 @@ function ai({ HOME, CONF_DIR, NAME_RE, listSlotNames, slotPaths, flow, busyChat,
 
   // ------------------------------------------------------------ 额度
   const qCache = new Map(), quotaGeneration = new Map();
+  // 刚开机时几百 MB 的程序要从磁盘读进来，查额度会和执行机上线抢。上线前先给上次的读数（带着当时的时刻），上线后再照常查。
+  const lastFile = nodeReady && path.join(CONF_DIR, 'quota-last.json'), startedAt = Date.now();
+  let started = !nodeReady;
+  const starting = () => !(started ||= Date.now() - startedAt >= START_HOLD || !!nodeReady());
+  async function untilStarted() { while (starting()) await new Promise(r => setTimeout(r, 250)); }
+  function readLast() { const all = readJson(lastFile, {}); return all && typeof all === 'object' && !Array.isArray(all) ? all : {}; }
+  function saveLast(key, q) { // q 为空是忘掉这个号
+    if (!lastFile) return;
+    const all = readLast();
+    if (!q && !Object.hasOwn(all, key)) return;
+    delete all[key];
+    if (q) { const { email: _email, ...data } = q.data; all[key] = { at: q.at, data }; }
+    writeJson(lastFile, all);
+  }
+  // 有哪个窗口已经过了重置时间，旧读数就不对了，当没有
+  function lastQuota(key) {
+    const q = readLast()[key], now = Date.now();
+    if (!q?.data || !(now - q.at < LAST_KEEP) || q.at > now) return null;
+    const expired = v => v && typeof v === 'object' && (typeof v.resetsAt === 'number' && v.resetsAt <= now || Object.values(v).some(expired));
+    return expired(q.data) ? null : q;
+  }
   function codexRpc(home, exitEnv = env => env) {
     return new Promise((resolve) => {
       const bin = loop ? cli('codex') : CODEX;
@@ -267,7 +289,7 @@ function ai({ HOME, CONF_DIR, NAME_RE, listSlotNames, slotPaths, flow, busyChat,
         resolve(error ? { error } : { out });
       };
       const timer = setTimeout(() => done('timeout'), loop ? 60e3 : 30e3);
-      try { p = spawn(exe, args, { cwd: require('os').tmpdir(), stdio: ['ignore', 'pipe', 'ignore'], env, windowsHide: true }); }
+      try { p = spawnFn(exe, args, { cwd: require('os').tmpdir(), stdio: ['ignore', 'pipe', 'ignore'], env, windowsHide: true }); }
       catch (e) { return done(String(e.message || e)); }
       slotExit.attachChild(p, env.HTTPS_PROXY);
       p.on('error', (e) => done(String(e.message || e)));
@@ -344,6 +366,12 @@ function ai({ HOME, CONF_DIR, NAME_RE, listSlotNames, slotPaths, flow, busyChat,
       return { ...q, data: { ...q.data, plan: await agyPlan(slot, waitPlan) } };
     }
     if (c && now - c.at < (force ? QUOTA_FORCE : QUOTA_MIN)) return { ...await withPlan(c), cached: true };
+    if (!force && starting()) {
+      const last = lastQuota(key);
+      if (last) return { ...last, cached: true };
+      await untilStarted();
+      return quota(tool, slot, force, importDefault, { includePlan, waitPlan, stale });
+    }
     const running = qRunning.get(key);
     const joinable = Boolean(running) && running.generation === generation;
     if (stale && c?.data && !c.error && now - c.at < stale) {
@@ -392,7 +420,7 @@ function ai({ HOME, CONF_DIR, NAME_RE, listSlotNames, slotPaths, flow, busyChat,
       }
     }
     if (loop && out.error === 'query_failed' && tool === 'codex') out.detail = '请检查本机 Codex 的登录状态和程序路径';
-    if (cacheable() && (slot === 'default' || fs.existsSync(homeOf(tool, slot)))) qCache.set(key, out);
+    if (cacheable() && (slot === 'default' || fs.existsSync(homeOf(tool, slot)))) { qCache.set(key, out); if (out.data) saveLast(key, out); else if (out.error === 'not_logged_in') saveLast(key); }
     return out;
   }
 
@@ -543,7 +571,7 @@ function ai({ HOME, CONF_DIR, NAME_RE, listSlotNames, slotPaths, flow, busyChat,
     busy: (tool, slot) => flow?.accountInUse(tool, slot) || (capsOf(tool).roles.includes('master') && busyChat?.(slot, tool)),
     clear(tool, slot) {
       const key = tool + ':' + slot;
-      qCache.delete(key);
+      qCache.delete(key); saveLast(key);
       quotaGeneration.set(key, Symbol());
       if (tool === 'agy') agyPlans.delete(slot);
       if (tool === 'claude') clearClaudeQuota?.(slot);
@@ -600,7 +628,7 @@ function ai({ HOME, CONF_DIR, NAME_RE, listSlotNames, slotPaths, flow, busyChat,
       const opts = { ...(loginProxy && { proxy: loginProxy }), ...(noBrowser === true && { noBrowser: true }), ...(version && { version }) };
       Promise.resolve().then(() => loginConsole(tool, dir, cli(tool), undefined, opts)).then(async () => {
         if (fileProfiles && caps.accounts.homeEnv === 'profile-dir') {
-          qCache.delete(key); quotaGeneration.set(key, Symbol());
+          qCache.delete(key); saveLast(key); quotaGeneration.set(key, Symbol());
           agyPlans.delete(slot);
           const marker = platform.agyMarker(dir);
           // 默认号：官方窗口把登录存进系统凭据，登完再导入一次（启动时那次可能早于登录）；旧的「不支持」标记也作废

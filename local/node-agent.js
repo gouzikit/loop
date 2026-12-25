@@ -934,6 +934,29 @@ function agent({ announce, dir, token, publicKey, post = transport(token), inspe
   }
   // 项目地图（N1 ①）：大文件夹在后台扫，认出的子项目写回 node.json，下次登记就带上。不挡领单。
   let mapping = null, locksRecovered = false;
+  // 推荐验收命令只是提示：先用上次扫到的，上线并检测完再逐个项目重扫，项目之间让出主线程。没扫过的项目当场扫。
+  const hintFile = path.join(dir, 'verify-hints.json'), suggestNow = require('../remote/flow-verify.js').suggest;
+  let hints = null, hinting = null, hintsAt = -Infinity;
+  function suggestFor(root) {
+    hints ||= new Map(Object.entries(readJson(hintFile, {}) || {}).filter(([, v]) => Array.isArray(v)));
+    if (!hints.has(root)) hints.set(root, suggestNow(root));
+    return hints.get(root);
+  }
+  function refreshHints() {
+    if (hinting || closing || !hints || now() - hintsAt < 60e3) return;
+    hintsAt = now();
+    hinting = (async () => {
+      const next = new Map();
+      for (const p of cfg.projects) {
+        await new Promise(r => setImmediate(r));
+        if (closing) return;
+        try { next.set(p.path, suggestNow(p.path)); } catch { /* 这个项目扫不了：下次登记时再试 */ }
+      }
+      hints = next;
+      const keep = Object.fromEntries([...next].map(([k, v]) => [k, v.filter(x => !sensitive(x.cmd))]));
+      if (JSON.stringify(keep) !== JSON.stringify(readJson(hintFile, null))) writeJson(hintFile, keep);
+    })().finally(() => { hinting = null; });
+  }
   const mapsAt = {};
   function refreshMaps() {
     if (mapping || closing) return;
@@ -983,6 +1006,7 @@ function agent({ announce, dir, token, publicKey, post = transport(token), inspe
     lap();
     // 大文件夹要扫一分钟上下的磁盘，等上线并检测完再扫，不和启动抢。子项目清单上次已存在设置里，不会少。
     if (!announce || verified && !verifying) refreshMaps();
+    if (announce && verified && !verifying) refreshHints();
     if (cfg.isolation === 'bwrap' && !active.size && !checksRunning.size && now() - lastSweep >= 3600000) {
       lastSweep = now();
       state.logs = recentLogs(state.logs, lastSweep);
@@ -1004,7 +1028,7 @@ function agent({ announce, dir, token, publicKey, post = transport(token), inspe
     lap('本机网关');
     const groups = gw.state === 'running' && (hostPlatform !== 'linux' || cfg.isolation === 'bwrap') && gateway.routes();
     const projects = cfg.projects.filter(p => ![p.id, p.path, p.label].some(sensitive)).map(p => ({
-      ...configFile.helloProject(p, sensitive, !unattended() && configFile.trustedStart(cfg, p)),
+      ...configFile.helloProject(p, sensitive, !unattended() && configFile.trustedStart(cfg, p), announce ? suggestFor : undefined),
       // 自动接力也按项目选执行者。受限的文件夹在没有节点标签时同样要上报允许名单。
       ...(Array.isArray(p.executors) && (unattended() && cfg.tags?.length || !configFile.ids.every(id => p.executors.includes(id))) &&
         { allowedExecutors: [...new Set(p.executors)] })

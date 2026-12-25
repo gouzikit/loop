@@ -283,3 +283,26 @@ test('设置页状态：没连上时，三分钟内或还在报到是正在连�
   assert.equal(c.status().online, false); assert.equal(c.status().starting, true);
   pass(61000); assert.equal(c.status().starting, undefined);
 });
+
+test('推荐验收命令：重启后先用上次扫到的，检测完在后台重扫再补报；红线规则总是现读', async t => {
+  const a = await setup(t), root = a.config.projects[0].path, hintFile = path.join(a.dir, 'verify-hints.json');
+  const pkg = s => fs.writeFileSync(path.join(root, 'package.json'), JSON.stringify({ scripts: s }));
+  const hintsOf = h => (h[1].projects[0].verifySuggest || []).map(x => x.cmd);
+  pkg({ test: 'node --test' });
+  const one = a.start();
+  await waitFor(async () => { await one.worker.step(); return fs.existsSync(hintFile); }, { timeout: 20000, step: 10, message: '要存下扫描结果' });
+  await one.worker.stop();
+  assert.ok(hintsOf(one.of('hello')[0]).includes('npm test'));
+  // 关着的时候两样都改了
+  pkg({ lint: 'eslint .' });
+  fs.mkdirSync(path.join(root, '.vpsc'), { recursive: true });
+  const rules = JSON.stringify({ version: 1, rules: [] });
+  fs.writeFileSync(path.join(root, '.vpsc', 'redlines.json'), rules);
+  const two = a.start(); await two.worker.step();
+  const first = two.of('hello')[0];
+  assert.ok(first[1].warming, '是先登记、后检测的那条路');
+  assert.ok(hintsOf(first).includes('npm test'), '先用上次的，不现扫');
+  assert.ok(first[1].projects[0].redlines || first[1].projects[0].redlinesError, '红线规则当场读到');
+  await waitFor(async () => { await two.worker.step(); return hintsOf(two.of('hello').at(-1)).some(c => c.includes('lint')); }, { timeout: 20000, step: 10, message: '后台重扫后要补报' });
+  assert.ok(!hintsOf(two.of('hello').at(-1)).includes('npm test'));
+});

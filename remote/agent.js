@@ -524,6 +524,7 @@ if (!localControl || loop) feishu.start(); // 只在控制面收信。未配置�
 const shadow = !localControl && require('./shadow.js')({ listSlotNames, slotPaths }); // 自动存档（影子仓库）：/shadow/*
 const syncSt = !localControl && require('./sync.js'); // 文件同步（Syncthing）：/sync/info、/sync/client、/sync/api（签名管理）
 const ai = (!localControl || loop) && (features.accounts || features.usageLocal || features.quotaProbe) && require('./ai.js')({ HOME, CONF_DIR, NAME_RE, listSlotNames, slotPaths, flow, loop, features, busyChat: (slot, tool) => flowChat?.accountInUse?.(slot, tool) || codeSession?.accountInUse?.(slot, tool) || '',
+  ...(localControl && process.platform === 'win32' && { nodeReady: () => { try { return flow.nodes.describe(flow.cfg().defaultNode).online; } catch { return false; } } }),
   clearClaudeQuota, beat: require('./flow-beat.js')({ CONF_DIR }).beat });
 if ((!localControl || loop) && features.accounts) ai.cleanAccountTrash();
 // 总调度（主控 Claude / 反重力）额度快用完、用完、恢复时提醒（电脑弹窗 + 飞书）；只提醒不自动切号

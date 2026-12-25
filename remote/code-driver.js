@@ -494,7 +494,7 @@ function isExecSpec(b) {
 // 刚开机 `agy --version` 实测要 22 秒，所以默认等 30 秒。
 function runCli(exe, argv, { timeout = 30e3, kill = platform.killTree, onSpawn, ...opts } = {}) {
   return new Promise((resolve, reject) => {
-    const p = childProcess.spawn(exe, argv, { ...opts, windowsHide: true, detached: platform.processGroup, stdio: ['ignore', 'pipe', 'pipe'] });
+    const p = childProcess.spawn(...require('./spawn-relay.js').command(exe, argv), { ...opts, windowsHide: true, detached: platform.processGroup, stdio: ['ignore', 'pipe', 'pipe'] });
     const text = { stdout: '', stderr: '' };
     for (const k of Object.keys(text)) {
       p[k].setEncoding('utf8');
@@ -508,7 +508,8 @@ function runCli(exe, argv, { timeout = 30e3, kill = platform.killTree, onSpawn, 
     }, timeout);
     p.once('error', fail);
     p.once('close', (code) => {
-      if (code !== 0) return fail(Error('命令行程序退出码 ' + code));
+      const lost = code === 127 && /^起不来：(.+)/.exec(text.stderr); // 代起的小进程报的（spawn-relay.js）
+      if (code !== 0) return fail(Error(lost ? '命令行程序起不来：' + lost[1].trim() : '命令行程序退出码 ' + code));
       clearTimeout(timer); resolve(text.stdout);
     });
     onSpawn?.(p);

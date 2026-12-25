@@ -378,7 +378,8 @@ function update(dir, changes, profiles) {
     return config;
   });
 }
-function helloProject({ id, label, path, verify, parent, kind, summary }, sensitive, trusted = false) {
+// suggest 可换成现成的结果：现扫要逐个项目翻文档和配置，刚开机时很慢。红线规则一定现读
+function helloProject({ id, label, path, verify, parent, kind, summary }, sensitive, trusted = false, suggest = require('../remote/flow-verify.js').suggest) {
   const project = { id, label, path, ...(parent && { parent, kind, ...(summary && !sensitive(summary) && { summary }) }), ...(trusted && { trusted: true }) };
   try {
     const redlines = require('../remote/redlines.js').source(path);
@@ -392,7 +393,7 @@ function helloProject({ id, label, path, verify, parent, kind, summary }, sensit
     const { privateOutput } = require('../remote/flow-private-output.js');
     const bad = s => sensitive(s) || privateOutput(s);
     if (Array.isArray(verify)) project.verify = verify.filter(cmd => cmd.trim() && cmd.length <= 500 && !bad(cmd)).slice(0, 64);
-    const list = require('../remote/flow-verify.js').suggest(path)
+    const list = suggest(path)
       .filter(x => x && typeof x.cmd === 'string' && x.cmd.trim() && !bad(x.cmd) && !bad(x.why || ''))
       .slice(0, 4)
       .map(x => ({ cmd: x.cmd.trim().slice(0, 200), why: String(x.why || '').slice(0, 120) }));
