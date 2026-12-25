@@ -57,6 +57,9 @@ if [ $code -ne 0 ]; then
   if [ -n "$files" ] && grep -q '守卫通过' "$log"; then
     echo "全量 $sum；单独复跑失败的文件："; echo "$files" | sed "s#^$dir/##"
     if timeout 900 node --test $files < /dev/null > "$log.retry" 2>&1; then code=0; note="（全量偶发失败，单文件复跑通过）"
+      # 复跑过了也把第一次的失败留下：打出来，整份日志压缩存一份（留最近 5 份），不然偶发失败永远查不出原因
+      echo "第一次失败的是："; grep -A14 -E '^ *not ok' "$log" | cut -c1-240 | head -60
+      mkdir -p ${STAMPS}/flaky && gzip -c "$log" > ${STAMPS}/flaky/${short}.log.gz && ls -t ${STAMPS}/flaky/*.log.gz | tail -n +6 | xargs -r rm -f && echo "完整日志留在 ${T.name} 的 ${STAMPS}/flaky/${short}.log.gz"
     else grep -E '^not ok|^ +error:|^ +location:' "$log.retry" | head -30; cp "$log.retry" /tmp/vpsc-fulltest-last.retry.log 2>/dev/null; fi
   fi
 fi

@@ -419,7 +419,7 @@
     render();
   };
   // 自己点的，马上换（不等鼠标移开）
-  function redraw() { const h = LP.hover; LP.hover = false; render(); LP.hover = h; }
+  function redraw() { const h = LP.hover; LP.hover = false; render(); LP.hover = h; if (window.LPT?.mode === 'home') LPT.tick(); } // 手机首屏的「较早的」跟着换
   window.lpNeedTest = { needJob, needLabel }; // 测试用
 
   // ---- 拖宽（C6）：左栏 200–420，改动区 320 ~ 白纸宽 − 420；键盘 ←→ 每次 16，双击还原 ----

@@ -220,6 +220,9 @@ html.lp-narrow .lp-ph-cnt-warn {
   background: var(--warn);
   color: var(--on-accent);
 }
+html.lp-narrow .lp-ph-oldseen {
+  margin-top: 8px;
+}
 html.lp-narrow .lp-ph-toggle-tip {
   margin-left: auto;
   font-size: var(--fs-small);

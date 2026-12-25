@@ -2102,3 +2102,36 @@ test('首屏滑块正等「再按一次确认」时轮询不重画；点取消�
   h.phone.ST.cardSlideId = ''; h.phone.paintHome(home);
   assert.match(home.innerHTML, /在跑 B/);
 });
+
+test('手机首屏：放了三天以上的收成一行、不算进数字，也不掉进「正在跑」；点过「全部知道了」不再列', () => {
+  const h = phoneEnv({ innerWidth: 390, mqMatches: true }), now = Date.now(), day = 86400e3;
+  h.add('lp-pg');
+  h.task.FL.st = { jobs: [{ id: 'n1', title: '新的单', status: 'awaiting', createdAt: now }, { id: 'o1', title: '放了很久的单', status: 'awaiting', createdAt: now - 5 * day }], executors: [], verify: {}, localExec: false };
+  const FW = h.run('FW');
+  FW.s = { needs: [{ kind: 'approve', id: 'n1', title: '新的单', at: now - 1000 }, { kind: 'approve', id: 'o1', title: '放了很久的单', at: now - 5 * day }] };
+  const d = h.phone.homeData();
+  assert.deepEqual([Array.from(d.needs, (x) => x.jid), Array.from(d.old, (x) => x.jid), d.urgentN, d.running.length], [['n1'], ['o1'], 1, 0]);
+  const html = h.phone.homeHtml();
+  assert.match(html, /1 待处理/); assert.match(html, /较早的 1 件/); assert.match(html, /data-lp="needs-seen"/);
+  assert.doesNotMatch(html, /data-lpp-old="1" open/, '默认收着');
+  // 只剩旧的也不说「现在很安静」
+  FW.s = { needs: [FW.s.needs[1]] };
+  assert.doesNotMatch(h.phone.homeHtml(), /现在很安静/);
+});
+
+test('手机上高影响的单：首屏和操作坞先给「看改动」，看过才出右滑批准', () => {
+  const h = phoneEnv({ innerWidth: 390, mqMatches: true });
+  h.add('lp-pg');
+  const job = { id: 'big1', title: '大改动', status: 'awaiting', executor: 'codex', mode: 'write', sha256: sha, patch, risk: [], fileList: [{ path: 'a.txt', st: 'D', add: 0, del: 9 }] };
+  h.task.FL.st = { jobs: [job], executors: [], verify: {}, localExec: false };
+  const FW = h.run('FW');
+  FW.s = { needs: [{ kind: 'approve', id: 'big1', title: '大改动', look: true, at: Date.now() }] };
+  assert.doesNotMatch(h.phone.homeHtml(), /data-lpp="card-approve"/);
+  const before = h.phone.dockHtmlFor('big1', job, job);
+  assert.match(before, /data-lpp="dock-look">看改动</); assert.doesNotMatch(before, /data-lp-slide/); assert.match(before, /data-a="reject"/);
+  assert.equal(h.run('LPUX').lookMark(job), true);
+  const after = h.phone.dockHtmlFor('big1', job, job);
+  assert.match(after, /data-slide-a="approve"/); assert.doesNotMatch(after, /dock-look/);
+  h.task.FL.detail.big1 = job;
+  assert.match(h.phone.homeHtml(), /data-lpp="card-approve"/);
+});

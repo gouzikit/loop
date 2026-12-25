@@ -2212,16 +2212,17 @@ function needItem(n, full) {
   const [lab, cls] = NEED_TXT[n.kind] || [n.kind, ''];
   const ex = (FW_EX.find((x) => x[0] === n.executor) || [])[1] || '';
   const btn = (act, t, extra = '') => `<button class="btn sm ${extra}" data-act="${act}" data-id="${n.id}" data-kind="${n.kind}">${t}</button>`;
-  const mkSlide = flNarrowSlide();
+  const mkSlide = flNarrowSlide(), look = n.look === true; // 大改动或有风险：先看改动，批准不当主按钮，窄屏不给右滑
   const pipeApprove = flPhoneBlock(n) ? `<span class="lp-phone-block">到电脑上处理：${esc(flPhoneBlock(n))}</span>`
     : !flPhoneCan('POST', '/flow/action', 'approve') ? '<span class="lp-phone-block">这一步要到电脑上做</span>'
+    : look && mkSlide ? ''
     : mkSlide ? mkSlide({ label: '批准改动', act: 'nd-approve', id: n.job, compact: true })
-    : `<button class="btn sm primary" data-act="nd-approve" data-id="${n.job}">批准改动</button>`;
-  const btns = n.kind === 'pipe' ? (n.job ? `<button class="btn sm" data-act="nd-open" data-id="${n.job}">看详情</button>` : '') + (n.wait === 'approve' ? pipeApprove : `<button class="btn sm primary" data-act="pp-run-do" data-a="continue" data-id="${n.id}">继续</button>`) + `<button class="btn sm" data-act="pp-run-do" data-a="stop" data-id="${n.id}">终止</button>`
+    : `<button class="btn sm${look ? '' : ' primary'}" data-act="nd-approve" data-id="${n.job}">批准改动</button>`;
+  const btns = n.kind === 'pipe' ? (n.job ? `<button class="btn sm${look ? ' primary' : ''}" data-act="nd-open" data-id="${n.job}">${look ? '看改动' : '看详情'}</button>` : '') + (n.wait === 'approve' ? pipeApprove : `<button class="btn sm primary" data-act="pp-run-do" data-a="continue" data-id="${n.id}">继续</button>`) + `<button class="btn sm" data-act="pp-run-do" data-a="stop" data-id="${n.id}">终止</button>`
     : n.kind === 'concat-shots' ? btn('nd-open', '查看镜头', 'primary')
     : n.kind === 'impact' ? btn('nd-open', '看影响面说明')
     : n.kind === 'node-start' ? btn('nd-open', '核对派单') + btn('nd-cancel', '取消')
-    : n.kind === 'approve' ? btn('nd-open', '看改动') + (flPhoneBlock(n) ? `<span class="lp-phone-block">到电脑上处理：${esc(flPhoneBlock(n))}</span>` : n.hardBlock ? '<button class="btn sm" disabled title="' + esc(n.hardBlockWhy || '红线硬挡：改仓库的 .vpsc/redlines.json 才能放行') + '">批准</button>' : flPhoneCan('POST', '/flow/action', 'approve') ? (mkSlide ? mkSlide({ label: '批准', act: 'nd-approve', id: n.id, compact: true }) : btn('nd-approve', '批准', 'primary')) : '<span class="lp-phone-block">这一步要到电脑上做</span>') + (flPhoneCan('POST', '/flow/action', 'reject') ? btn('nd-reject', '拒绝') : '')
+    : n.kind === 'approve' ? btn('nd-open', '看改动', look ? 'primary' : '') + (flPhoneBlock(n) ? `<span class="lp-phone-block">到电脑上处理：${esc(flPhoneBlock(n))}</span>` : n.hardBlock ? '<button class="btn sm" disabled title="' + esc(n.hardBlockWhy || '红线硬挡：改仓库的 .vpsc/redlines.json 才能放行') + '">批准</button>' : flPhoneCan('POST', '/flow/action', 'approve') ? (look && mkSlide ? '' : mkSlide ? mkSlide({ label: '批准', act: 'nd-approve', id: n.id, compact: true }) : btn('nd-approve', '批准', look ? '' : 'primary')) : '<span class="lp-phone-block">这一步要到电脑上做</span>') + (flPhoneCan('POST', '/flow/action', 'reject') ? btn('nd-reject', '拒绝') : '')
     : n.kind === 'sched' ? btn('nd-sched', '去看') + btn('nd-ack', '知道了')
     : n.kind === 'login' ? `<button class="btn sm primary" data-goto="claude">去 AI 账号页登录</button>` + btn('nd-ack', '知道了')
     : n.kind === 'patrol' ? btn('nd-ack', '知道了') // 夜间巡检：验收没过 / 超时 / 目录没了

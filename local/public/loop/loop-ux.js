@@ -1768,6 +1768,15 @@ const LPUX = (() => {
     return { level: 'write', label: '会改文件', text: `批准后会把这 ${n} 个文件的改动合进文件夹` };
   }
 
+  // 高影响的单先看改动再批：没看过这一版（按改动指纹认，返工后重新算）时主按钮是「看改动」。只记在这次打开的窗口里
+  const looked = new Set(), lookKey = (d) => d.id + '\n' + d.sha256;
+  function lookFirst(d) {
+    return Boolean(d && d.sha256 && !d.hardBlock && ['awaiting', 'conflict'].includes(d.status) && (d.fileList || []).length
+      && jobRiskLevel(d).level === 'high' && !looked.has(lookKey(d)));
+  }
+  // 返回 true = 这一下才算看过，按钮要重画
+  function lookMark(d) { if (!lookFirst(d)) return false; looked.add(lookKey(d)); return true; }
+
   function toolPlainDesc(row, cat) {
     const desc = String((cat && cat.description) || (row && row.description) || '').trim();
     if (desc) return desc;
@@ -2810,7 +2819,7 @@ const LPUX = (() => {
     el.animate([{ opacity: 0, transform: 'translateY(6px)' }, { opacity: 1, transform: 'none' }], { duration: ms, delay, easing: MO_EASE, fill: 'backwards' });
   }
 
-  return { moOk, moGhost, moFlip, moRise, trapTab, skel, codeFeedKeys, followScroll, patchKeyed, partsHtml, codeTurnFold, approvalRisk, jobRiskLevel, toolPlainDesc, jobSourceLabel, looksUnrelated, SIDE_KEY, SIDE_MAX, sideGet, sideSet, sideErrSteps, sideTail, sideSig, sideFirst, sideNext, sideParse, BUG_MODULES,bugRoute, bugModule, bugQuery, bugSize, byteText, awakeState, OB_KEY, OB_STEPS, obGet, obSet, obSteps, obFirstDone, obCode, findHits, findCount, findStep, railMarks, railCur, draftRows, draftMove, draftDrop, draftKeyMove, DRAFT_MODE, draftMode, draftResume, DRAFT_ASK_KEY, draftAskDue, draftAskOff,
+  return { moOk, moGhost, moFlip, moRise, trapTab, skel, codeFeedKeys, followScroll, patchKeyed, partsHtml, codeTurnFold, approvalRisk, jobRiskLevel, lookFirst, lookMark, toolPlainDesc, jobSourceLabel, looksUnrelated, SIDE_KEY, SIDE_MAX, sideGet, sideSet, sideErrSteps, sideTail, sideSig, sideFirst, sideNext, sideParse, BUG_MODULES,bugRoute, bugModule, bugQuery, bugSize, byteText, awakeState, OB_KEY, OB_STEPS, obGet, obSet, obSteps, obFirstDone, obCode, findHits, findCount, findStep, railMarks, railCur, draftRows, draftMove, draftDrop, draftKeyMove, DRAFT_MODE, draftMode, draftResume, DRAFT_ASK_KEY, draftAskDue, draftAskOff,
     PV_VIEWPORTS, PV_RUN_CONFIRM_TEXT, PV_RUN_RELOAD_HINT, pvViewportLayout, pvCanRunScript, pvValidRunUrl, pvRunErrorText, createHtmlPreview,
     CAT_SORTS, CAT_KINDS, CAT_SIDES, CAT_PAGE, CAT_SCENES, sceneOf, catQuery, catCount, catBadges, changeText, policyGroups, advisoryText, delistText, probeText, refreshText, scanLabel, scanLink, scanState, syncText, CAT_SCOPES, REPORT_KINDS, nomDone, nomPassed, nomOpenId, nomState, checkRows, checkSummary, nomCounts, rowCatState, iconOwner, monogram, iconInfo, iconKind, KIND_NAME,
     triggerAt, typedCmd, actionRank, HIST_KEY, HIST_MAX, looksSecret, histPush, histStep, histGet, histSave,

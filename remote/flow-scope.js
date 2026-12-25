@@ -113,4 +113,12 @@ function merge(own, parts) {
   return Object.keys(s).length ? s : undefined;
 }
 
-module.exports = { estimate, keep, risks, isLinesRisk, busy, prompt, describe, merge };
+// 待处理列表里的单要不要「先看改动再批」。列表没有明细，由这里算好带过去；
+// 和界面 loop-ux.js 的 jobRiskLevel 是同一条线（loop-approve-look.test.js 拿同一批单对两边）
+function look(j, why) {
+  const files = j.files || [];
+  return files.length > 0 && (files.length > 10 || diffLines(files) > 300 || files.some((f) => f.st === 'D') || j.basicCheck?.ok === false
+    || Boolean(j.verifyResult && j.verifyResult.code !== 0) || why.some((r) => !/^未自动检查/.test(r)));
+}
+
+module.exports = { look, estimate, keep, risks, isLinesRisk, busy, prompt, describe, merge };

@@ -383,6 +383,10 @@ svg.lp-rings { width: 56px; height: 32px; flex: none; overflow: visible; fill: n
 .lp-decide .verify:empty { display: none; }
 .lp-decide .acts .note { order: -1; margin-right: auto; font-size: var(--fs-small); line-height: 1.7; color: var(--quiet); }
 .lp-decide .acts .btn.primary { order: 2; }
+/* 点了「看改动」：改动区边上闪一下，指明看哪儿 */
+.lp-ws.lp-ws-hit { animation: lp-ws-hit .8s var(--ease-out); }
+@keyframes lp-ws-hit { from { box-shadow: inset 0 0 0 2px var(--focus-line); } to { box-shadow: inset 0 0 0 2px transparent; } }
+@media (prefers-reduced-motion: reduce) { .lp-ws.lp-ws-hit { animation: none; } }
 /* 结束后的一排（重做 / 交棒 / 改了再派）：文字轻按钮，不抢批准的视线；删除记录这类低频操作收进「更多」 */
 .lp-more2 { margin-top: 24px; display: flex; flex-wrap: wrap; align-items: center; gap: 4px; }
 .lp-more2 .btn { background: none; border-color: transparent; box-shadow: none; color: var(--text-2); }
@@ -616,6 +620,8 @@ html[data-loop] .fl-seg { gap: 2px; padding: 2px; border: 0; border-radius: 8px;
 html[data-loop] .fl-seg .btn { height: 26px; min-height: 26px; padding: 0 10px; border: 0; border-radius: 6px; background: none; box-shadow: none; color: var(--muted); font-size: 12.5px; }
 html[data-loop] .fl-seg .btn:hover { color: var(--text); }
 html[data-loop] .fl-seg .btn[aria-pressed="true"] { background: var(--card); color: var(--text); font-weight: 500; box-shadow: 0 1px 2px color-mix(in srgb, #000 12%, transparent); }
+/* 深色里卡片色和底槽只差一点，选中的那格单独提亮 */
+html[data-loop][data-theme="dark"] :is(.fl-seg .btn[aria-pressed="true"], .lp-seg button[aria-pressed="true"], .lp-wstabs .lp-tab1[aria-selected="true"], .lp-mode[aria-pressed="true"]) { background: #3d3b36; }
 html[data-loop] .fl-dtools > .btn[aria-pressed] { margin-left: auto; border-color: transparent; background: none; box-shadow: none; color: var(--muted); font-size: 12.5px; }
 html[data-loop] .fl-dtools > .btn[aria-pressed]:hover { color: var(--text); background: var(--hover); }
 html[data-loop] .fl-dtools > .btn[aria-pressed="true"] { color: var(--text); }
@@ -2526,6 +2532,10 @@ html.lp-narrow .lp-pvtools, html.lp-narrow .lp-pvconfirm, html.lp-narrow .lp-pve
 /* -- 第 2 批 · A1 开始 -- */
 /* 分体批准按钮：左边主动作、右边 ▾。菜单往上弹：批准条多半在对话末尾，往下弹会被输入框挡住 */
 .lp-decide .acts .lp-apv { order: 2; }
+/* 先看改动再批：批准退成文字按钮，排在「看改动」左边 */
+.lp-decide .acts .lp-apv.quiet { order: 1; }
+.lp-decide .lp-apv.quiet > .btn { background: none; border-color: transparent; color: var(--text-2); }
+.lp-decide .lp-apv.quiet > .btn:hover { background: var(--hover); color: var(--text); }
 .lp-apv { position: relative; display: inline-flex; align-items: stretch; }
 .lp-apv > .lp-apv-main { border-top-right-radius: 0; border-bottom-right-radius: 0; }
 .lp-apv > .lp-apv-tg { display: inline-flex; align-items: center; justify-content: center; padding: 0 7px;

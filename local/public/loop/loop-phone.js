@@ -10,6 +10,7 @@
   const ST = {
     back: { pushed: false, skip: 0, busy: false }, // E2：手机返回键先退一层
     narrow: false,
+    oldOpen: false, // 「较早的 N 件」开合
     runOpen: null, // null = 自动（待处理 ≥ 4 条时收起「正在跑」）；boolean = 用户手动切换
     html: new WeakMap(),
     homeEl: null,
@@ -286,18 +287,20 @@
   function homeData() {
     const jobs = jobsList().slice().sort((a, b) => (b.createdAt || 0) - (a.createdAt || 0));
     const hasSummary = typeof FW === 'object' && FW && FW.s && Array.isArray(FW.s.needs);
-    const rawNeeds = hasSummary ? FW.s.needs : [];
+    const allNeeds = hasSummary ? FW.s.needs : [];
+    // 放了三天以上的收成一行、不算进数字，和电脑左栏同一套判断；点过「全部知道了」的不再列
+    const { cur: rawNeeds, old: oldNeeds } = window.LPUX?.needSplit ? LPUX.needSplit(allNeeds, LPUX.needHid()) : { cur: allNeeds, old: [] };
     const taken = new Set();
-    const needs = [];
+    const needs = [], old = [];
+    for (const n of allNeeds) { const id = findNeedJob(n, jobs); if (id) taken.add(id); } // 收起的也不掉进「正在跑」
 
-    for (const n of rawNeeds) {
+    for (const [n, box] of [...rawNeeds.map((n) => [n, needs]), ...oldNeeds.map((n) => [n, old])]) {
       const jid = findNeedJob(n, jobs);
-      if (jid) taken.add(jid);
       const j = jid ? jobs.find((x) => x.id === jid) : null;
       const d = jid && typeof FL === 'object' && FL.detail ? FL.detail[jid] : null;
       const [lab, dot] = labelForNeed(n);
       const pb = phoneBlockText(n) || phoneBlockText(d) || phoneBlockText(j);
-      needs.push({
+      box.push({
         n,
         jid,
         job: j,
@@ -355,7 +358,7 @@
     const urgentN = hasSummary
       ? (typeof ndUrgent === 'function' ? ndUrgent(rawNeeds).length : rawNeeds.length)
       : needs.length;
-    return { needs, running, queued, urgentN, loaded: Boolean((typeof FL === 'object' && FL.st) || hasSummary) };
+    return { needs, old, running, queued, urgentN, loaded: Boolean((typeof FL === 'object' && FL.st) || hasSummary) };
   }
 
   function renderNeedCard(item) {
@@ -374,13 +377,15 @@
     }
 
     if (n.kind === 'approve') {
+      const look = detail?.sha256 && window.LPUX?.lookFirst ? LPUX.lookFirst(detail) : n.look === true; // 大改动先看再批，这里不给批准
       const openLabel = hasMediaOutput(detail || job) ? '看预览' : '看改动';
-      if (!pb && !n.hardBlock && !detail?.hardBlock && jid && can('POST', '/flow/action', 'approve') && ST.cardSlideId === jid) {
+      if (!pb && !n.hardBlock && !detail?.hardBlock && jid && can('POST', '/flow/action', 'approve') && ST.cardSlideId === jid && !look) {
         acts += `<div class="lp-ph-slide-row">${slideHtml({ label: '批准', act: 'nd-approve', id: jid, compact: true })}<button type="button" class="btn sm ghost lp-ph-btn lp-ph-slide-cancel" data-lpp="card-approve-cancel" aria-label="取消批准">取消</button></div>`;
       } else {
-        acts += `<button type="button" class="btn sm lp-ph-btn" ${dataAttrs}>${openLabel}</button>`;
+        acts += `<button type="button" class="btn sm${look && !pb ? ' primary' : ''} lp-ph-btn" ${dataAttrs}>${openLabel}</button>`;
         if (!pb && !n.hardBlock && !detail?.hardBlock && jid) {
-          if (can('POST', '/flow/action', 'approve')) {
+          if (look) { /* 看过改动后，在单子里右滑批准 */
+          } else if (can('POST', '/flow/action', 'approve')) {
             acts += `<button type="button" class="btn sm primary lp-ph-btn" data-lpp="card-approve" data-id="${esc(jid)}">批准</button>`;
           } else {
             blockNote = '<span class="lp-ph-block">这一步要到电脑上做</span>';
@@ -444,7 +449,7 @@
   }
 
   function homeHtml() {
-    const { needs, running, queued, urgentN, loaded } = homeData();
+    const { needs, old, running, queued, urgentN, loaded } = homeData();
     const canNew = can('POST', '/flow/jobs');
     const runTotal = running.length + queued.length;
     const compact = needs.length >= 4;
@@ -462,7 +467,7 @@
       </div>`;
     } else if (!loaded) {
       body = '<div class="lp-ph-loading" role="status"><div class="lp-skel lp-skel-a"></div><div class="lp-skel lp-skel-b"></div><div class="lp-skel lp-skel-c"></div></div>';
-    } else if (!needs.length && !runTotal) {
+    } else if (!needs.length && !old.length && !runTotal) {
       body = `<div class="lp-ph-empty">
         <h2>现在很安静</h2>
         <p>没有等你处理的单，也没有正在跑的任务。历史记录和设置收在左上角菜单里。</p>
@@ -477,6 +482,14 @@
           <div class="lp-ph-sech"><h2>需要你处理</h2>${urgentN ? `<span class="lp-ph-cnt lp-ph-cnt-warn">${urgentN}</span>` : ''}</div>
           <div class="lp-ph-list">${needs.map(renderNeedCard).join('')}</div>
         </section>`;
+      }
+      if (old.length) {
+        body += `<details class="lp-ph-sec lp-ph-running lp-ph-old" data-lpp-old="1"${ST.oldOpen ? ' open' : ''}>
+          <summary class="lp-ph-sech"><h2>较早的 ${old.length} 件</h2><span class="lp-ph-toggle-tip">${ST.oldOpen ? '收起' : '展开'}</span></summary>
+          <div class="lp-ph-list">${old.map(renderNeedCard).join('')}</div>
+          <button type="button" class="btn sm ghost lp-ph-btn lp-ph-oldseen" data-lp="needs-seen">全部知道了</button>
+          <p class="lp-ph-why">只收起提醒，不批准也不拒绝。</p>
+        </details>`;
       }
       if (runTotal) {
         const runCards = running.map((j) => renderRunCard(j, 0)).join('')
@@ -1261,6 +1274,9 @@
         msg = '流程还没走到批准这一步';
       } else if (!can('POST', '/flow/action', 'approve')) {
         msg = '这一步要到电脑上做';
+      } else if (window.LPUX?.lookFirst?.(d)) {
+        msg = '这单改动较多、含删除或有提醒，看过改动再批准';
+        btns.push('<button type="button" class="btn primary lp-dock-btn" data-lpp="dock-look">看改动</button>');
       } else {
         const ready = Boolean(d && d.id && d.sha256);
         slide = slideHtml({ label: '批准', act: 'fl-do', a: 'approve', id, sha256: d?.sha256 || '', disabled: !ready });
@@ -1547,6 +1563,7 @@
     if (!b) { repaintCollapsed(); return; }
     const act = b.dataset.lpp;
     if (act === 'home') { openHome(); return; }
+    if (act === 'dock-look') { window.LPT?.look?.(); return; }
     if (act === 'open-need') { openNeedItem(b); repaintCollapsed(); return; }
     if (act === 'dock-note') { focusNoteComposer(); repaintCollapsed(); return; }
     if (act === 'code-approve') {
@@ -1587,6 +1604,11 @@
       ST.runOpen = Boolean(d.open);
       const tip = d.querySelector?.('.lp-ph-toggle-tip');
       if (tip) tip.textContent = ST.runOpen ? '收起' : '展开';
+    }
+    if (d && d.dataset && d.dataset.lppOld === '1') {
+      ST.oldOpen = Boolean(d.open);
+      const tip = d.querySelector?.('.lp-ph-toggle-tip');
+      if (tip) tip.textContent = ST.oldOpen ? '收起' : '展开';
     }
   }, true);
 

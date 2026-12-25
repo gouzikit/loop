@@ -420,13 +420,14 @@
   const splitCur = (group, keys) => { const k = get(splitKey(group), ''); return keys.includes(k) ? k : keys[0]; };
   const splitAttrs = (k, id, sha) => `data-act="${SPLIT[k].act}"${SPLIT[k].a ? ` data-a="${SPLIT[k].a}"` : ''} data-id="${esc(id)}" data-sha256="${esc(sha)}"`;
   const splitTip = (k) => '更多批准方式，现在默认：' + SPLIT[k].label;
-  function splitHtml(group, keys, id, sha) {
-    const cur = splitCur(group, keys);
-    if (keys.length < 2) return `<button class="btn primary sm" ${splitAttrs(cur, id, sha)}>${esc(SPLIT[cur].label)}</button>`; // 只有一个动作：跟原来的按钮一样
+  // quiet：高影响又没看过改动，主按钮让给「看改动」，批准退成文字按钮（照样能点）
+  function splitHtml(group, keys, id, sha, quiet) {
+    const cur = splitCur(group, keys), cls = quiet ? 'btn sm' : 'btn primary sm';
+    if (keys.length < 2) return `<button class="${cls}" ${splitAttrs(cur, id, sha)}>${esc(SPLIT[cur].label)}</button>`; // 只有一个动作：跟原来的按钮一样
     const items = keys.map((k) => `<button type="button" class="lp-mi" role="menuitemradio" tabindex="-1" aria-checked="${k === cur}" data-apv-pick="${k}"><span class="lp-mi-t">${esc(SPLIT[k].label)}<small>${esc(SPLIT[k].note)}</small></span>${I.check}</button>`).join('');
-    return `<span class="lp-apv" role="group" aria-label="批准" data-apv="${group}" data-keys="${keys.join(' ')}">`
-      + `<button class="btn primary sm lp-apv-main" ${splitAttrs(cur, id, sha)} data-apv-main="${cur}">${esc(SPLIT[cur].label)}</button>`
-      + `<button type="button" class="btn primary sm lp-apv-tg" data-apv-tg="1" aria-haspopup="menu" aria-expanded="false" aria-label="${esc(splitTip(cur))}" title="更多批准方式">${I.chev}</button>`
+    return `<span class="lp-apv${quiet ? ' quiet' : ''}" role="group" aria-label="批准" data-apv="${group}" data-keys="${keys.join(' ')}">`
+      + `<button class="${cls} lp-apv-main" ${splitAttrs(cur, id, sha)} data-apv-main="${cur}">${esc(SPLIT[cur].label)}</button>`
+      + `<button type="button" class="${cls} lp-apv-tg" data-apv-tg="1" aria-haspopup="menu" aria-expanded="false" aria-label="${esc(splitTip(cur))}" title="更多批准方式">${I.chev}</button>`
       + `<span class="lp-apv-menu" role="menu" aria-label="更多批准方式" hidden>${items}</span></span>`;
   }
   function patchNotice(d) {
@@ -579,7 +580,7 @@
     if (d.review) chips.push(d.review.dropped ? '<span class="badge">预审没做成</span>' : !d.review.verdict ? '<span class="badge warn">预审中</span>' : `<span class="badge ${d.review.verdict === '通过' ? 'ok' : 'off'}" title="${esc(d.review.summary || '')}">预审${esc(d.review.verdict)}</span>`);
     const badge = flRiskBadge(d);
     if (badge) chips.push(badge);
-    const acts = [], patchError = patchProblem(d);
+    const acts = [], patchError = patchProblem(d), look = Boolean(UX.lookFirst?.(d));
     if (patchError) c += patchNotice(d);
     if (s === 'awaiting' || s === 'conflict') {
       if (d.hardBlock) acts.push('<span class="note">这份改动不能批准：' + esc(d.hardBlockWhy || '触发了保护规则，请看上面的原因') + '</span>');
@@ -588,8 +589,9 @@
         if (pCan('POST', '/flow/action', 'approve')) {
           if (!pNarrow()) {
             // 能「合并并提交」的条件跟原来一样；能的话两个合成分体按钮，不能就只有「批准并合并」
-            acts.push(splitHtml('merge', d.git && d.files && !pInPhone() ? ['approve', 'appc'] : ['approve'], id, d.sha256));
-          } else if (d.git && d.files && !pInPhone() && window.lpPhone?.slideHtml) {
+            acts.push(splitHtml('merge', d.git && d.files && !pInPhone() ? ['approve', 'appc'] : ['approve'], id, d.sha256, look));
+            if (look) acts.push('<button type="button" class="btn primary sm" data-lpt="look">看改动</button>');
+          } else if (!look && d.git && d.files && !pInPhone() && window.lpPhone?.slideHtml) {
             acts.push(lpPhone.slideHtml({ label: '合并并提交', act: 'fl-appc', id, sha256: d.sha256, compact: true }));
           }
         } else {
@@ -597,7 +599,7 @@
         }
       }
       if (pCan('POST', '/flow/action', 'reject')) acts.push(`<button class="btn sm" data-act="fl-do" data-a="reject" data-id="${esc(id)}">拒绝</button>`);
-      if (!d.hardBlock && !pb && !patchError && pCan('POST', '/flow/action', 'approve')) acts.push(`<span class="note">${d.windowCanApprove === false ? '流程还没走到批准这一步' : pNarrow() ? '在底部操作栏右滑批准，批准前项目目录不会变' : '批准前项目目录不会变'}</span>`);
+      if (!d.hardBlock && !pb && !patchError && pCan('POST', '/flow/action', 'approve')) acts.push(`<span class="note">${d.windowCanApprove === false ? '流程还没走到批准这一步' : look ? (pNarrow() ? '先看改动，看过再右滑批准' : '先看改动再批，批准前项目目录不会变') : pNarrow() ? '在底部操作栏右滑批准，批准前项目目录不会变' : '批准前项目目录不会变'}</span>`);
     }
     if (typeof flPraiseBtn === 'function') { const pr = flPraiseBtn(d, id); if (pr) acts.push(pr); }
     const chg = jvChange(files);
@@ -2866,6 +2868,7 @@
     if (a === 'ghconnect') { closeMenu(); return window.lpGithub?.connect().catch((err) => toast(friendlyErr(err), 'err')); }
     if (a === 'playground') { closeMenu(); return usePlayground().catch((err) => toast(friendlyErr(err), 'err')); }
     if (a === 'ws') { T.ws = !T.ws; T.html = {}; return paint(); }
+    if (a === 'look') return lookNow();
     if (a === 'info') { if (T.ws && T.tab === 'info') T.ws = false; else { T.ws = true; T.tab = 'info'; } T.html = {}; return paint(); }
     if (a === 'chat-info') return toggleChatInfo();
     if (a.startsWith('m-')) return msgAct(a, b).catch((err) => toast(friendlyErr(err), 'err'));
@@ -2940,6 +2943,17 @@
     if (a === 'ob-off') { UX.obSet({ done: UX.obGet().done, off: true }); T.obJust = false; T.html = {}; return paintNew(); }
     if (a === 'path') return openPath(b.dataset.path, Number(b.dataset.line) || 0);
   }
+  // 「看改动」：打开改动区并算看过，批准恢复成主按钮。改动区本来就开着时闪一下，指明看哪儿
+  function lookNow() {
+    const d = FL.detail[T.job]; if (!d || !d.id) return toast('这一单还在读取，稍等');
+    UX.lookMark(d); T.ws = true; T.tab = 'diff'; T.html = {}; paint();
+    const el = $id('lp-ws'); el?.classList.add('lp-ws-hit'); setTimeout(() => el?.classList.remove('lp-ws-hit'), 900);
+  }
+  // 自己在改动里滚过、点过也算看过。只是换单时自动摊开不算
+  const lookTouch = (e) => {
+    if (T.mode === 'task' && e.target.closest?.('#lp-ws .fl-diff, #lp-pv') && UX.lookMark?.(FL.detail[T.job])) setTimeout(paint, 0);
+  };
+  for (const k of ['wheel', 'pointerdown', 'keydown']) sec.addEventListener(k, lookTouch, { passive: true });
   sec.addEventListener('click', onSecClick);
   // ---- 分体批准按钮（第 2 批 A1）----
   // 菜单里选了哪个，就把左边主按钮就地换成它，再「点」一下主按钮：发请求、转圈、正在发时不能再点，全走 app.js 原来那一套，
@@ -3251,7 +3265,7 @@
     }
   }
   window.LPT = {
-    open, openNew, openChat, leave, tick, showPage, syncProjects,
+    look: lookNow, open, openNew, openChat, leave, tick, showPage, syncProjects,
     restore: restoreJob,
     page: (name, def) => { PAGES[name] = def; },
     // 带着一段话去新任务页；toChat = 交给主控商量（没开主控对话就直接派单页）

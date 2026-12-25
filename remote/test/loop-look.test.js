@@ -69,3 +69,8 @@ test('文件记录带状态：新建、删除、改名、二进制', () => {
   assert.deepEqual(f.map((x) => x.st), ['A', 'D', 'R', 'M']);
   assert.equal(f[2].from, 'o.js'); assert.equal(Boolean(f[3].bin), true);
 });
+
+test('深色分段控件：选中的那格和底槽分得开，字看得清', () => {
+  const m = /data-theme="dark"\] :is\(\.fl-seg[^{]*\{ background: (#[0-9a-f]{6})/.exec(css); assert.ok(m);
+  assert.ok(ratio(rgb(m[1]), rgb(dark['--panel2'])) >= 1.3); assert.ok(ratio(rgb(dark['--text']), rgb(m[1])) >= 7);
+});

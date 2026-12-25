@@ -828,6 +828,8 @@ const procCpu = require('./proc-cpu.js');
   }
   // 升级后的待批单也按当前规则检查，已经发现的风险继续保留。
   const risks = (j) => [...new Set([...assess(j), ...(j.risk || [])])];
+  // 流程等批准的那一步可能指着还没有改动清单的单：没有就不算，别让整个待处理接口报错
+  const lookOf = (j) => Boolean(j && j.files?.length) && scopeMod.look(j, risks(j));
   const roundFile = (id, n, delta = false) => path.join(DIR, id + '.r' + n + (delta ? '.delta' : '') + '.patch');
   const patchFile = j => j.usedRound ? roundFile(j.id, j.usedRound) : path.join(DIR, j.id + '.patch');
   function receiveRounds(j, result) {
@@ -8140,8 +8142,8 @@ const procCpu = require('./proc-cpu.js');
           ...jobs.filter(j => j.status === 'awaiting-start' || j.turnWaiting).map(j => ({ kind: 'node-start', id: j.id, title: j.title,
             executor: j.executor, why: j.sensitiveToolsBlock ? '等你允许带社区插件在敏感目录里跑' : ('等你允许在 ' + j.node + ' 上跑'), at: j.startWaitAt })),
           ...nodes.awayNeeds(),
-          ...pipe.needs(),
-          ...jobs.filter((j) => j.status === 'awaiting' && !(j.pipe && liveRuns.has(j.pipe) && !pipeWaits.has(j.id))).map((j) => ({ kind: 'approve', hardBlock: Boolean(hardBlock(j)), ...(hardBlock(j) && { hardBlockWhy: hardBlock(j) }), id: j.id, title: j.title, executor: j.executor, why: (risks(j).join('；') || '等你看改动').slice(0, 160), at: j.upd || j.endedAt })),
+          ...pipe.needs().map((n) => { const j = n.wait === 'approve' && jobs.find((x) => x.id === n.job); return lookOf(j) ? { ...n, look: true } : n; }),
+          ...jobs.filter((j) => j.status === 'awaiting' && !(j.pipe && liveRuns.has(j.pipe) && !pipeWaits.has(j.id))).map((j) => ({ kind: 'approve', hardBlock: Boolean(hardBlock(j)), ...(hardBlock(j) && { hardBlockWhy: hardBlock(j) }), ...(lookOf(j) && { look: true }), id: j.id, title: j.title, executor: j.executor, why: (risks(j).join('；') || '等你看改动').slice(0, 160), at: j.upd || j.endedAt })),
           ...jobs.filter((j) => ['failed', 'conflict'].includes(j.status) && !j.ack && !j.pipe &&
             !(j.status === 'failed' && !j.files?.length && covered.has(j)) &&
             !(j.retryAt && !j.retried) && (j.endedAt || j.upd || 0) > since).map((j) => ({ kind: j.status, id: j.id, title: j.title, executor: j.executor, why: firstLine(j.error) || (j.status === 'conflict' ? '合并时冲突' : '失败'), at: j.endedAt || j.upd })),

@@ -170,13 +170,21 @@ function status(quiet) {
   if (!quiet) console.log(line);
   return line;
 }
+const OPEN_MD = path.join(ROOT, 'docs/ledger/open.md');
+// 台账现在是手写的，导出会整份盖掉。只有文件是空的、或本来就是导出来的（带导出那行、没有手写的小节）才让写
+function pullBlocked(text) {
+  if (!text.trim() || (/从 GitHub Issues 导出/.test(text) && !/^## /m.test(text))) return '';
+  return '没有导出：docs/ledger/open.md 是手写的台账，导出会整份盖掉。要看 GitHub 上没处置的问题，用 node tools/ledger.js status，或 gh issue list。';
+}
 function pull() {
   const order = { 高: 0, 中: 1, 低: 2 };
   const list = openItems().sort((a, b) => (order[a.grade] ?? 3) - (order[b.grade] ?? 3) || a.number - b.number);
   const md = ['# 台账：未处置的问题', '', `（${new Date().toISOString().slice(0, 16).replace('T', ' ')} UTC 从 GitHub Issues 导出：node tools/ledger.js pull。审查时先读这份：这里的已知问题不用再报，只核对修没修、有没有新问题。）`, '',
     ...list.map((i) => `- #${i.number} 【${i.grade}】${i.title}${i.labels.filter((l) => !/^档位:|审查结论/.test(l)).map((l) => `〔${l}〕`).join('')}`), ''].join('\n');
-  fs.mkdirSync(path.join(ROOT, 'docs/ledger'), { recursive: true });
-  fs.writeFileSync(path.join(ROOT, 'docs/ledger/open.md'), md); // guard:ok 导出给人读的清单，不是状态文件
+  const why = pullBlocked(fs.existsSync(OPEN_MD) ? fs.readFileSync(OPEN_MD, 'utf8') : '');
+  if (why) throw new Error(why);
+  fs.mkdirSync(path.dirname(OPEN_MD), { recursive: true });
+  fs.writeFileSync(OPEN_MD, md); // guard:ok 导出给人读的清单，不是状态文件
   console.log(`已导出 ${list.length} 条到 docs/ledger/open.md`);
 }
 function done(id, commit, note) {
@@ -196,4 +204,4 @@ if (require.main === module) {
     else { console.log(fs.readFileSync(__filename, 'utf8').split('\n').slice(1, 14).join('\n')); process.exitCode = 2; }
   } catch (e) { console.error(e.message); process.exitCode = 1; }
 }
-module.exports = { parse, status, staleCopies, copyLabelTimes, REPORTS, fixedComment };
+module.exports = { pullBlocked, parse, status, staleCopies, copyLabelTimes, REPORTS, fixedComment };
