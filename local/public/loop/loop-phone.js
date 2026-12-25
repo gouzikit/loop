@@ -224,6 +224,7 @@
     impact: ['等你确认改动范围', 'wait'],
     'node-start': ['等你允许开跑', 'wait'],
     pipe: ['流程等你处理', 'wait'],
+    ask: ['停手问你', 'wait'],
     failed: ['出错了', 'bad'],
     conflict: ['合不进去', 'bad'],
     sched: ['定时任务停了', 'bad'],
@@ -268,7 +269,7 @@
     const hit = [n.job, n.id].find((x) => x && jobs.some((j) => j.id === x));
     if (hit) return hit;
     if (n.job) return String(n.job);
-    if (['approve', 'failed', 'conflict', 'impact', 'node-start'].includes(n.kind) && n.id) return String(n.id);
+    if (['approve', 'ask', 'failed', 'conflict', 'impact', 'node-start'].includes(n.kind) && n.id) return String(n.id);
     return '';
   }
 

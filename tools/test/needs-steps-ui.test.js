@@ -48,6 +48,16 @@ test('外部步骤卡：说明、带域名的外链（新窗口、不带来源�
   assert.equal(w.run(`ndUrgent([{ kind:'notice' }, { kind:'step' }, { kind:'node-away' }, { kind:'failed' }]).length`), 2);
 });
 
+test('停手问你的卡：问题照原样转义，答复并接着做 / 知道了；硬挡的批准按钮写明真正原因', () => {
+  const w = fixture();
+  const card = w.run(`needItem({ kind:'ask', id:'j1', title:'清数据', why:'旧数据 <删> 还是留？' }, true)`);
+  assert.match(card, /停手问你/); assert.match(card, /旧数据 &lt;删&gt; 还是留？/);
+  assert.match(card, /data-act="nd-retry"[^>]*>答复并接着做/); assert.match(card, /data-act="nd-ack"[^>]*>知道了/);
+  assert.equal(w.run(`ndUrgent([{ kind:'ask' }]).length`), 1);
+  const barred = w.run(`needItem({ kind:'approve', id:'j2', title:'t', hardBlock:true, hardBlockWhy:'改了这一单禁止改的路径：a"b' }, true)`);
+  assert.match(barred, /disabled title="改了这一单禁止改的路径：a&quot;b"/); assert.doesNotMatch(barred, /nd-approve/);
+});
+
 test('忽略先压 5 秒：行先藏起来、刷新回来也不显示，到点才发请求', () => {
   const w = fixture();
   w.run(`FW.s = { needs: [{ kind:'step', id:'s1', title:'a', at: 2 }, { kind:'failed', id:'j1', title:'b', at: 1 }] }`);

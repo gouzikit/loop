@@ -1087,7 +1087,7 @@ function flDetailHtml(id) {
   if (d.error && !d.id) return `<p class="muted">${esc(d.error)}</p>`;
   const acts = [], patchProblem = flPatchProblem(d), pb = flPhoneBlock(d), mkSlide = flNarrowSlide();
   if (d.status === 'awaiting' || d.status === 'conflict') {
-    if (d.hardBlock) acts.push('<button class="btn sm" disabled>批准并合并</button><span>红线硬挡：改仓库的 .vpsc/redlines.json 才能放行</span>');
+    if (d.hardBlock) acts.push('<button class="btn sm" disabled>批准并合并</button><span>' + esc(d.hardBlockWhy || '红线硬挡：改仓库的 .vpsc/redlines.json 才能放行') + '</span>');
     else if (pb) acts.push(`<span class="lp-phone-block">到电脑上处理：${esc(pb)}</span>`);
     else if (patchProblem) acts.push(`<span>改动还没读完整。${esc(patchProblem)}</span><button class="btn sm" data-act="fl-refresh-job" data-id="${esc(id)}">重新读取</button>`);
     else if (d.windowCanApprove !== false) {
@@ -2176,7 +2176,7 @@ function flPraiseBtn(d, id) {
 // 等常离线机器上线的单子只是告知，不算「要你处理」的数
 // 告知卡（2e ① B1）也只是让你知道
 const ndUrgent = (L) => (L || []).filter((n) => n.kind !== 'node-away' && n.kind !== 'notice');
-const NEED_TXT = { 'concat-shots': ['拼接缺镜头', 'wait'], impact: ['等你确认影响面', 'wait'], 'node-start': ['等允许开跑', 'wait'], pipe: ['流程等你', 'wait'], approve: ['等你批准', 'wait'], failed: ['失败了', 'bad'], conflict: ['合并冲突', 'bad'], sched: ['定时任务停了', 'bad'], login: ['要登录', 'bad'], patrol: ['巡检没过', 'bad'], step: ['外部步骤', 'wait'], notice: ['告知', ''] };
+const NEED_TXT = { 'concat-shots': ['拼接缺镜头', 'wait'], impact: ['等你确认影响面', 'wait'], 'node-start': ['等允许开跑', 'wait'], pipe: ['流程等你', 'wait'], approve: ['等你批准', 'wait'], ask: ['停手问你', 'wait'], failed: ['失败了', 'bad'], conflict: ['合并冲突', 'bad'], sched: ['定时任务停了', 'bad'], login: ['要登录', 'bad'], patrol: ['巡检没过', 'bad'], step: ['外部步骤', 'wait'], notice: ['告知', ''] };
 // 外部步骤 / 告知卡的外链：服务端只放 https 进来，这里再认一遍；按钮上显示域名
 function ndLink(url) {
   let u; try { u = new URL(String(url || '')); } catch { return ''; }
@@ -2201,12 +2201,13 @@ function needItem(n, full) {
     : n.kind === 'concat-shots' ? btn('nd-open', '查看镜头', 'primary')
     : n.kind === 'impact' ? btn('nd-open', '看影响面说明')
     : n.kind === 'node-start' ? btn('nd-open', '核对派单') + btn('nd-cancel', '取消')
-    : n.kind === 'approve' ? btn('nd-open', '看改动') + (flPhoneBlock(n) ? `<span class="lp-phone-block">到电脑上处理：${esc(flPhoneBlock(n))}</span>` : n.hardBlock ? '<button class="btn sm" disabled title="红线硬挡：改仓库的 .vpsc/redlines.json 才能放行">批准</button>' : flPhoneCan('POST', '/flow/action', 'approve') ? (mkSlide ? mkSlide({ label: '批准', act: 'nd-approve', id: n.id, compact: true }) : btn('nd-approve', '批准', 'primary')) : '<span class="lp-phone-block">这一步要到电脑上做</span>') + (flPhoneCan('POST', '/flow/action', 'reject') ? btn('nd-reject', '拒绝') : '')
+    : n.kind === 'approve' ? btn('nd-open', '看改动') + (flPhoneBlock(n) ? `<span class="lp-phone-block">到电脑上处理：${esc(flPhoneBlock(n))}</span>` : n.hardBlock ? '<button class="btn sm" disabled title="' + esc(n.hardBlockWhy || '红线硬挡：改仓库的 .vpsc/redlines.json 才能放行') + '">批准</button>' : flPhoneCan('POST', '/flow/action', 'approve') ? (mkSlide ? mkSlide({ label: '批准', act: 'nd-approve', id: n.id, compact: true }) : btn('nd-approve', '批准', 'primary')) : '<span class="lp-phone-block">这一步要到电脑上做</span>') + (flPhoneCan('POST', '/flow/action', 'reject') ? btn('nd-reject', '拒绝') : '')
     : n.kind === 'sched' ? btn('nd-sched', '去看') + btn('nd-ack', '知道了')
     : n.kind === 'login' ? `<button class="btn sm primary" data-goto="claude">去 AI 账号页登录</button>` + btn('nd-ack', '知道了')
     : n.kind === 'patrol' ? btn('nd-ack', '知道了') // 夜间巡检：验收没过 / 超时 / 目录没了
     : n.kind === 'step' ? ndLink(n.url) + btn('nd-done', '我做完了', 'primary') + btn('nd-ack', '忽略')
     : n.kind === 'notice' ? ndLink(n.url) + btn('nd-ack', '知道了')
+    : n.kind === 'ask' ? btn('nd-open', '看它卡在哪') + btn('nd-retry', '答复并接着做', 'primary') + btn('nd-ack', '知道了')
     : btn('nd-open', '详情') + (full ? btn('fc-ask', '让 Claude 看看') : '') + btn('nd-retry', '重做') + btn('nd-ack', '知道了');
   return `<div class="nd-item"><div class="nd-t"><span class="badge ${cls}">${lab}</span><b>${esc(n.title)}</b>${ex ? `<small class="muted">${esc(ex)}</small>` : ''}<small class="muted">${n.at ? flAgo(n.at) : ''}</small></div><div class="nd-why muted">${esc(n.why)}</div><div class="nd-btns">${btns}</div></div>`;
 }
@@ -2280,7 +2281,7 @@ Object.assign(ACTS, {
     const id = b.dataset.id;
     // 浮窗和线路卡没有完整详情，先取快照，再让用户确认；弹窗打开后不换指纹。
     const d = await vps('/flow/job?id=' + encodeURIComponent(id));
-    if (d.hardBlock) return toast('红线硬挡：改仓库的 .vpsc/redlines.json 才能放行', 'err');
+    if (d.hardBlock) return toast(d.hardBlockWhy || '红线硬挡：改仓库的 .vpsc/redlines.json 才能放行', 'err');
     const pb = flPhoneBlock(d);
     if (pb) return toast('到电脑上处理：' + pb, 'err');
     if (!d.sha256) return toast(d.patchError || '读不到补丁，请重新打开任务详情', 'err');

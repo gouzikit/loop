@@ -584,7 +584,7 @@
     if (!CM.list?.length && !CM.corrupt?.length) {
       return { canNew, warn, body: warn ? '' : `<div class="cm-nl-empty"><p>还没有 Code 会话</p>${canNew ? '<button type="button" class="btn primary" data-cm="narrow-new">+ 新建会话</button>' : ''}</div>`, isList: false };
     }
-    const rows = (CM.list || []).map((b) => {
+    const rows = UX.codeOrder(CM.list).map((b) => {
       const st = UX.codeState(b), mark = st.need && window.lpNeedIc ? lpNeedIc : `<span class="lp-dot ${st.dot}"></span>`;
       const sm = b.sched ? (window.lpSched && UX.schedMark(lpSched.get(b.sched), lpSched.bjWhen)) || { tone: 'off', tip: '由定时任务开的' } : null;
       const smark = sm ? `<span class="cm-envmark cm-schedm ${sm.tone}" title="${esc(sm.tip)}" aria-label="${esc(sm.tip)}">${I.clock}</span>` : '';
@@ -3675,7 +3675,7 @@
     if (!CM.list?.length && !CM.corrupt?.length) return warn || '<p class="lp-none">还没有 Code 会话，点「新建」开始</p>';
     const cur = onCode() ? CM.id : '';
     let seen = UX.seenGet();
-    return warn + (CM.list || []).map((b) => {
+    return warn + UX.codeOrder(CM.list).map((b) => {
       const st = UX.codeState(b);
       // 做完了还没看（12-16，同 Flow 左栏）：绿点 + 标题加粗，点开就消；正看着的会话做完直接算看过
       let fresh = codeFresh(b, seen);

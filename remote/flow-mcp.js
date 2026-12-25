@@ -63,6 +63,10 @@ const assignee = { type: 'object', properties: { kind: choice(['none', 'person',
   member: { type: 'string', minLength: 1, maxLength: 40 },
   who: { type: 'string', maxLength: 80, description: '执行者 ID、人名或主控名。未指派可省略' } }, required: ['kind'], additionalProperties: false };
 const lock = { type: 'array', maxItems: 20, items: { type: 'string', minLength: 1 }, description: '锁定当前提交里的验收文件或目录，用仓库相对路径' };
+const limitFields = {
+  maxDiffLines: { type: 'integer', minimum: 1, maximum: 100000, description: '这一单增删合计最多多少行。超过就停下等用户在窗口核对，不自动合。小修建议 200，常规功能 500，不填不限' },
+  forbidPaths: { type: 'array', maxItems: 50, items: { type: 'string', minLength: 1 }, description: '这一单不许碰的文件或目录，用仓库相对路径，不支持通配符。碰到就不能合入，返工改回原样才放行' },
+};
 const boardFields = { title: { type: 'string', minLength: 1, maxLength: 200 }, cwd: { type: 'string', minLength: 1, maxLength: 4096 },
   description: { type: 'string', maxLength: 20000 }, acceptance: { type: 'string', maxLength: 20000, description: '给人和执行者看的文字验收' },
   verify: { type: 'string', maxLength: 500, description: '机器验收命令，配合 lock 锁住验收文件' }, lock, labels: strings,
@@ -161,13 +165,13 @@ const TOOLS = [
       type: 'object',
       properties: {
         executor: { type: 'string', enum: EXECS, description: localControl ? '用 flow_nodes 查看本机节点已登录的执行者' : 'codex / cursor / opencode / grok / agy（反重力）；先用 executors 工具看哪些装好、登录了' },
-        prompt: { type: 'string', description: '完整任务说明' },
+        prompt: { type: 'string', description: '完整任务说明。写明是小修还是完整重构、大概该花多久，执行者据此决定查多深' },
         node: { type: 'string', description: localControl ? '默认派给本机节点。用 flow_nodes 查看已开放的项目编号。' : '执行节点，默认 vps。派到用户电脑等远程节点时先用 flow_nodes 查节点名和项目 ID，填 node + project，不填 cwd' },
         project: { type: 'string', description: '远程节点登记的项目 ID' },
         subdir: { type: 'string', description: '项目内的相对目录' },
         cwd: { type: 'string', description: localControl ? '本机节点已开放的项目目录' : '工作目录（绝对路径，在用户主目录里）' },
         mode: { type: 'string', enum: ['read', 'write'], description: '默认 read' },
-        lock,
+        lock, ...limitFields,
         verify: { type: 'string', description: '验收命令，例如 npm test。不填沿用目录设置。临时命令照跑，结果供参考，改动等用户在窗口批准' },
         needs_approval: { type: 'boolean', description: '这一单无论改了什么都先给用户看再合并（涉及风险或用户要求授权时设 true）' },
         budget_mins: { type: 'integer', minimum: 5, maximum: 600, description: '这单最多跑几分钟，到了自动停（半截改动存成补丁，可在这单上返工接着做）。不填默认 120 分钟、60 分钟时提醒一次' },

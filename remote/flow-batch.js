@@ -12,7 +12,7 @@ const GROUP_MAX = 5; // 一批最多合几单，再多开下一批
 const DEF_WIN = 120; // 默认窗口（秒）；cfg.batchWin = 0 关掉合批
 
 // 轻理由：改动大小、验收、测试这类「做得不够好」的；其余（要求先看、删文件、二进制、密钥 / 依赖 / 部署、要授权、合批里有单被取消…）都是重理由
-const LIGHT = [/^改动较大（/, /^改了 \d+ 个文件$/, /^验收没通过$/, /但没改测试$/];
+const LIGHT = [/^改动较大（/, /^改动行数超预算（/, /^改了 \d+ 个文件$/, /^验收没通过$/, /但没改测试$/];
 
 const winSecs = (cfg) => {
   const v = cfg && cfg.batchWin;
@@ -25,6 +25,7 @@ function batchable(j, cfg) {
   return j.status === 'queued' && j.mode === 'write' && j.role !== 'review' && j.from === 'claude'
     && String(j.prompt || '').length <= PROMPT_MAX
     && !needsImpact(j)
+    && !j.forbidPaths && !j.maxDiffLines // 单独限了范围的不合批，免得几单的上限混在一起
     && !j.needsApproval && !j.noBatch && !j.urgent && !j.idle && !j.budget
     && !j.pipe && !j.sched && !j.parent && !j.carry && !j.reviewOf && !j.autoReworkOf && !j.autoGen && !j.batchOf;
 }

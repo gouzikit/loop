@@ -8,6 +8,7 @@ const fs = require('fs');
 const fsp = fs.promises;
 const path = require('path');
 const { writeJson } = require('./jsonfile.js');
+const limits = require('./flow-limits.js');
 const { execFile } = require('child_process');
 
 const TZ = 8 * 3600e3, HOUR = 3600e3;
@@ -32,7 +33,14 @@ module.exports = function brief({ CONF_DIR, HOME, ledger, rules, now: nowFn }) {
     const wait = jobs.filter((j) => j.status === 'awaiting').length, conf = jobs.filter((j) => j.status === 'conflict').length;
     const live = jobs.filter((j) => ['queued', 'preparing', 'running', 'verifying', 'settling'].includes(j.status));
     const idle = live.filter((j) => j.idle).length;
-    if (wait || conf) L.push(`等你处理：${wait ? wait + ' 单等批准' : ''}${wait && conf ? '、' : ''}${conf ? conf + ' 单合并冲突' : ''}`);
+    // 和「需要你处理」同一口径：失败和停手的只看三天内、没点过「知道了」的，流程里的失败由流程自己报
+    const fresh = (j) => !j.ack && (j.endedAt || j.upd || 0) > t - 72 * HOUR;
+    const stuck = jobs.filter((j) => j.status === 'done' && j.ask && fresh(j));
+    const failed = jobs.filter((j) => j.status === 'failed' && !j.pipe && !j.reviewOf && !(j.retryAt && !j.retried) && fresh(j));
+    if (wait || conf || stuck.length) L.push('等你处理：' + [wait && wait + ' 单等批准', conf && conf + ' 单合并冲突', stuck.length && stuck.length + ' 单停手等你拍板'].filter(Boolean).join('、'));
+    const todo = limits.decisionOrder([...jobs.filter((j) => ['awaiting', 'conflict'].includes(j.status)), ...stuck, ...failed]);
+    const say = (j) => (j.ask ? '停手问你：' + j.ask.slice(0, 60) : j.status === 'failed' ? '失败' : j.status === 'conflict' ? '合并冲突' : `等批准，改了 ${(j.files || []).length} 个文件 ${limits.diffLines(j.files)} 行`);
+    if (todo.length) L.push('先看：' + todo.slice(0, 5).map((j) => `「${String(j.title || j.id).slice(0, 24)}」${say(j)}`).join('、') + (todo.length > 5 ? `，另有 ${todo.length - 5} 单` : ''));
     if (live.length) L.push(`在跑 / 排队 ${live.length} 单${idle ? `（其中闲时单 ${idle}）` : ''}`);
     return L;
   }

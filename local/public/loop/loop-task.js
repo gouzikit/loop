@@ -567,7 +567,7 @@
     const acts = [], patchError = patchProblem(d);
     if (patchError) c += patchNotice(d);
     if (s === 'awaiting' || s === 'conflict') {
-      if (d.hardBlock) acts.push('<span class="note">这份改动触发了保护规则，不能批准。请看上面的原因，联系项目负责人。</span>');
+      if (d.hardBlock) acts.push('<span class="note">这份改动不能批准：' + esc(d.hardBlockWhy || '触发了保护规则，请看上面的原因') + '</span>');
       else if (pb) acts.push(`<span class="note lp-phone-block">到电脑上处理：${esc(pb)}</span>`);
       else if (!patchError && d.windowCanApprove !== false) {
         if (pCan('POST', '/flow/action', 'approve')) {

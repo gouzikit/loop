@@ -49,6 +49,23 @@ test('内置「验收先行」：列出来、不能改删；要目录和验收�
   assert.equal(h.created.length, 0);
 });
 
+test('写测试那一步停手提问又没写文件：流程停下并带出问题，不往下派', async (t) => {
+  const h = harness(t, 'npm test');
+  const [, r0] = await h.post('/flow/pipes', { action: 'run', name: '验收先行', prompt: '加 add', cwd: '/tmp/x' });
+  await h.api._tick();
+  Object.assign(h.created[0], { status: 'done', ask: '负数要不要支持？' });
+  await h.api._tick();
+  const r = await h.run(r0.id);
+  assert.equal(r.status, 'failed'); assert.match(r.why, /停手等你拍板：负数要不要支持？/);
+  assert.equal(h.created.length, 1);
+});
+
+test('审查提示词：问下游哪里会写错，必改项最多 5 条，结论格式不变', async (t) => {
+  const p = await harness(t).api.reviewPrompt({ status: 'awaiting', prompt: '加 add' });
+  assert.match(p, /别人依赖这次改动/); assert.match(p, /最多 5 条/);
+  assert.match(p, /回复最后单独一行写「结论：通过」或「结论：不通过」/);
+});
+
 test('验收先行走一遍：测试单不验收等批准 → 提交后锁定给 OpenCode → 复查通过 → 提交', async (t) => {
   const h = harness(t, 'npm test');
   const [, r0] = await h.post('/flow/pipes', { action: 'run', name: '验收先行', prompt: '加 add(a,b) 到 src/m.js', cwd: '/tmp/x' });

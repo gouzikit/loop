@@ -1373,6 +1373,12 @@ const LPUX = (() => {
     const [text, dot] = CODE_ST[s.status] || (s.running ? CODE_ST.running : ['', 'ok']);
     return { text, dot, need: false };
   }
+  // 会话列表：等你处理的排最前，其余保持原来的先后（后端按置顶和更新时间排好）。不改传进来的数组
+  function codeOrder(list) {
+    const need = [], rest = [];
+    for (const b of list || []) (codeState(b).need ? need : rest).push(b);
+    return [...need, ...rest];
+  }
   // 任务清单（§6d）：已完成打勾、进行中空心圆、未开始虚线圆；Claude 用 in_progress，Codex 用 inProgress
   function codeTodoMark(st) {
     const s = String(st || '').toLowerCase().replace(/[\s_-]/g, '');
@@ -2815,7 +2821,7 @@ const LPUX = (() => {
     META_KEY, META_MAX, metaGet, metaSet, showTitle, sideSplit, MENU_KEYS, durText, clock, kTok, tokSum, usd, stampText, chatTurnMs, actMark, actView, actCard, actGroupHead, actRounds, tickClocks,
     VIEW_KEY, viewGet, viewSet, fileFilter, fileTree, gotoRank, indentUnit, addedLines, panelKey, menuPlace, subPlace,
     APP_KEY, GUIDE_KEY, APP_MODES, MODE_NAME, MODE_TIP, appModeGet, appModeSet, guideDue, guideDone, GUIDE_STEPS, CODE_EXAMPLES, CODE_NAV, envRows, CODE_PANEL, codePanelKey, codePanels, codeModelLabel, claudeModels, schedMark,
-    CODE_PERMS, codePermId, codePermWider, codeSessionFiles, splitPatchByFile, codePermCap, codeState, codeTodoMark, codeTimeline, codeCtx, codeTabsOp, codeTabsMove, tabDropAt, tourPlace, everyStops, everyAt, everyText, codeCtxGroups, codeCmds,
+    CODE_PERMS, codePermId, codePermWider, codeSessionFiles, splitPatchByFile, codePermCap, codeState, codeOrder, codeTodoMark, codeTimeline, codeCtx, codeTabsOp, codeTabsMove, tabDropAt, tourPlace, everyStops, everyAt, everyText, codeCtxGroups, codeCmds,
     codeResults, codeChanged, quotaPair, untilText, untilNext, quotaCache };
 })();
 if (typeof window === 'object') window.LPUX = LPUX;

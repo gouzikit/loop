@@ -645,6 +645,16 @@ test('会话列表区分读取中、失败与空，慢回包不抹掉新结果�
   }
   value = { list: [] }; await h.loadList(); assert.match(h.sideHtml(), /还没有 Code/);
 });
+test('Code 会话列表：等你批准、回答、看计划的排最前，其余先后不变，不动原数组', async () => {
+  const rows = [detail(s1, { title: '置顶在跑', pinned: true, status: 'running' }), detail(s2, { title: '普通' }), detail('csAsk333', { title: '等回答', hasPendingQuestion: true }), detail('csPlan44', { title: '等看计划', hasPendingPlan: true })];
+  const h = code((k) => k === 'sessions' ? { list: rows } : null);
+  await h.loadList(true);
+  const order = () => [...h.sideHtml().matchAll(/data-cm="open" data-v="([^"]+)"/g)].map((m) => m[1]);
+  assert.deepEqual(order(), ['csAsk333', 'csPlan44', s1, s2]);
+  assert.deepEqual([...h.CM.list].map((b) => b.id), [s1, s2, 'csAsk333', 'csPlan44']);
+  h.CM.list = h.CM.list.map((b) => ({ ...b, hasPendingQuestion: false, hasPendingPlan: false }));
+  assert.deepEqual(order(), [s1, s2, 'csAsk333', 'csPlan44'], '处理完回到原来的位置');
+});
 test('Code 会话做完了还没看：绿点 + 加粗，在跑 / 等你批准的不算，窗口标题数得到；点开即清', async () => {
   const now = Date.now();
   const h = code((k) => k === 'sessions' ? { list: [detail(s1, { title: '刚跑完', upd: now - 1000 }), detail(s2, { title: '还在跑', status: 'running', upd: now - 500 }), detail('csOld333', { title: '早就看过', upd: now - 90e3 })] } : null);

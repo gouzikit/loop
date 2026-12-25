@@ -103,7 +103,8 @@ module.exports = function pipes(o) {
       + '## 原任务\n' + target.prompt.slice(0, 4000) + '\n\n## 改动\n```diff\n' + patch + '\n```\n\n'
       + (focus ? '审查重点：' + focus + '\n\n' : '')
       + '只挑会导致出错、没完成任务、明显不安全的问题；风格偏好和可有可无的建议不算。'
-      + '回复最后单独一行写「结论：通过」或「结论：不通过」；不通过时在前面逐条写出必须改的地方（文件:行 + 怎么改）。';
+      + '重点想一遍：别人依赖这次改动接着写代码或测试，哪几处最容易写错（接口和返回值变了没说、文档或注释对不上、边界情况没交代）。会让人写错的才算问题。\n'
+      + '回复最后单独一行写「结论：通过」或「结论：不通过」；不通过时在前面按严重程度逐条写出必须改的地方，每条写清文件:行、哪里错、怎么改，最多 5 条；还有更多就补一句还剩几处、在哪些文件。';
   }
   // 从审查回复里取结论：通过 / 不通过 / ''（没写清）
   // 只认最后一行、且全文只出现一次「结论：」（B1：防止改动内容里夹一句「结论：通过」骗过去）；允许外面包一层 **加粗**
@@ -367,6 +368,8 @@ module.exports = function pipes(o) {
       if (!TERMINAL.has(j.status)) return;
       if (['awaiting', 'applied', 'done'].includes(j.status)) {
         if (j.mode === 'write' && j.files && j.files.length) { r.lastWrite = j.id; if (j.status === 'awaiting') r.pending = j.id; }
+        // 没改文件只留了问题：后面的审查和提交都没东西可做，不能当成走完
+        if (j.ask && !j.files?.length) return end(r, 'failed', `第 ${r.i + 1} 步停手等你拍板：${j.ask}`);
         rlog(r, `第 ${r.i + 1} 步完成（${j.files && j.files.length ? j.files.length + ' 个文件改动' : '没有文件改动'}）`);
         return next(r);
       }

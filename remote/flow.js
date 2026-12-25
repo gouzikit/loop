@@ -220,6 +220,9 @@ const procCpu = require('./proc-cpu.js');
   const chainMod = require('./flow-chain.js'); // N1 ③ 下游单拿上游输出（纯函数，有测试）
   const batchMod = require('./flow-batch.js'); // ⑤ 小单合批 + 预审没过自动返工一轮（纯函数，有测试）
   const red = require('./redlines.js');
+  const limits = require('./flow-limits.js'); // 单张写单的行数预算、禁改路径、停手提问（纯函数，有测试）
+  // 不能合入的原因，空串 = 没有硬挡。项目红线和本单禁改路径都从这里过
+  const hardBlock = j => red.hardBlock(j) ? '红线硬挡：改仓库的 .vpsc/redlines.json 才能放行' : limits.blockReason(j);
   const verifyMod = require('./flow-verify.js'); // 验收命令推荐 + 「验收命令本身跑不起来」识别
   const { repoKey, normRepo } = require('./flow-repo.js');
   const verifiers = require('./plugins.js').workflow(plugins);
@@ -794,7 +797,7 @@ const procCpu = require('./proc-cpu.js');
   function assess(j) {
     const why = [];
     if (j.usedRound) why.push(`用的是第 ${j.usedRound} 轮的改动（之后 ${j.round - j.usedRound} 轮已撤掉）`);
-    why.push(...red.risk(j), ...verifyMod.examRisks(j.verifyResult, j.files, j.redResults));
+    why.push(...limits.risks(j), ...red.risk(j), ...verifyMod.examRisks(j.verifyResult, j.files, j.redResults));
     if (j.needsApproval) why.push(requestedReview);
     if (!j.sha256) why.push(noFingerprint);
     if (j.patchSize > PATCH_MAX) why.push(TOO_LONG);
@@ -922,6 +925,10 @@ const procCpu = require('./proc-cpu.js');
     + '做完用中文简短说明改了什么、怎么验证的；提到文件时写相对路径（临时副本的位置对用户没意义）。'
     + '仓库里已经有测试的话：改了程序逻辑就同时补或改对应的测试（新功能加测试、修 bug 加一条能复现它的测试），并把测试跑一遍；只改逻辑不动测试的改动不会自动合并，要等用户批准。';
   const RULE_COMMIT = '有改动的话，回复最后单独一行写「提交信息：」加一句中文提交说明（动词开头、说清改了什么，例如「提交信息：修复登录页密码为空时报错」），不要自己 git commit，用户批准后会用这句提交。';
+  const RULE_STUCK = '\n拿不准或卡住时：\n'
+    + '- 收到审查或返工意见，先核对事实：属实就改，不属实就写明理由，不盲从。\n'
+    + '- 一条路走不通，在任务范围内换个做法继续。\n'
+    + '- 缺了要人定的决策，或者同一处反复修不好，就停手。不要猜，也不要为了过验收绕开或削弱检查。回复里写清试过什么、卡在哪、下一步最小要做什么，再单独一行写「需要你拍板：」加一个问题。';
 
   // 只在构造本地实例时指定。审批、提交、恢复测试的执行者是断网 shell，不需要模型代理。
   const offlineExecutors = nodeOnly || opts.offlineExecutors === true;
@@ -2419,7 +2426,8 @@ const procCpu = require('./proc-cpu.js');
   }
   async function apply(j, expected, phone = false, manual = false, commit, phoneCheck, window = false) {
     if (j.usedRound && !manual) throw Error('选用早先轮次需要用户批准');
-    if (red.hardBlock(j)) throw Error('红线硬挡：改仓库的 .vpsc/redlines.json 才能放行');
+    const barred = hardBlock(j);
+    if (barred) throw Error(barred);
     if (!expected) throw new Error('批准前请重新打开任务详情，核对这版补丁');
     return changing(j, async () => {
       const { bytes, hash } = await readPatch(j);
@@ -3002,7 +3010,7 @@ const procCpu = require('./proc-cpu.js');
   }
   function makeSpec(j, notes = [], preview = false) {
     if (!preview && j.fixedTarget) verifyFixedTargetJob(j);
-    let prompt = taskPrompt(j) + RULES + red.reminders(j) + (j.mode === 'write' ? RULE_COMMIT : '') + persistLine(j);
+    let prompt = taskPrompt(j) + RULES + red.reminders(j) + (j.mode === 'write' ? RULE_COMMIT + RULE_STUCK + limits.prompt(j) : '') + persistLine(j);
     if (!j.exam && j.mode === 'write' && j.role !== 'review') {
       j.mech = { les: false, ctx: false };
       const cleanOnly = isRemote(j) && !sandboxed(nodes.describe(j.node));
@@ -3076,7 +3084,7 @@ const procCpu = require('./proc-cpu.js');
       ...(j.ticket && j.mention == null && nodeBoardTurns(target, j.executor) && { board: { ticket: j.ticket, ...(!j.carryRound && j.parent && { parent: j.parent }) } }),
       // 节点只接收返工提示，闭环记录始终由派单方写。
       ...(target?.redoPrompt && { retryPrompt: { rules: (j.verify && collectCause(j) ? '\n如果上面要求写「教训」，' + verifyMod.ROOT_CAUSE_ASK : '') + RULES,
-        remind: red.reminders(j), impact: impactPrompt(j) } }),
+        remind: red.reminders(j) + limits.prompt(j), impact: impactPrompt(j) } }),
       verify: j.verify || '',
       ...(j.verifySource === 'auto' && { verifySource: 'auto' }),
       retries: isRemote(j) && nextCascadeLevel(j) ? 0 : (j.retries ?? cfg.retries),
@@ -3586,7 +3594,7 @@ const procCpu = require('./proc-cpu.js');
     const p = target.projects.find(p => p.id === j.project);
     const top = p?.parent ? target.projects.find(x => x.id === p.parent) : p;
     // 没有改文件的镜头也没有改动指纹，不走合入。涉及改动或额外风险就沿用手机批准规则。
-    if (!top?.trusted || j.taint || j.sensitiveToolsBlock || j.allowCommunitySensitive || j.mediaChanged?.length || red.hardBlock(j) ||
+    if (!top?.trusted || j.taint || j.sensitiveToolsBlock || j.allowCommunitySensitive || j.mediaChanged?.length || hardBlock(j) ||
         (target.requiresApproval ? !nodes.trustedStart(j, target) : nodeSensitive(j, target))) return false;
     return phoneBlockOf({ ...j, files: j.files || [] }).every(r => !j.files?.length && r === noFingerprint);
   }
@@ -3819,9 +3827,11 @@ const procCpu = require('./proc-cpu.js');
       }
       j.commitMsg = await commitMsgOf(j);
       if (j.cancelled || j.cancelRequested) { leaveSettlement(j, 'cancelled'); return; }
+      const ask = limits.askOf(j.answer);
+      if (ask) j.ask = ask; else delete j.ask;
       if (isRemote(j) && j.verifySource !== 'dispatch') envStop(j);
       const note = verifyMod.retryPrompt(j.verify, j.verifyResult, j.redResults, collectCause(j));
-      if (note && nextCascadeLevel(j)) {
+      if (note && !j.ask && nextCascadeLevel(j)) { // 停手等人拍板的，换更强的模型也答不了
         leaveSettlement(j, j.files.length ? 'awaiting' : 'failed');
         j.autoRework = { state: 'pending', at: Date.now(), note, cascade: true };
         log(j, '验收没过，排队升级续做');
@@ -3830,8 +3840,9 @@ const procCpu = require('./proc-cpu.js');
       if (!j.files.length) {
         if (j.verifyResult?.verifier && j.verifyResult.code) throw Error('验证器未通过：' + j.verifyResult.verifier);
         if (j.redVerify?.length && red.risk(j).length) throw Error(red.risk(j).join('；'));
-        leaveSettlement(j, 'done'); log(j, '没有文件改动');
-        if (j.from === 'feishu') await event(j, j.title + ' 做完了（没有文件改动）');
+        leaveSettlement(j, 'done'); log(j, j.ask ? '停手等你拍板：' + j.ask : '没有文件改动');
+        if (j.ask) await event(j, `${nodeRunners[j.executor].name}：${j.title} 停手等你拍板（${j.ask}）`);
+        else if (j.from === 'feishu') await event(j, j.title + ' 做完了（没有文件改动）');
         return;
       }
       j.risk = assess(j);
@@ -4623,8 +4634,8 @@ const procCpu = require('./proc-cpu.js');
     id: j.id, title: j.title, ...(j.praised && { praised: true }), ...(j.taint && { taint: j.taint }), executor: j.executor, model: j.model || '', effort: j.effort || '', mode: j.mode, from: j.from, entry: j.entry || ledgerMod.entryOf(j), cwd: j.cwd, status: j.status,
     createdAt: j.createdAt, startedAt: j.startedAt, ranAt: j.ranAt, execMs: j.execMs, settledAt: j.settledAt, ...(j.usedRound && { usedRound: j.usedRound }), endedAt: j.endedAt, round: j.round, account: j.useAcc || j.account || '', files: (j.files || []).length,
     risk: ['awaiting', 'conflict'].includes(j.status) ? risks(j) : j.risk || [], error: j.error || '', verifyOk: verifyMod.passed(j),
-    ...(red.hardBlock(j) ? { hardBlock: true } : {}),
-    windowCanApprove: !red.hardBlock(j) && ['awaiting', 'conflict'].includes(j.status) && pipe.readyToApprove(j, true),
+    ...(hardBlock(j) ? { hardBlock: true, hardBlockWhy: hardBlock(j) } : {}), ...(j.ask && { ask: j.ask }),
+    windowCanApprove: !hardBlock(j) && ['awaiting', 'conflict'].includes(j.status) && pipe.readyToApprove(j, true),
     ...(j.issueRepo ? { issueRepo: j.issueRepo, issueNumber: j.issueNumber } : {}),
     ...(j.waitFor && { waitFor: j.waitFor }), upd: j.upd || j.createdAt, progress: lastLog(j), sched: j.sched || '', parent: j.parent || '',
     commitMsg: j.commitMsg || '', commit: j.commit || '', ...(j.appliedHash && { appliedHash: j.appliedHash }), git: Boolean(j.root), pipe: j.pipe || '', appliedAt: j.appliedAt || null, reverting: j.reverting || null,
@@ -5132,6 +5143,7 @@ const procCpu = require('./proc-cpu.js');
       autoReworkOf: b.autoReworkOf ? String(b.autoReworkOf) : undefined, // 自动返工单：返工的是哪一单（它预审再不过就不再转）
       ...(verifyOptions.soloFrom && { soloFrom: String(verifyOptions.soloFrom) }), // 单跳改派来源会话号（只认内部调用）
       ...(verifyOptions.fixedTarget && { fixedTarget: { ...verifyOptions.fixedTarget } }), // 单跳改派固定原目录身份（只认内部调用）
+      ...(mode === 'write' && limits.inherit(b, verifyOptions.previous || resend)),
     };
     // 同一对话可以中途换主控账号。钩子只给派单时的账号看摘要，不能用执行者账号或请求字段代替。
     if (j.chat) {
@@ -5465,6 +5477,7 @@ const procCpu = require('./proc-cpu.js');
       ...(nodeTag && { nodeTag }),
       ...(remote ? { node: b.node, project: b.project, subdir: b.subdir || '' } : {}),
       executor: b.executor, prompt, cwd: remote ? (b.project ? 'node:' + b.node + '/' + b.project : String(b.cwd || '')) : pickDir(b.cwd), mode: b.mode === 'write' ? 'write' : 'read',
+      ...limits.inherit(b),
       ...(b.lock !== undefined && { lock: verifiers.paths(b.lock), ...(b.lockRepo && { lockRepo: normRepo(b.lockRepo) }) }),
       verify: b.verify === undefined ? undefined : remote && nodes.describe(b.node).requiresApproval ? String(b.verify || '') : String(b.verify || '').trim().slice(0, 500), model: b.model ? String(b.model) : '', effort: b.effort ? String(b.effort) : '',
       level: LEVELS.includes(b.level) ? b.level : '',
@@ -7791,7 +7804,7 @@ const procCpu = require('./proc-cpu.js');
           ...(symptom && { similar: rootCause.similar({ repo: repoKey(j), q: symptom, files: j.files }) }),
           ...policy, ...(j.segs?.length ? { modelReq: j.modelReq, segs: j.segs } : {}), prompt: j.prompt, needs_approval: Boolean(j.needsApproval), ...(j.review ? { review: j.review } : {}), ...(j.final ? { final: j.final } : {}), ...(j.finalWant ? { finalWant: true } : {}),
           answer: j.role === 'impact' && !TERMINAL.has(j.status) ? '' : j.answer || (j.out ? answer(j) : ''),
-          log: j.log, verify: j.verify, ...(j.lock?.length && { lock: j.lock }), verifyResult: j.verifyResult || null, fileList: j.files || [], patch, sha256: hash, ...(j.mode === 'write' && j.status === 'applied' && !j.reverted && (!isRemote(j) || nodes.describe(j.node).jobRevertFile) && { revertFile: true }), ...(j.edits?.length && { edits: j.edits }), ...(j.mode === 'write' && j.status === 'applied' && !j.reverted && !j.reverting && (!localControl || isRemote(j)) && { fileEdit: !isRemote(j) || nodes.describe(j.node).fileEdit ? true : 'old' }),
+          log: j.log, verify: j.verify, ...(j.lock?.length && { lock: j.lock }), ...(j.forbidPaths && { forbidPaths: j.forbidPaths }), ...(j.maxDiffLines && { maxDiffLines: j.maxDiffLines }), verifyResult: j.verifyResult || null, fileList: j.files || [], patch, sha256: hash, ...(j.mode === 'write' && j.status === 'applied' && !j.reverted && (!isRemote(j) || nodes.describe(j.node).jobRevertFile) && { revertFile: true }), ...(j.edits?.length && { edits: j.edits }), ...(j.mode === 'write' && j.status === 'applied' && !j.reverted && !j.reverting && (!localControl || isRemote(j)) && { fileEdit: !isRemote(j) || nodes.describe(j.node).fileEdit ? true : 'old' }),
           previewCut, patchError, ...(patchFull && { patchFull }), sid: j.sid || '', root: j.root || '', ...(j.outputs && { outputList: j.outputs }),
           ...(j.recipeRun && { recipeRun: j.recipeRun }), ...(j.deferredExtra && actor === 'you' && { deferredExtra: j.deferredExtra }),
           ...shotDetail(j, actor),
@@ -7904,7 +7917,7 @@ const procCpu = require('./proc-cpu.js');
           if (b.action === 'cancel') { cancelBatched(j, who); return [200, brief(j)]; }
           if (!['ack', 'delete'].includes(b.action)) throw new Error(`这单已合进 ${j.batchedInto}，批准 / 拒绝 / 返工 / 撤销请到那张单上点（免得只批了一半）`);
         }
-        if (b.action === 'approve' && red.hardBlock(j) && signedWindow) return [403, { error: '红线硬挡：改仓库的 .vpsc/redlines.json 才能放行' }];
+        if (b.action === 'approve' && hardBlock(j) && signedWindow) return [403, { error: hardBlock(j) }];
         if (b.action === 'approve' && !signedWindow) {
           const phoneApproval = mobile;
           const why = !phoneApproval && cfg.mcpApprove === false ? ['你已关闭「Claude 可批准低风险单」'] : risks(j);
@@ -8007,7 +8020,7 @@ const procCpu = require('./proc-cpu.js');
           // 模板单重做仍走模板、仍用原来选的文件（N2 ⑦ 走查：丢了模板就成了普通 AI 单，AI 不知道选的是哪个文件，两个全处理了）；
           // 上一次的报错也不往话里拼：模板做不成交给 AI 时自己会带上原因，拼进去只会让新手看到已经解决了的旧错。
           const retryRecipe = Boolean(j.recipe) && !b.node;
-          const prompt = j.prompt + (note ? '\n\n补充要求：' + note : '') + (prev && !retryRecipe && ['failed', 'rejected', 'conflict'].includes(j.status) ? `\n\n（上一次尝试的结果，供参考）\n${prev}` : '');
+          const prompt = j.prompt + (note ? '\n\n补充要求：' + note : '') + (prev && !retryRecipe && (j.ask || ['failed', 'rejected', 'conflict'].includes(j.status)) ? `\n\n（上一次尝试的结果，供参考）\n${prev}` : '');
           // 单独重做会离开原流程，原来的审查步骤不能随之消失，改由用户确认。
           const retryConcat = retryRecipe && j.recipe.useInputs;
           const ai = retryRecipe ? recipeExecutors(nodes.describe(j.node), j.project) : [];
@@ -8109,10 +8122,12 @@ const procCpu = require('./proc-cpu.js');
             executor: j.executor, why: j.sensitiveToolsBlock ? '等你允许带社区插件在敏感目录里跑' : ('等你允许在 ' + j.node + ' 上跑'), at: j.startWaitAt })),
           ...nodes.awayNeeds(),
           ...pipe.needs(),
-          ...jobs.filter((j) => j.status === 'awaiting' && !(j.pipe && liveRuns.has(j.pipe) && !pipeWaits.has(j.id))).map((j) => ({ kind: 'approve', hardBlock: Boolean(red.hardBlock(j)), id: j.id, title: j.title, executor: j.executor, why: (risks(j).join('；') || '等你看改动').slice(0, 160), at: j.upd || j.endedAt })),
+          ...jobs.filter((j) => j.status === 'awaiting' && !(j.pipe && liveRuns.has(j.pipe) && !pipeWaits.has(j.id))).map((j) => ({ kind: 'approve', hardBlock: Boolean(hardBlock(j)), ...(hardBlock(j) && { hardBlockWhy: hardBlock(j) }), id: j.id, title: j.title, executor: j.executor, why: (risks(j).join('；') || '等你看改动').slice(0, 160), at: j.upd || j.endedAt })),
           ...jobs.filter((j) => ['failed', 'conflict'].includes(j.status) && !j.ack && !j.pipe &&
             !(j.status === 'failed' && !j.files?.length && covered.has(j)) &&
             !(j.retryAt && !j.retried) && (j.endedAt || j.upd || 0) > since).map((j) => ({ kind: j.status, id: j.id, title: j.title, executor: j.executor, why: firstLine(j.error) || (j.status === 'conflict' ? '合并时冲突' : '失败'), at: j.endedAt || j.upd })),
+          ...jobs.filter(j => j.status === 'done' && j.ask && !j.ack && (j.endedAt || j.upd || 0) > since).map(j => ({ kind: 'ask', id: j.id, title: j.title,
+            executor: j.executor, why: j.ask.slice(0, 160), at: j.endedAt || j.upd })),
           ...authBad().filter((a) => !a.ack).map((a) => ({ kind: 'login', id: a.key, executor: a.ex, title: `${a.node ? a.node + ' · ' : ''}${AUTH_NAME[a.ex] || a.ex}${a.acc ? ' · ' + a.acc : ''} 没登录或登录过期了`, why: a.msg || '报了没登录 / 令牌过期', at: a.at })),
           ...(patrol ? patrolMod.needs(patrol.state(), nowMs(), homeShort) : []),
           ...scheds.filter(s => !s.ack && (s.interruptedAt || !s.on && s.fails >= SCHED_FAILS)).map(s => ({ kind: 'sched', id: s.id, title: s.title,
@@ -8124,7 +8139,7 @@ const procCpu = require('./proc-cpu.js');
         const ackFresh = (t) => t && Date.now() - t <= ACK_REOPEN_MS;
         const recent = [
           ...stepsMod.recent(),
-          ...jobs.filter((j) => ['failed', 'conflict'].includes(j.status) && j.ack && ackFresh(j.ackAt)).map((j) => ({ kind: j.status, id: j.id, title: j.title, ackAt: j.ackAt })),
+          ...jobs.filter((j) => (['failed', 'conflict'].includes(j.status) || j.status === 'done' && j.ask) && j.ack && ackFresh(j.ackAt)).map((j) => ({ kind: j.status === 'done' ? 'ask' : j.status, id: j.id, title: j.title, ackAt: j.ackAt })),
           ...scheds.filter((s) => (!s.on || s.interruptedAt) && s.ack && ackFresh(s.ackAt)).map((s) => ({ kind: 'sched', id: s.id, title: s.title, ackAt: s.ackAt })),
           ...(patrol ? patrolMod.acked(patrol.state(), nowMs(), ACK_REOPEN_MS, homeShort) : []),
         ].sort((a, b) => b.ackAt - a.ackAt).slice(0, 10);

@@ -25,6 +25,7 @@ const { gitRepo } = require('./helpers/git-fixture.js');
 test.before(require('./fixtures/loopback.js').loopback);
 
 const sha256 = (data) => createHash('sha256').update(data).digest('hex');
+const withoutLimits = require('./helpers/tool-baseline.js');
 
 function temp(t, prefix = 'flow-solo-') {
   // 一律放系统临时目录；Windows 上 os.tmpdir() 可能是 8.3 短名，用 realpathSync.native 展开成真实长路径
@@ -232,20 +233,20 @@ test('工具表与说明文字：solo 在最末尾且带副本说明；定时 Co
   const beforeCauses = tools => {
     const original = tools.filter(t => t.name !== 'rootcause');
     assert.equal(tools.length - original.length, 1);
-    return original;
+    return withoutLimits(original);
   };
   assert.deepEqual(vpsP2.tools.at(-3), vps.tools.at(-3));
   assert.deepEqual(loopP2.tools.at(-4), loop.tools.at(-4));
   assert.equal(sha256(JSON.stringify(beforeCauses(vps.tools.slice(0, -1)))), BASELINE_HASHES.vpsPrev37);
   assert.equal(sha256(JSON.stringify(beforeCauses(vps.tools))), BASELINE_HASHES.vpsTools38);
-  assert.equal(sha256(JSON.stringify(vpsP1.tools)), BASELINE_HASHES.vpsPage1);
+  assert.equal(sha256(JSON.stringify(withoutLimits(vpsP1.tools))), BASELINE_HASHES.vpsPage1);
   assert.equal(sha256(JSON.stringify(beforeCauses(vpsP2.tools))), BASELINE_HASHES.vpsPage2);
   assert.equal(sha256(vps.instructions), BASELINE_HASHES.vpsInstr);
   const vpsInit = await vps.rpc('initialize', {});
   assert.equal(sha256(vpsInit.instructions), BASELINE_HASHES.vpsInstr);
 
   assert.equal(sha256(JSON.stringify(beforeCauses(loop.tools.slice(0, -1)))), BASELINE_HASHES.loopTools38);
-  assert.equal(sha256(JSON.stringify(loopP1.tools)), BASELINE_HASHES.loopPage1);
+  assert.equal(sha256(JSON.stringify(withoutLimits(loopP1.tools))), BASELINE_HASHES.loopPage1);
   assert.equal(sha256(JSON.stringify(beforeCauses(loopP2.tools.slice(0, -1)))), BASELINE_HASHES.loopPage2Base);
   assert.ok(loop.instructions.endsWith(flowSolo.SOLO_INSTRUCTIONS));
   assert.equal(sha256(loop.instructions.slice(0, -flowSolo.SOLO_INSTRUCTIONS.length)), BASELINE_HASHES.loopInstrBase);
@@ -254,14 +255,14 @@ test('工具表与说明文字：solo 在最末尾且带副本说明；定时 Co
 
   const phoneVpsList = (await phoneVps.rpc('tools/list')).tools;
   const phoneLoopList = (await phoneLoop.rpc('tools/list')).tools;
-  assert.equal(sha256(JSON.stringify(phoneVps.tools)), BASELINE_HASHES.vpsTools38);
-  assert.equal(sha256(JSON.stringify(phoneVpsList)), BASELINE_HASHES.phoneVpsExposed);
+  assert.equal(sha256(JSON.stringify(withoutLimits(phoneVps.tools))), BASELINE_HASHES.vpsTools38);
+  assert.equal(sha256(JSON.stringify(withoutLimits(phoneVpsList))), BASELINE_HASHES.phoneVpsExposed);
   assert.equal(sha256(phoneVps.instructions), BASELINE_HASHES.vpsInstr);
-  assert.equal(sha256(JSON.stringify(phoneLoop.tools)), BASELINE_HASHES.loopTools38);
-  assert.equal(sha256(JSON.stringify(phoneLoopList)), BASELINE_HASHES.phoneLoopExposed);
+  assert.equal(sha256(JSON.stringify(withoutLimits(phoneLoop.tools))), BASELINE_HASHES.loopTools38);
+  assert.equal(sha256(JSON.stringify(withoutLimits(phoneLoopList))), BASELINE_HASHES.phoneLoopExposed);
   assert.equal(sha256(phoneLoop.instructions), BASELINE_HASHES.loopInstrBase);
   assert.deepEqual(loop.tools.slice(0, -1).map((x) => x.name), vps.tools.map((x) => x.name));
-  assert.equal(JSON.stringify(phoneLoop.tools), JSON.stringify(beforeCauses(loop.tools.slice(0, -1))));
+  assert.equal(JSON.stringify(withoutLimits(phoneLoop.tools)), JSON.stringify(beforeCauses(loop.tools.slice(0, -1))));
 
   const walkEnum = (node) => {
     if (!node || typeof node !== 'object') return;
