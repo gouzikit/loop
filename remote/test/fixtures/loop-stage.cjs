@@ -145,7 +145,10 @@ require('node:child_process').spawn = function(exe, args, opts) {
     setImmediate(() => { Object.assign(process.env, opts.env); require(args[0]); });
   } else {
     assert.equal(path.basename(args[0]), 'node-agent.js');
-    setImmediate(() => exercise().then(() => process.exit(0), e => { console.error(e); process.exit(1); }));
+    const go = () => setImmediate(() => exercise().then(() => process.exit(0), e => { console.error(e); process.exit(1); }));
+    // 提前叫起的执行机在待命，控制面就绪后收到放行才开始
+    if (opts.env.VPSC_NODE_HOLD === '1') Object.assign(proc, { connected: true, send(m, done) { assert.deepEqual(m, { go: true }); done?.(null); go(); } });
+    else go();
   }
   return proc;
 };

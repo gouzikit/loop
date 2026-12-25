@@ -176,6 +176,7 @@ function startControl() {
     detached: platform.processGroup, stdio: ['ignore', 'ignore', 'inherit', 'ipc'],
   });
   tun.proc = child; setState('connecting', '');
+  localNode.prepare?.();
   child.on('error', e => setState('down', '控制面启动失败：' + e.message));
   child.once('message', msg => {
     if (!msg?.ready || stopping || child !== tun.proc) return;
@@ -184,7 +185,9 @@ function startControl() {
       if (!remote.token) throw Error('控制面配置缺少令牌');
       tun.remote = remote; tun.upAt = Date.now(); setState('up', '');
       localNode.ensure();
-    } catch (e) { setState('down', e.message); child.kill(); }
+    } catch (e) { setState('down', e.message); child.kill(); return; }
+    // 远程执行机的隧道马上连，不等下一次 4 秒的定时检查
+    try { vpsHosts?.start(); } catch (e) { log('执行机隧道未能启动：' + e.message); }
   });
   child.once('close', () => {
     if (tun.proc !== child) return;

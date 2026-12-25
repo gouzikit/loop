@@ -87,7 +87,8 @@ test('单实例回收旧锁；清掉 PSModulePath、隧道变量和令牌；断�
   const old = Object.fromEntries(vars.map(k=>[k,process.env[k]]));
   try { for (const k of vars) process.env[k]='sensitive'; const env = cfg.cleanEnv(); for (const k of vars) assert.equal(env[k],undefined); }
   finally { for (const k of vars) if (old[k] === undefined) delete process.env[k]; else process.env[k]=old[k]; }
-  assert.deepEqual([1000,2000,4000,8000,16000,30000].map(nextDelay),[2000,4000,8000,16000,30000,30000]);
+  assert.deepEqual([1000,2000,4000,8000,16000,30000].map(n=>nextDelay(n)),[2000,4000,8000,16000,30000,30000]);
+  assert.deepEqual([1000,2000,4000,5000,30000].map(n=>nextDelay(n,false)),[2000,4000,5000,5000,5000],'连不上时最多隔 5 秒');
 });
 const bystander = t => {
   const p = cp.spawn(process.execPath,['-e','setTimeout(()=>{},120000)'],{stdio:'ignore',windowsHide:true});

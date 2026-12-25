@@ -14,7 +14,7 @@ function Test-Owner($sd) {
     throw 'Unsafe owner'
 }
 if ($Action -eq 'directory') {
-    $acl = New-Object Security.AccessControl.DirectorySecurity
+    $acl = [Security.AccessControl.DirectorySecurity]::new()
     $acl.SetOwner($sid)
     $acl.SetAccessRuleProtection($true, $false)
     $acl.AddAccessRule([Security.AccessControl.FileSystemAccessRule]::new($sid, 'FullControl', 'ContainerInherit, ObjectInherit', 'None', 'Allow'))
@@ -28,7 +28,7 @@ if ($Action -eq 'directory') {
     $rights = [Security.AccessControl.FileSystemRights]'Read, ChangePermissions'
     $stream = [IO.FileStream]::new($File, [IO.FileMode]::Open, $rights, [IO.FileShare]::ReadWrite, 4096, [IO.FileOptions]::None)
     try {
-        $private = New-Object Security.AccessControl.FileSecurity
+        $private = [Security.AccessControl.FileSecurity]::new()
         if (-not (Test-Owner $stream.GetAccessControl())) {
             # Changing the owner needs a TakeOwnership handle: reopen and re-check (win32.js also re-checks volume + file id)
             $stream.Dispose()
@@ -42,7 +42,7 @@ if ($Action -eq 'directory') {
         $stream.SetAccessControl($private)
     } finally { $stream.Dispose() }
 } elseif ($Action -eq 'write') {
-    $acl = New-Object Security.AccessControl.FileSecurity
+    $acl = [Security.AccessControl.FileSecurity]::new()
     $acl.SetOwner($sid)
     $acl.SetAccessRuleProtection($true, $false)
     $acl.AddAccessRule([Security.AccessControl.FileSystemAccessRule]::new($sid, 'FullControl', 'Allow'))
@@ -60,7 +60,7 @@ if ($Action -eq 'directory') {
         $rules = $acl.GetAccessRules($true, $true, [Security.Principal.SecurityIdentifier])
         if ((-not $acl.AreAccessRulesProtected -and $Action -ne 'read-owned') -or $acl.GetOwner([Security.Principal.SecurityIdentifier]).Value -ne $sid.Value -or
             $rules.Count -ne 1 -or $rules[0].IdentityReference.Value -ne $sid.Value -or $rules[0].AccessControlType -ne 'Allow') { throw 'Unsafe ACL' }
-        $buf = New-Object IO.MemoryStream
+        $buf = [IO.MemoryStream]::new()
         try { $stream.CopyTo($buf); [Console]::Write([Convert]::ToBase64String($buf.ToArray())) } finally { $buf.Dispose() }
     } finally { $stream.Dispose() }
 }

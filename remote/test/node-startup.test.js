@@ -38,7 +38,7 @@ async function setup(t) {
     const wire = [];
     const worker = agent({ dir: a.dir, token: reg.token, publicKey: signer.publicKey, hostPlatform: 'win32', powerStatus: null, inspect: async () => good(),
       announce: known, ...options, post: async (route, b) => {
-        if (options.broken?.()) throw Object.assign(Error('断了'), { code: 'ECONNRESET' });
+        const bad = options.broken?.(route); if (bad) throw bad === true ? Object.assign(Error('断了'), { code: 'ECONNRESET' }) : bad;
         const reply = await post(route, b); wire.push([route, structuredClone(b), reply]); return reply; } });
     t.after(() => worker.stop());
     const of = route => wire.filter(w => w[0] === route);
@@ -219,6 +219,78 @@ test('先登记再起检测；断线重连也是先登记，不等检测', async
   assert.ok(s.of('hello')[before][1].warming.includes('codex'), '重连后没复查完的先扣着');
   assert.match(texts(a), /隧道断开，等待重连（ECONNRESET）/); assert.match(texts(a), /已连上控制面，用了 [\d.]+ 秒/);
   slow.open(); await s.worker.stop(); await loop;
+});
+
+test('Linux 执行机断线重试时不反复检测工具，控制面能连上才检测一次', async t => {
+  const a = await setup(t);
+  let broken = false, tries = 0, checks = 0;
+  const s = a.start({ hostPlatform: 'linux', inspect: async () => { checks++; return good(); },
+    broken: () => { if (broken) tries++; return broken; } });
+  const loop = s.worker.loop();
+  await waitFor(() => a.saved().online === true, { timeout: 20000, step: 10, message: '先上线' });
+  assert.equal(checks, 1);
+  broken = true;
+  await waitFor(() => tries >= 4, { timeout: 30000, step: 20, message: '断线后要一直重试' });
+  assert.equal(checks, 1, '连不上时一次都不检测');
+  broken = false;
+  await waitFor(() => a.saved().online === true, { timeout: 30000, step: 10, message: '恢复后要重新上线' });
+  assert.equal(checks, 2, '连上后重新检测一次再登记');
+  await s.worker.stop(); await loop;
+});
+
+test('旧控制面不认报到接口：断线后照样检测完再登记', async t => {
+  const a = await setup(t);
+  let down = false, old = 0;
+  const s = a.start({ hostPlatform: 'linux', broken: route => {
+    if (down) return true;
+    if (route !== 'starting') return false;
+    old++; return Object.assign(Error('节点请求失败'), { status: 404 });
+  } });
+  const loop = s.worker.loop();
+  await waitFor(() => a.saved().online === true, { timeout: 20000, step: 10, message: '先上线' });
+  down = true;
+  await waitFor(() => a.saved().online === false, { timeout: 20000, step: 10, message: '要认出断线' });
+  down = false;
+  await waitFor(() => a.saved().online === true, { timeout: 30000, step: 10, message: '旧控制面也要能重新上线' });
+  assert.ok(old >= 1, '问过报到接口');
+  await s.worker.stop(); await loop;
+});
+
+test('提前待命：放行前不占锁，放行后用的是同一个进程；停用了就不放行，窗口退出就跟着退', async t => {
+  const a = fixture(t), { alive, pidOf } = require('../../local/node-agent.js');
+  settings.save(a.dir, a.config);
+  require('../../local/caller-auth.js').readSecret(a.dir, 'node.token', true);
+  // 只记下真起的进程，不改它们的行为
+  const cp = require('child_process'), real = cp.spawn, started = [];
+  const file = require.resolve('../../local/node-console.js'); delete require.cache[file];
+  cp.spawn = (...args) => { const p = real(...args); if (/node-agent\.js$/.test(String(args[1]?.[0]))) { const one = { p, hold: args[2].env.VPSC_NODE_HOLD, waiting: false }; p.on('message', m => { if (m?.waiting) one.waiting = true; }); started.push(one); } return p; };
+  let ui; try { ui = require(file).controller(a.dir, () => 1, null, { loop: true }); } finally { cp.spawn = real; delete require.cache[file]; }
+  t.after(() => { ui.stop(); for (const { p } of started) p.kill(); });
+  const gone = p => waitFor(() => p.exitCode !== null || p.signalCode !== null, { timeout: 20000, step: 20, message: '进程要退出' });
+  const waits = async () => { await waitFor(() => started.at(-1).waiting, { timeout: 20000, step: 20, message: '要进入待命' }); assert.equal(pidOf(a.dir), undefined, '放行前不占锁'); };
+
+  ui.prepare(); ui.prepare();
+  assert.equal(started.length, 1, '只叫起一个'); assert.equal(started[0].hold, '1');
+  await waits(); assert.ok(alive(started[0].p.pid), '一直等着放行');
+  ui.ensure(); ui.ensure();
+  await waitFor(() => pidOf(a.dir) === started[0].p.pid, { timeout: 20000, step: 20, message: '放行后同一个进程开始干活' });
+  assert.equal(started.length, 1);
+  ui.stop(); await gone(started[0].p); assert.equal(pidOf(a.dir), undefined);
+
+  ui.prepare(); assert.equal(started.length, 2); await waits();
+  ui.stop(); await gone(started[1].p);
+  ui.prepare(); assert.equal(started.length, 3);
+  settings.save(a.dir, { ...a.config, enabled: false });
+  ui.ensure(); await gone(started[2].p); assert.equal(pidOf(a.dir), undefined, '停用了不放行');
+  ui.prepare(); assert.equal(started.length, 3, '停用了不叫起');
+  settings.save(a.dir, a.config);
+  ui.ensure(); assert.equal(started.length, 4); assert.equal(started[3].hold, undefined, '没有待命的就照旧现起');
+  await waitFor(() => pidOf(a.dir) === started[3].p.pid, { timeout: 20000, step: 20, message: '现起的照常占锁' });
+  ui.stop(); await gone(started[3].p);
+
+  ui.prepare(); ui.ensure();
+  assert.equal(started.length, 5);
+  await waitFor(() => pidOf(a.dir) === started[4].p.pid, { timeout: 20000, step: 20, message: '还没进入待命就放行，信号也不能丢' });
 });
 
 test('空闲时模型清单刷新得再慢，也照常领单', async t => {

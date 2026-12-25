@@ -1,7 +1,8 @@
 # Windows 的 mode=0600 不会收紧 DACL。创建文件时就指定当前 SID，避免先写秘密再改权限的空窗。
 param([Parameter(Mandatory=$true)][string]$TokenPath, [switch]$Create, [switch]$Seal, [switch]$PrivateDirectory)
 $ErrorActionPreference = 'Stop'
-if ($Seal) { Add-Type -AssemblyName System.Security }
+# 用全名加载，不用 Add-Type：后者会先找并加载一个 PowerShell 模块，每次启动多等约一秒
+if ($Seal) { $null = [Reflection.Assembly]::Load('System.Security, Version=4.0.0.0, Culture=neutral, PublicKeyToken=b03f5f7f11d50a3a') }
 $sid = [Security.Principal.WindowsIdentity]::GetCurrent().User
 if ($PrivateDirectory) {
     $suffix = [Guid]::NewGuid().ToString('N')
@@ -48,8 +49,7 @@ if ($Create -and -not [IO.File]::Exists($TokenPath)) {
         catch [IO.IOException] { if (-not [IO.File]::Exists($TokenPath)) { throw } }
     } finally { [IO.File]::Delete($tmp) }
 }
-$item = Get-Item -LiteralPath $TokenPath -Force
-if ($item.Attributes -band [IO.FileAttributes]::ReparsePoint) { throw 'Unsafe caller token path' }
+if ([IO.File]::GetAttributes($TokenPath) -band [IO.FileAttributes]::ReparsePoint) { throw 'Unsafe caller token path' }
 # 在同一个只读句柄上验 ACL、读内容，避免两次按路径打开之间文件被替换。
 $stream = [IO.File]::OpenRead($TokenPath)
 try {
@@ -61,7 +61,7 @@ try {
         $rules[0].AccessControlType -ne 'Allow') { throw 'Unsafe caller token ACL' }
     if ($Seal) {
         if ($stream.Length -gt 8192) { throw 'Invalid sealed seed' }
-        $blob = New-Object IO.MemoryStream
+        $blob = [IO.MemoryStream]::new()
         try {
             $stream.CopyTo($blob)
             $bytes = [Security.Cryptography.ProtectedData]::Unprotect($blob.ToArray(), $null, [Security.Cryptography.DataProtectionScope]::CurrentUser)

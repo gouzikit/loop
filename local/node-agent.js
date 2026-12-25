@@ -28,7 +28,8 @@ const { createEventQueue } = require('./node-events.js');
 const { setTimeout: sleep } = require('timers/promises');
 const projectMap = require('./project-map.js');
 const MAP_EVERY = 10 * 60e3; // 大文件夹的项目地图十分钟增量刷新一次（没变的子项目沿用缓存）
-const nextDelay = delay => Math.min(30000, delay * 2);
+// 连不上只是对本机端口试一下，勤一点不费事，回环一打开执行机就能跟上；连上了却被拒的要重新检测工具，隔久些。
+const nextDelay = (delay, refused = true) => Math.min(refused ? 30000 : 5000, delay * 2);
 function alive(pid) {
   if (!Number.isSafeInteger(pid) || pid < 1) return false;
   try { process.kill(pid, 0); return true; }
@@ -624,8 +625,14 @@ function agent({ announce, dir, token, publicKey, post = transport(token), inspe
   }
   // 刚启动时先登记，安装和登录逐家现查，查完一家放行一家；模型清单和 Code 能力先用上次的，后台更新。
   // unverified 里的还没现查完，控制面先不派它们的单。
-  let verified = false, verifying = null, quick = null, warmFor = null, unverified = new Set(), checkRev = 0;
+  let verified = false, verifying = null, quick = null, warmFor = null, unverified = new Set(), checkRev = 0, lost = false;
   const recheckHello = () => { checkRev++; hello = false; };
+  // 断线重连、又不能先登记的（Linux 执行机、开了隔离的 Windows）：先用报到接口问一声，连不上就抛错等下次重试。
+  // 不问的话每次重试都要把带登录的命令行工具全叫起来一遍，控制面关一夜就叫一夜。旧控制面不认这个接口，也算连上了。
+  async function reachControl() {
+    try { await post('starting', { v: 1, node: cfg.name }); }
+    catch (e) { if (![400, 404].includes(e.status)) throw e; }
+  }
   async function canWarm() {
     if (!announce || verified || hostPlatform !== 'win32' || cfg.isolation !== 'off' || verifying && warmFor !== cfg) return false;
     return Object.values(state.checks || {}).some(c => c.installed) && await announce.supported;
@@ -990,7 +997,7 @@ function agent({ announce, dir, token, publicKey, post = transport(token), inspe
     state.lastSeen = Date.now();
     if (state.online) return;
     const used = ((performance.now() - offlineAt) / 1000).toFixed(1);
-    state.online = true; log(announce ? `已连上控制面，用了 ${used} 秒${laps.length ? '：' + laps.join('，') : ''}` : '已连上控制面');
+    state.online = true; lost = false; log(announce ? `已连上控制面，用了 ${used} 秒${laps.length ? '：' + laps.join('，') : ''}` : '已连上控制面');
     laps = [];
   }
   async function pollOnce(refreshDemand = false) {
@@ -1077,7 +1084,7 @@ function agent({ announce, dir, token, publicKey, post = transport(token), inspe
       // 先登记再起检测：冷启动时光是把几个工具叫起来就可能要几十秒，不能挡着上线。没查完的都扣着不派。
       if (first) unverified = new Set(configFile.ids);
       else if (warming) await Promise.race([quick, sleep(1000)]);
-      else { await verifying; await checkExecutors(); lap('检测工具'); }
+      else { if (lost) await reachControl(); await verifying; await checkExecutors(); lap('检测工具'); }
       if (closing) return;
       await register(warming);
       if (first) {
@@ -1372,10 +1379,10 @@ function agent({ announce, dir, token, publicKey, post = transport(token), inspe
           if (state.online || delay === 1000) log('隧道断开，等待重连' + (e.status ? `（控制面回了 ${e.status}）` : e.code || e.message ? `（${e.code || e.message}）` : ''));
           if (gateway.status().state === 'running') await gwCall('POST', { offline: true }).catch(() => {});
           if (state.online) offlineAt = performance.now();
-          state.online = false; save(); hello = false; checked = null;
+          state.online = false; save(); hello = false; checked = null; lost = true;
           // 重连和启动一样：先登记，再在后台重新核对工具
           verified = false;
-          await sleep(delay, undefined, { signal: abort.signal }).catch(() => {}); delay = nextDelay(delay);
+          await sleep(delay, undefined, { signal: abort.signal }).catch(() => {}); delay = nextDelay(delay, Boolean(e.status));
         }
       }
     } finally {
@@ -1387,7 +1394,19 @@ function agent({ announce, dir, token, publicKey, post = transport(token), inspe
   }
   return { step, loop, flush, stop, running, codeSessions };
 }
+// 窗口服务在控制面还没起来时就先叫起本进程待命（node-console.js 的 prepare）：代码已加载，这里只把 PowerShell 备好，
+// 等放行再读设置、占锁、连控制面。没放行就断开了，说明窗口已退出，直接结束。
+function released() {
+  if (process.env.VPSC_NODE_HOLD !== '1' || !process.send) return true;
+  delete process.env.VPSC_NODE_HOLD;
+  require('../remote/platform/ps-host.js').warm();
+  return new Promise(resolve => {
+    process.once('message', m => resolve(m?.go === true)); process.once('disconnect', () => resolve(false));
+    if (process.connected) process.send({ waiting: true }, () => { /* 窗口刚退出：上面的 disconnect 会收尾 */ }); else resolve(false);
+  });
+}
 async function main(dir, port) {
+  if (!await released()) return;
   const release = lock(dir); if (!release) return;
   let announce;
   try {

@@ -144,7 +144,7 @@ function hardenSlots(executor, slots) {
 function controller(dir, getPort, signedPost, direct, { schedule = platform.windows && platform.scheduleLogon, ssh = require('../remote/platform/worker-ssh.js'), transfer = ssh.transfer, wait = require('timers/promises').setTimeout, opencodeTool = {} } = {}) {
   const file = path.join(dir, 'node.json'), secret = path.join(dir, 'node.token');
   const runner = (!direct || direct.loop) && process.platform === 'win32' && require('./win-box/maintenance.js').maintenance(dir, () => settings.read(dir));
-  let child, spawnedAt = 0, updating = false;
+  let child = null, held = null, spawnedAt = 0, updating = false;
   // 本机登记只在窗口服务启动时走文件系统，不向 HTTP 交付节点令牌。
   function bootstrap(caller, signer) {
     if (!direct || require('./caller-auth.js').readToken(direct.callerDir) !== caller) throw Error('需要本机调用令牌');
@@ -174,19 +174,32 @@ function controller(dir, getPort, signedPost, direct, { schedule = platform.wind
     if (!fs.existsSync(file)) settings.save(dir, { ...settings.defaults(), name, enabled: true });
   }
   function stop() {
+    if (held?.connected) held.disconnect();
     const pid = child?.pid;
     if (!pid) return;
     platform.killTree(pid);
     // 强制结束的节点来不及自己删锁。留着的话，这个 pid 以后分给别的程序，节点就起不来。
     try { if (pidOf(dir) === pid) fs.rmSync(path.join(dir, 'node.lock'), { force: true }); } catch { /* 下次启动按创建时间识别 */ }
   }
+  function launch(hold) {
+    const p = spawn(process.execPath, [path.join(__dirname, 'node-agent.js'), dir, String(getPort())],
+      { detached: true, windowsHide: true, stdio: direct ? ['ignore', 'ignore', 'ignore', 'ipc'] : 'ignore', env: { ...settings.cleanEnv(), ...(direct?.loop && { VPSC_EDITION: 'loop' }), ...(hold && { VPSC_NODE_HOLD: '1' }) } });
+    const gone = () => { if (child === p) child = null; if (held === p) held = null; };
+    p.once('exit', gone); p.once('error', gone); p.unref();
+    return p;
+  }
+  // 控制面启动要几秒，执行机加载代码、起 PowerShell 也要几秒：同时做。待命的进程不读设置、不占锁、不连控制面，
+  // 等 ensure 放行才开始干活；放行前窗口退出，它跟着断开退出。只是抢时间，出任何问题都由 ensure 照旧现起。
+  function prepare() {
+    try { if (direct && !held && !child && fs.existsSync(secret) && settings.read(dir).enabled) held = launch(true); } catch { /* 设置读不了：ensure 会报 */ }
+  }
   function ensure() {
-    if (!fs.existsSync(secret) || child || !settings.read(dir).enabled || holder(dir)) return;
-    child = spawn(process.execPath, [path.join(__dirname, 'node-agent.js'), dir, String(getPort())],
-      { detached: true, windowsHide: true, stdio: direct ? ['ignore', 'ignore', 'ignore', 'ipc'] : 'ignore', env: { ...settings.cleanEnv(), ...(direct?.loop && { VPSC_EDITION: 'loop' }) } });
+    if (child) return;
+    const early = held; held = null;
+    if (!fs.existsSync(secret) || !settings.read(dir).enabled || holder(dir)) { if (early?.connected) early.disconnect(); return; }
+    if (early?.connected) { child = early; early.send({ go: true }, e => { if (e) early.kill(); }); }
+    else child = launch(false);
     spawnedAt = Date.now();
-    child.once('exit', () => { child = null; });
-    child.once('error', () => { child = null; }); child.unref();
   }
   function status() {
     const config = settings.read(dir), st = readJson(path.join(dir, 'node-status.json'), {});
@@ -609,6 +622,6 @@ function controller(dir, getPort, signedPost, direct, { schedule = platform.wind
     }, direct?.loop);
     ensure();
   }
-  return { status, action, ensure, stop, bootstrap };
+  return { status, action, prepare, ensure, stop, bootstrap };
 }
 module.exports = { controller, gatewayState, pickDir, pickTitle, installClaude };

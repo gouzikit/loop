@@ -38,8 +38,9 @@ p.stdout.on('data', (d) => {
     if (!line.startsWith('@@PSHOST ') || line === '@@PSHOST ready') continue;
     const id = waiting.shift();
     let r;
-    try { r = JSON.parse(Buffer.from(line.slice(9), 'base64').toString('utf8')); } catch { return die(); }
-    port.postMessage({ id, code: r.code, out: String(r.out ?? ''), err: String(r.err ?? '') }); signal();
+    r = line.slice(9).split(' ').map((x) => Buffer.from(x.slice(1), 'base64').toString('utf8'));
+    if (r.length !== 3 || !/^-?[0-9]+$/.test(r[0])) return die();
+    port.postMessage({ id, code: Number(r[0]), out: r[1], err: r[2] }); signal();
   }
 });
 port.on('message', (m) => { if (dead) return; waiting.push(m.id); p.stdin.write(m.line + '\\n'); });
@@ -70,7 +71,7 @@ function ask(h, script, args, input) {
   const { receiveMessageOnPort } = require('worker_threads');
   const id = ++seq;
   Atomics.store(h.flag, 0, 0);
-  h.port.postMessage({ id, line: Buffer.from(JSON.stringify({ script, args, input: input == null ? '' : String(input) })).toString('base64') });
+  h.port.postMessage({ id, line: [script, input == null ? '' : input, ...args].map(x => '=' + Buffer.from(String(x)).toString('base64')).join(' ') });
   const until = Date.now() + WAIT_MS;
   for (;;) {
     const m = receiveMessageOnPort(h.port);
@@ -116,4 +117,7 @@ function tryNow(script, args = [], input) {
   return r.code === 0 ? r.out : null;
 }
 
-module.exports = { run, tryRun, stop, PS_EXE };
+// 只把常驻进程叫起来，不等它、也不跑任何脚本：给还在等别人的进程抢时间用。
+const warm = () => { start(); };
+
+module.exports = { run, tryRun, warm, stop, PS_EXE };
