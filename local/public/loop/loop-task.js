@@ -2026,6 +2026,8 @@
     ++obSeq; T.obAt = 0; T.obNode = undefined; T.masters = null;
     if (T.mode === 'new') { T.agyMdl = null; syncProjects(true); paintNewIntro(); }
   });
+  // 节点报的模型变了（flow.js flWatchModels）：反重力主控的清单下次用到时重读
+  window.addEventListener('lp:models', () => { T.agyMdl = null; paintPicks(); });
   function quotaFor() {
     const v = ($id('lp-c-exec') || {}).value || '', tool = v.split(':')[0];
     if (!QTOOLS.includes(tool) || v.includes(':') || who() === 'chat' || !(S.features && S.features.quotaProbe)) return null;

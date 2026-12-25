@@ -2616,10 +2616,15 @@
     if (!CM.caps && ready()) loadCaps();
     renderMenu(true);
     if ((v === 'env' || v === 'acct') && !inPhone()) refreshEnvs();
-    // Claude 的 CLI 不报模型清单（/flow/models 给空）：用和主控对话同一份 FC_MODELS，强度按 claude --effort 支持的几档
-    if (v === 'model') CM.models.claude = UX.claudeModels(typeof FC_MODELS === 'object' ? FC_MODELS : []);
-    if (v === 'model') for (const x of EXECS) if (!CM.models[x.id] || CM.models[x.id] === 'failed') loadModels(x.id);
+    if (v === 'model') readModels();
   }
+  function readModels() {
+    // Claude 的 CLI 不报模型清单（/flow/models 给空）：用和主控对话同一份 FC_MODELS，强度按 claude --effort 支持的几档
+    CM.models.claude = UX.claudeModels(typeof FC_MODELS === 'object' ? FC_MODELS : []);
+    for (const x of EXECS) if (!CM.models[x.id] || CM.models[x.id] === 'failed') loadModels(x.id);
+  }
+  // 节点报的模型变了（flow.js flWatchModels）：丢掉读过的；菜单正开着就当场重读
+  window.addEventListener('lp:models', () => { CM.models = {}; if (CM.menu === 'model') readModels(); });
   async function loadModels(id) {
     const models = CM.models;
     if (!id || typeof modelList !== 'function' || models[id] === 'loading') return;

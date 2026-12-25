@@ -5372,6 +5372,18 @@ test('执行机的模型清单按那台机器取，不拿本机的顶', async ()
   assert.deepEqual(asked, [['codex', 'exec-la'], ['codex', '']]);
 });
 
+test('节点报的模型变了：读过的清单丢掉，菜单开着就当场重读', async () => {
+  let list = [{ id: 'old' }];
+  const h = code(() => {}, { modelList: async () => list });
+  h.CM.env = 'local'; await h.loadModels('codex');
+  assert.equal(h.CM.models.codex[0].id, 'old');
+  list = [{ id: 'new' }];
+  h.events['lp:models'].forEach((fn) => fn()); await pause();
+  assert.equal(h.CM.models.codex, undefined, '菜单没开就等下次打开');
+  h.CM.menu = 'model'; h.events['lp:models'].forEach((fn) => fn()); await pause();
+  assert.equal(h.CM.models.codex[0].id, 'new'); h.CM.menu = '';
+});
+
 test('改到一半的消息按会话和消息记着：重画、切走再回来都写回，点取消才清', () => {
   const h = code(); editable(h); h.CM.editN = 1;
   const ta = h.add('cm-edit', { value: '原话' });

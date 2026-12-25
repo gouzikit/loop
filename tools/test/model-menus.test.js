@@ -101,6 +101,34 @@ test('派单页：Claude 也列 FC_MODELS 里的模型（不带思考强度）�
   assert.deepEqual(plain(w.run('FL.mdl')).map(m => m.id), ['gpt-6.3-astra']);
 });
 
+test('节点后来补报了新模型：派单表单当场重读并通知主控和 Code 页，没变就不动', async () => {
+  const w = flowFixture();
+  w.run('var events = []; var window = { dispatchEvent: e => events.push(e.type) }; var Event = class { constructor(type) { this.type = type; } };');
+  w.run('var kept = {}; store.get = (k, d) => kept[k] ?? d; store.set = (k, v) => { kept[k] = v; };');
+  const report = (models) => w.run(`FL.nodes = [{ name: 'local-pc', online: true, projects: [{ id: 'demo' }], executors: [{ id: 'codex', models: ${JSON.stringify(models)}, modelCaps: {} }] }]; flWatchModels(FL.nodes);`);
+  w.$('#fl-target').value = 'local-pc/demo';
+  report(['gpt-6.2-sol']); await w.run("flModels('codex')");
+  report(['gpt-6.2-sol']);
+  assert.equal(w.run('FL.mdlFor'), 'codex'); assert.deepEqual(plain(w.run('events')), [], '第一次读到和没变化都不算');
+  w.$('#fl-model').value = 'gpt-6.2-sol';
+  report(['gpt-6.3-astra', 'gpt-6.2-sol']);
+  assert.equal(w.run('FL.mdlFor'), '', 'renderFlowExec 看到空的会重读'); assert.deepEqual(plain(w.run('events')), ['lp:models']);
+  await w.run("flModels('codex')");
+  assert.deepEqual(plain(w.run('FL.mdl')).map(m => m.id), ['gpt-6.3-astra', 'gpt-6.2-sol']);
+  assert.equal(w.$('#fl-model').value, 'gpt-6.2-sol', '挑好还没派的留着');
+});
+
+test('模型清单：收到清单有变的通知就丢掉缓存', async () => {
+  const src = page('app.js'), on = {}, answers = [['a'], ['a', 'b']];
+  const start = src.indexOf('const MODELS = {};'), end = src.indexOf('// 下拉框里模型说明', start);
+  const context = vm.createContext({ window: { addEventListener: (ev, fn) => { on[ev] = fn; } }, vps: async () => ({ list: answers.shift().map(id => ({ id })) }) });
+  vm.runInContext(src.slice(start, end), context);
+  const ids = async () => plain(await vm.runInContext("modelList('agy')", context)).map(m => m.id);
+  assert.deepEqual(await ids(), ['a']); assert.deepEqual(await ids(), ['a']);
+  on['lp:models']();
+  assert.deepEqual(await ids(), ['a', 'b']);
+});
+
 test('/model 短名指最新一版，旧版写全；提示里给的写法都能换到对应模型', async () => {
   const w = flowFixture();
   w.run('var picked = [], notes = []; fcSetModel = async v => { picked.push(v); }; fcNote = t => { notes.push(t); };');

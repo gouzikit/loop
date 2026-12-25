@@ -811,7 +811,7 @@ function openClaude(slot, dir) { return openAgent('claude', { slot, dir }); }
 // 模型列表（VPS 上各家 CLI 自己给的；缓存 10 分钟）→ 对话框里的「模型」「推理强度」两个下拉框
 const MODELS = {};
 let modelGeneration = 0;
-window.addEventListener('lp:acct', () => {
+for (const ev of ['lp:acct', 'lp:models']) window.addEventListener(ev, () => {
   modelGeneration++;
   for (const k of Object.keys(MODELS)) delete MODELS[k];
 });

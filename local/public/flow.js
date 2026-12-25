@@ -66,7 +66,7 @@ async function loadFlow(background = false) {
       nodes = (await vps('/flow/nodes', { timeout: 15000 })).list;
       if (!Array.isArray(nodes)) throw Error('电脑列表不完整，请重新读取。');
       if (seq !== FL.loadSeq) return;
-      FL.nodes = nodes; FL.nodesError = ''; fcSyncModels(nodes);
+      FL.nodes = nodes; FL.nodesError = ''; fcSyncModels(nodes); flWatchModels(nodes);
     } catch (e) {
       if (seq !== FL.loadSeq) return;
       FL.nodesError = friendlyErr(e); $('#fl-nodes').textContent = FL.nodesError;
@@ -522,6 +522,17 @@ function flFallbackModels(x, list) {
     const desc = (String(name).match(/（(.*)）/) || [])[1] || '';
     return { id, name: String(name).replace(/（.*$/, ''), desc, ...(desc && { note: desc }), ...(!Object.values(FC_ALIAS).includes(id) && { old: true }), efforts: [] };
   });
+}
+// 节点先报上次记住的清单，后台读到新的再补报：清单一变，派单表单、主控和 Code 页一起重读（12-25；之前派单表单只在换执行者时读）
+function flWatchModels(nodes) {
+  const now = JSON.stringify(nodes.map((n) => [n.name, (n.executors || []).map((e) => [e.id, e.models, e.modelCaps, e.builtin])]));
+  const changed = FL.modelsSeen !== undefined && FL.modelsSeen !== now;
+  FL.modelsSeen = now;
+  if (!changed) return;
+  // 表单里挑了还没派的先记住，重读后照旧选着；紧接着的 renderFlowExec 会重读
+  if (FL.mdlFor && $('#fl-model').value) store.set('flMdl.' + FL.mdlFor, [$('#fl-model').value, $('#fl-effort').value]);
+  FL.mdlFor = '';
+  window.dispatchEvent(new Event('lp:models'));
 }
 async function flModels(v) {
   const x = flExecOf(v), prov = flProvOf(v);
