@@ -58,7 +58,7 @@ function press(h, node) {
 }
 
 const changed = () => ({ config: { enabled: true, projects: [], concurrency: 2, preventIdleSleep: false }, platform: 'win32', running: [], maxRun: 4 });
-function setup({ node = changed(), status = { patrolEnabled: true, mcpApprove: true, cooling: [] }, store = {}, vps, nodeApi, phone } = {}) {
+function setup({ node = changed(), status = { patrolEnabled: true, mcpApprove: true, cooling: [], autoOpt: { scope: false } }, store = {}, vps, nodeApi, phone } = {}) {
   const calls = [], saves = [];
   let st = node;
   const replies = {
@@ -108,6 +108,7 @@ test('默认值表和服务端、本机存储的默认逐项一致', () => {
   const flow = repo('remote/flow.js');
   has(flow, /edition === 'loop' \? cfg\.patrolEnabled === true/); assert.equal(D('patrol'), false);
   has(flow, /let cfg = \{ localExec[^\n]*mcpApprove: false \};/); assert.equal(D('mcp-approve'), false);
+  has(flow, /const scopeOn = \(\) => cfg\.autoOpt\?\.scope !== false;/); assert.equal(D('scope'), true);
   has(flow, /const pickOn = tool => cfg\.acctPick\?\.\[tool\] !== false;/);
   for (const t of ['codex', 'claude', 'agy']) assert.equal(D('pick-' + t), true);
   has(flow, /textModel: cfg\.textModel === 'off' \? 'off' : 'auto'/); assert.equal(D('textmodel'), 'auto');
@@ -122,11 +123,11 @@ test('默认值表和服务端、本机存储的默认逐项一致', () => {
   assert.equal(h.ctx.LPUX.sendMode(null), D('sendkey'));
   // 敏感项和没有固定默认的项不在表里
   assert.deepEqual(Object.keys(h.RESET).sort(), ['awake', 'conc', 'mcp-approve', 'ntf-done', 'ntf-pop', 'ntf-sound', 'ntf-wait', 'patrol', 'phone-direct', 'phone-push',
-    'pick-agy', 'pick-claude', 'pick-codex', 'sendkey', 'textmodel', 'theme']);
+    'pick-agy', 'pick-claude', 'pick-codex', 'scope', 'sendkey', 'textmodel', 'theme']);
 });
 
 test('全是默认值时一个圆点都没有，也不多套一层；改过的项各亮一个，敏感项不亮；手机上不亮', async () => {
-  const fresh = setup({ node: { config: { enabled: true, projects: [], concurrency: 0 }, platform: 'win32', running: [], maxRun: 4 }, status: { patrolEnabled: false, mcpApprove: false, cooling: [] } });
+  const fresh = setup({ node: { config: { enabled: true, projects: [], concurrency: 0 }, platform: 'win32', running: [], maxRun: 4 }, status: { patrolEnabled: false, mcpApprove: false, cooling: [], autoOpt: { scope: true } } });
   fresh.replies['/flow/acct-pick'] = { codex: { on: true }, claude: { on: true }, agy: { on: true } };
   fresh.replies['/flow/relay?live=1'] = { ...fresh.replies['/flow/relay?live=1'], pushOn: true, directOn: false };
   fresh.ctx.GW.run.textModel = 'auto';
@@ -139,7 +140,7 @@ test('全是默认值时一个圆点都没有，也不多套一层；改过的�
   const h = setup({ store: { 'lp.sendKey': 'ctrl', 'vpsc-auto-dark': '0', 'vpsc-theme': 'dark', 'lp.notify.sound': '1' } });
   await h.settings(); await tick();
   const keys = h.el.dots().map(d => d.dataset.k).sort();
-  assert.deepEqual(keys, ['awake', 'conc', 'mcp-approve', 'ntf-sound', 'patrol', 'phone-direct', 'phone-push', 'pick-codex', 'sendkey', 'textmodel', 'theme']);
+  assert.deepEqual(keys, ['awake', 'conc', 'mcp-approve', 'ntf-sound', 'patrol', 'phone-direct', 'phone-push', 'pick-codex', 'scope', 'sendkey', 'textmodel', 'theme']);
   const html = h.el.innerHTML;
   // 圆点放在 label 外面，紧挨着标题；读屏能读出是哪一项、默认是什么
   assert.match(html, /<div class="lps-dotw"><label class="lps-lab" for="lps-conc">同时最多跑几单<\/label><button type="button" class="lps-dot" data-lps="reset" data-k="conc" title="恢复默认（自动）" aria-label="同时最多跑几单：改过默认值，点了恢复默认（自动）"><span>恢复默认<\/span><\/button><\/div>/);

@@ -222,6 +222,8 @@ const procCpu = require('./proc-cpu.js');
   const red = require('./redlines.js');
   const limits = require('./flow-limits.js'); // 单张写单的行数预算、禁改路径、停手提问（纯函数，有测试）
   // 不能合入的原因，空串 = 没有硬挡。项目红线和本单禁改路径都从这里过
+  const scopeMod = require('./flow-scope.js'); // 自动估改动范围：只提醒，不硬拦（纯函数，有测试）
+  const scopeOn = () => cfg.autoOpt?.scope !== false;
   const hardBlock = j => red.hardBlock(j) ? '红线硬挡：改仓库的 .vpsc/redlines.json 才能放行' : limits.blockReason(j);
   const verifyMod = require('./flow-verify.js'); // 验收命令推荐 + 「验收命令本身跑不起来」识别
   const { repoKey, normRepo } = require('./flow-repo.js');
@@ -792,12 +794,12 @@ const procCpu = require('./proc-cpu.js');
   // N1 ④ 没找到测试只做了基础检查的普通单：电脑上照样列这一条，手机不因为它拦（sudo / 防火墙 / 密钥等照旧回电脑）
   const NO_CHECK = '未自动检查：项目里没找到测试，改完只查了有没有留下冲突标记';
   const CONFLICT_LEFT = '改动里留着冲突标记（<<<<<<< / >>>>>>>），多半是没改完';
-  const phoneBlockOf = j => j.status === 'conflict' ? ['有冲突'] : risks(j).filter(r => r !== requestedReview && r !== NO_CHECK)
+  const phoneBlockOf = j => j.status === 'conflict' ? ['有冲突'] : risks(j).filter(r => r !== requestedReview && r !== NO_CHECK && !scopeMod.isLinesRisk(r))
     .concat(j.status === 'awaiting' && !pipe.readyToApprove(j, false) ? ['流程还没走到批准这一步'] : []);
   function assess(j) {
     const why = [];
     if (j.usedRound) why.push(`用的是第 ${j.usedRound} 轮的改动（之后 ${j.round - j.usedRound} 轮已撤掉）`);
-    why.push(...limits.risks(j), ...red.risk(j), ...verifyMod.examRisks(j.verifyResult, j.files, j.redResults));
+    why.push(...limits.risks(j), ...(scopeOn() ? scopeMod.risks(j) : []), ...red.risk(j), ...verifyMod.examRisks(j.verifyResult, j.files, j.redResults));
     if (j.needsApproval) why.push(requestedReview);
     if (!j.sha256) why.push(noFingerprint);
     if (j.patchSize > PATCH_MAX) why.push(TOO_LONG);
@@ -2807,6 +2809,7 @@ const procCpu = require('./proc-cpu.js');
           beatMod.beat('batch', false, e.message);
           continue;
         }
+        n.scope = scopeMod.merge(n.scope, list.map(o => o.scope));
         // await create 期间可能有原单被 cancel 或标了 urgent：重读状态，只把仍处于待合批状态的原单标 batched，其余摘除或回滚合并单
         const stay = list.filter((o) => o.status === 'queued' && !o.cancelled && !o.urgent && o.batchUntil > 0);
         const dropped = list.filter((o) => !stay.includes(o));
@@ -3010,7 +3013,7 @@ const procCpu = require('./proc-cpu.js');
   }
   function makeSpec(j, notes = [], preview = false) {
     if (!preview && j.fixedTarget) verifyFixedTargetJob(j);
-    let prompt = taskPrompt(j) + RULES + red.reminders(j) + (j.mode === 'write' ? RULE_COMMIT + RULE_STUCK + limits.prompt(j) : '') + persistLine(j);
+    let prompt = taskPrompt(j) + RULES + red.reminders(j) + (j.mode === 'write' ? RULE_COMMIT + RULE_STUCK + limits.prompt(j) + scopeMod.prompt(j) : '') + persistLine(j);
     if (!j.exam && j.mode === 'write' && j.role !== 'review') {
       j.mech = { les: false, ctx: false };
       const cleanOnly = isRemote(j) && !sandboxed(nodes.describe(j.node));
@@ -3084,7 +3087,7 @@ const procCpu = require('./proc-cpu.js');
       ...(j.ticket && j.mention == null && nodeBoardTurns(target, j.executor) && { board: { ticket: j.ticket, ...(!j.carryRound && j.parent && { parent: j.parent }) } }),
       // 节点只接收返工提示，闭环记录始终由派单方写。
       ...(target?.redoPrompt && { retryPrompt: { rules: (j.verify && collectCause(j) ? '\n如果上面要求写「教训」，' + verifyMod.ROOT_CAUSE_ASK : '') + RULES,
-        remind: red.reminders(j) + limits.prompt(j), impact: impactPrompt(j) } }),
+        remind: red.reminders(j) + limits.prompt(j) + scopeMod.prompt(j), impact: impactPrompt(j) } }),
       verify: j.verify || '',
       ...(j.verifySource === 'auto' && { verifySource: 'auto' }),
       retries: isRemote(j) && nextCascadeLevel(j) ? 0 : (j.retries ?? cfg.retries),
@@ -4818,6 +4821,18 @@ const procCpu = require('./proc-cpu.js');
     if (!route) throw Error('目标节点没有可用的网关组');
     return route;
   }
+  // 估不出不影响派单：账本读不出就只剩轻活的粗数
+  async function scopeOf(j, selection, last) {
+    if (!scopeOn() || j.mode !== 'write' || j.role === 'review' || j.exam || j.recipe || j.acceptTests) return null;
+    const run = { ...j, ...selection }, repo = repoKey(j);
+    const from = last && repoKey(last) === repo ? last : jobs.find(x => x.id === j.carry);
+    const related = new Set([j.id, j.parent, j.carry, last?.id, j.autoReworkOf, ...(j.waitFor || [])].filter(Boolean));
+    const others = jobs.filter(o => !related.has(o.id) && !(j.pipe && o.pipe === j.pipe) && repoKey(o) === repo);
+    const est = scopeMod.estimate({ rows: await ledger.sizes(repo), cls: ledgerMod.jobClass(run), runLevel: selection.pick.level,
+      level: selection.cascade?.target || selection.pick.level, previousLines: limits.diffLines(from?.files) });
+    const busy = scopeMod.busy(others).filter(p => !nodes.containsSecret(p));
+    return est || busy.length ? { ...est, ...(busy.length && { busy }) } : null;
+  }
   async function selectJobModel(j, routing, catalog, target, previous, note) {
     if (j.recipe?.templateOnly) return { model: '', modelReq: '', effort: '', account: '', pick: { auto: false, why: '只跑视频模板' } };
     const remote = isRemote(j), { executor, model, effort, level, prompt, mode, cwd, role, long } = j;
@@ -4849,12 +4864,16 @@ const procCpu = require('./proc-cpu.js');
       selection.reworkHint = j.handedFrom ? privateRun(previous).redact(hint) : hint;
       if (cleanHintsOnly) selection.cleanReworkHint = true;
     }
+    const scope = await scopeOf(j, selection, previous || resend);
+    if (scope) selection.scope = scope;
     if (resend && (pk.stronger || LEVELS.includes(resend.pick?.level) && LEVELS.indexOf(level) > LEVELS.indexOf(resend.pick.level))) ledger.struggle(resend);
     return selection;
   }
   function logModel(j) {
     log(j, `模型：${j.model || '这家的默认'}${j.effort ? ' · ' + j.effort : ''}（${j.pick.auto ? '自动：' : ''}${j.pick.why}）`);
     if (isRemote(j) && j.pick?.noNodeModels) log(j, '节点没报模型列表，用默认模型');
+    const range = scopeOn() && j.mode === 'write' && !j.exam ? scopeMod.describe(j) : '';
+    if (range) log(j, range);
   }
   // §6 敏感目录：关不了社区插件的家在敏感目录进 awaiting-start 等窗口点「这次允许」；
   // 建单、上游做完放行、影响面确认通过三处共用，且不能顶掉 awaiting-impact，且只认任务上窗口签名写入的 allowCommunitySensitive。

@@ -64,8 +64,8 @@ const assignee = { type: 'object', properties: { kind: choice(['none', 'person',
   who: { type: 'string', maxLength: 80, description: '执行者 ID、人名或主控名。未指派可省略' } }, required: ['kind'], additionalProperties: false };
 const lock = { type: 'array', maxItems: 20, items: { type: 'string', minLength: 1 }, description: '锁定当前提交里的验收文件或目录，用仓库相对路径' };
 const limitFields = {
-  maxDiffLines: { type: 'integer', minimum: 1, maximum: 100000, description: '这一单增删合计最多多少行。超过就停下等用户在窗口核对，不自动合。小修建议 200，常规功能 500，不填不限' },
-  forbidPaths: { type: 'array', maxItems: 50, items: { type: 'string', minLength: 1 }, description: '这一单不许碰的文件或目录，用仓库相对路径，不支持通配符。碰到就不能合入，返工改回原样才放行' },
+  maxDiffLines: { type: 'integer', minimum: 1, maximum: 100000, description: '这一单增删合计最多多少行。超过就停下等用户在窗口核对，不自动合。一般不用填：不填时按这个项目同类单自动估，超出只提醒。确实要卡死上限才填' },
+  forbidPaths: { type: 'array', maxItems: 50, items: { type: 'string', minLength: 1 }, description: '这一单不许碰的文件或目录，用仓库相对路径，不支持通配符。碰到就不能合入，返工改回原样才放行。只填绝对不能动的；任务说明里写「不要改 某路径」会自动认出来，碰到时提醒用户核对' },
 };
 const boardFields = { title: { type: 'string', minLength: 1, maxLength: 200 }, cwd: { type: 'string', minLength: 1, maxLength: 4096 },
   description: { type: 'string', maxLength: 20000 }, acceptance: { type: 'string', maxLength: 20000, description: '给人和执行者看的文字验收' },

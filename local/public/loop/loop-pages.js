@@ -892,6 +892,7 @@
         ${c.concurrency ? `<label class="lps-field"><span>按空闲内存 / CPU 少接单（选「自动」时一直开着；按量 API 各家都满时先不领这类单这一条一直开着）</span><input type="checkbox" data-lps-change="res"${c.autoResources === true ? ' checked' : ''}></label>` : ''}
         ${st.platform === 'win32' ? awakeRow(c, st) : ''}
         ${withDot('patrol', `<label class="lps-field"><span>北京时间 2–7 点空闲时巡检项目</span><input type="checkbox" data-lps-change="patrol"${P.patrol ? ' checked' : ''}${typeof P.patrol === 'boolean' ? '' : ' disabled'}></label>`)}
+        ${withDot('scope', `<label class="lps-field"><span>派单时估一下改动范围（按这个项目同类单估行数；超出预计、动了你写明不要改的文件，先给你看）</span><input type="checkbox" data-lps-change="scope"${P.scope ? ' checked' : ''}${typeof P.scope === 'boolean' ? '' : ' disabled'}></label>`)}
         ${withDot('mcp-approve', `<label class="lps-field"><span>让主控 Claude 代批低风险单（不经你看就合进文件夹；碰到风险表的仍要你在窗口批）</span><input type="checkbox" data-lps-change="mcp-approve"${P.mcpApprove ? ' checked' : ''}${typeof P.mcpApprove === 'boolean' ? '' : ' disabled'}></label>`)}
         <div class="lps-field lps-row">${c.enabled ? '' : '<button class="btn primary sm" data-lps="node-enable">让这台电脑干活</button>'}
           <button class="btn sm ghost" data-lps="node-more" title="执行者程序路径、验收命令、执行者隔离、远程执行节点">更多节点设置</button></div>
@@ -1003,6 +1004,10 @@
   // 手机上不出圆点：没有悬停，6px 的点一碰就恢复太容易误触。
   const NOTIFY_DEF = { done: true, wait: true, sound: false, pop: false };
   const flowCfg = body => vps('/flow/config', { method: 'POST', body });
+  const setScope = on => vps('/flow/auto-opt', { method: 'POST', body: { action: 'auto-opt', id: 'scope:' + (on ? 'on' : 'off') } }).then(r => {
+    if (r?.scope !== on) throw Error('没能确认已改好，请刷新后再试');
+    P.scope = on;
+  });
   const nodeReset = patch => saveNode(() => patch).then(ok => { if (!ok) throw Error(P.note || '没保存上'); });
   function relayReset(kind, on) {
     const busy = kind === 'push' ? 'pushBusy' : 'directBusy', field = kind === 'push' ? 'pushOn' : 'directOn';
@@ -1022,6 +1027,8 @@
       save: () => flowCfg({ patrol_enabled: false }).then(() => { P.patrol = false; }), ctl: '[data-lps-change="patrol"]' },
     'mcp-approve': { name: '让主控 Claude 代批低风险单', text: '关', def: false, now: () => P.mcpApprove,
       save: () => flowCfg({ mcp_approve: false }).then(() => { P.mcpApprove = false; }), ctl: '[data-lps-change="mcp-approve"]' },
+    scope: { name: '派单时估改动范围', text: '开', def: true, now: () => P.scope,
+      save: () => setScope(true), ctl: '[data-lps-change="scope"]' },
     textmodel: { name: '自动起标题和提交说明', text: '开', def: 'auto', now: () => (typeof GW === 'object' ? GW.run?.textModel : undefined),
       save: async () => { await flowCfg({ textModel: 'auto' }); GW.run = await vps('/flow/config'); }, ctl: '#lps-textmodel' },
     'phone-push': { name: '手机提醒', text: '开', def: true, now: () => P.relay?.pushOn, save: () => relayReset('push', true), ctl: '[data-lps-change="phone-push"]' },
@@ -1353,7 +1360,7 @@
     });
     display(api('/api/hello').catch(() => null), hello => { if (hello) P.ver = hello.version || ''; });
     display(vps('/flow/status').catch(() => null), fl => {
-      if (fl) { P.patrol = fl.patrolEnabled; P.mcpApprove = fl.mcpApprove; A.cool = new Map((fl.cooling || []).map(c => [c.key, c])); }
+      if (fl) { P.patrol = fl.patrolEnabled; P.mcpApprove = fl.mcpApprove; P.scope = fl.autoOpt?.scope; A.cool = new Map((fl.cooling || []).map(c => [c.key, c])); }
     });
     if (picking()) display(vps('/flow/acct-pick').catch(e => ({ failed: err(e) })), pk => { P.pick = pk; });
     if (typeof gwLoopLoad === 'function') display(gwLoopLoad(), () => {});
@@ -1543,6 +1550,12 @@
       vps('/flow/config', { method: 'POST', body: { patrol_enabled: patrol.checked } })
         .then(() => { P.patrol = patrol.checked; }).catch(x => { patrol.checked = !patrol.checked; toast(err(x), 'err'); })
         .finally(() => { patrol.disabled = false; setPaint(); });
+    }
+    const range = e.target.closest('#page-settings [data-lps-change="scope"]');
+    if (range) {
+      range.disabled = true;
+      setScope(range.checked).catch(x => { range.checked = !range.checked; toast(err(x), 'err'); })
+        .finally(() => { range.disabled = false; setPaint(); });
     }
     const mcpOk = e.target.closest('#page-settings [data-lps-change="mcp-approve"]');
     if (mcpOk) {

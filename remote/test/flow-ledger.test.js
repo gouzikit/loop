@@ -90,7 +90,7 @@ test('账本开关默认开，只接受绑定选项名和值的窗口签名，�
   const f = fixture(t), open = () => require('../flow.js')({ HOME: f.home, CONF_DIR: f.home }, { noTimers: true });
   const flow = open(), post = (p, b, src) => flow.handle('/flow/' + p, 'POST', null, () => b, src);
   const b = { action: 'auto-opt', id: 'ledger:off' }, sign = testWindow(f.home);
-  assert.deepEqual(ledger.optionState(flow.cfg()), { ledger: true, localLedger: true, router: true, rework: true, cascade: true, idleAuto: true, learn: true, rules: true });
+  assert.deepEqual(ledger.optionState(flow.cfg()), { ledger: true, localLedger: true, router: true, rework: true, cascade: true, idleAuto: true, learn: true, rules: true, scope: true });
   for (const src of ['client', 'console', 'mcp', 'feishu']) assert.equal((await post('auto-opt', b, src))[0], 403);
   const signed = sign(b);
   assert.equal((await post('window-action', { ...signed, id: 'localLedger:off' }, 'console'))[0], 403);
@@ -99,8 +99,8 @@ test('账本开关默认开，只接受绑定选项名和值的窗口签名，�
   assert.equal((await post('window-action', signed, 'client'))[0], 200);
   assert.equal((await post('window-action', signed, 'client'))[0], 403);
   assert.equal((await post('window-action', sign({ ...b, id: 'unknown:on' }), 'console'))[0], 400);
-  for (const k of ['router', 'rework', 'cascade', 'idleAuto', 'learn', 'rules']) assert.equal((await post('window-action', sign({ ...b, id: k + ':off' }), 'console'))[0], 200);
-  assert.deepEqual(ledger.optionState(open().cfg()), { ledger: false, localLedger: true, router: false, rework: false, cascade: false, idleAuto: false, learn: false, rules: false });
+  for (const k of ['router', 'rework', 'cascade', 'idleAuto', 'learn', 'rules', 'scope']) assert.equal((await post('window-action', sign({ ...b, id: k + ':off' }), 'console'))[0], 200);
+  assert.deepEqual(ledger.optionState(open().cfg()), { ledger: false, localLedger: true, router: false, rework: false, cascade: false, idleAuto: false, learn: false, rules: false, scope: false });
 });
 test('晨报按项汇总已接受改动和费用，开关关闭时不发摘要', async t => {
   const f = fixture(t), l = f.open();

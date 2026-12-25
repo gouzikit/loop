@@ -9,7 +9,7 @@ const { repoKey } = require('./flow-repo.js');
 const { bj, ymd } = require('./time.js');
 
 const DAY = 864e5;
-const OPTIONS = ['ledger', 'localLedger', 'router', 'rework', 'cascade', 'idleAuto', 'learn', 'rules']; // 后续项在实现及测试就绪时登记
+const OPTIONS = ['ledger', 'localLedger', 'router', 'rework', 'cascade', 'idleAuto', 'learn', 'rules', 'scope']; // 后续项在实现及测试就绪时登记
 const RESULT = { applying: 'pending', applied: 'accepted', done: 'completed', awaiting: 'pending', conflict: 'conflict', failed: 'failed', rejected: 'rejected', cancelled: 'abandoned', batched: 'batched' };
 const num = (n) => Number.isFinite(n) && n >= 0 ? n : null;
 const tokenFields = ['in', 'out', 'cached'];
@@ -87,6 +87,7 @@ function jobRow(j, account, cost, at) {
     ...(num(j.execMs) !== null && { execSecs: Math.max(0, Math.round(j.execMs / 1000)) }),
     lines: Array.isArray(j.files) && j.files.every(f => !f.bin && num(f.add) !== null && num(f.del) !== null)
       ? j.files.reduce((n, f) => n + f.add + f.del, 0) : null,
+    ...(num(j.scope?.lines) && !j.maxDiffLines ? { est: j.scope.lines } : {}),
     struggled: Boolean(j.struggled || j.verifyResult?.code || j.review?.verdict && j.review.verdict !== '通过'),
     ...(j.learnTrial ? { trial: j.learnTrial } : {}),
     result, parent: label(j.ledgerParent), tok: numbers(j.tok, tokenFields), cost: num(cost), quota: numbers(j.ledgerQuota, quotaFields),
@@ -375,7 +376,9 @@ module.exports = function ledger({ DIR, getCfg, price, beat, observe, now = Date
       for (const k of r.opt) launches.set(k, Math.min(launches.get(k) ?? Infinity, r.createdAt || r.endedAt));
       if (r.accepted && !(changes.get(r.accepted.root)?.accepted.at > r.accepted.at)) changes.set(r.accepted.root, r);
     }
-    return { autoOpt: optionState(getCfg()), damaged,
+    // 预估准不准：近 30 天带预估又合入的单里，有几单超出
+    const guessed = [...jobs.values()].filter(r => num(r.est) && num(r.lines) !== null && r.result === 'accepted' && r.endedAt >= t - 30 * DAY && r.endedAt <= t);
+    return { autoOpt: optionState(getCfg()), damaged, scope: { n: guessed.length, over: guessed.filter(r => r.lines > r.est).length },
       periods: [7, 30].map(days => {
         const recent = rows.filter(r => r.endedAt >= t - days * DAY && r.endedAt <= t);
         const groups = group(recent);
@@ -398,6 +401,16 @@ module.exports = function ledger({ DIR, getCfg, price, beat, observe, now = Date
     const rows = [...jobs.values(), ...chats];
     for (const r of rows) if (events.has(r.id)) r.struggled = true;
     return rows.sort((a, b) => a.endedAt - b.endedAt).slice(-50);
+  }
+  // 估改动行数用的样本：同一个仓库近 60 天已合入的写单，最近 300 单
+  async function sizes(repo, t = now()) {
+    if (!repo || getCfg().autoOpt?.ledger === false) return [];
+    const since = t - 60 * DAY, jobs = new Map();
+    const damaged = await readRows(t, since, r => {
+      if (r.kind === 'job' && r.id && r.repo === repo && r.mode === 'write' && r.endedAt >= since) jobs.set(r.id, r);
+    });
+    if (damaged) return [];
+    return [...jobs.values()].filter(r => r.result === 'accepted' && r.lines > 0).slice(-300).map(({ cls, level, lines }) => ({ cls, level, lines }));
   }
   async function members(t = now(), byRun) {
     const since = t - 30 * DAY, jobs = new Map();
@@ -448,6 +461,6 @@ module.exports = function ledger({ DIR, getCfg, price, beat, observe, now = Date
     });
     return { jobs, damaged };
   }
-  return { job, jobRecord, jobRows, chat, text, rework, struggle, strongerResend, hint, report, history, members };
+  return { job, jobRecord, jobRows, chat, text, rework, struggle, strongerResend, hint, report, history, sizes, members };
 };
 Object.assign(module.exports, { OPTIONS, optionState, entryOf, evaluate, label, summary, jobClass, jobRow, segmentFields });

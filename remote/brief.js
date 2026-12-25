@@ -105,12 +105,13 @@ module.exports = function brief({ CONF_DIR, HOME, ledger, rules, now: nowFn }) {
     const t = now();
     const savings = [];
     if (ledger) {
-      const { autoOpt, periods } = await ledger.report(t);
+      const { autoOpt, periods, scope } = await ledger.report(t);
       if (autoOpt.ledger) {
         const groups = periods[0].groups, total = groups.find(g => g.key === 'total');
         const line = g => `${g.accepted}/${g.decided} 单接受，${g.priced ? '$' + g.cost.toFixed(2) + '（已计价 ' + g.priced + ' 条）' : '费用未知'}`;
         const names = { router: '便宜模型判难度', cascade: '级联', rework: '常见坑提示', idleAuto: '闲时自动派', learn: '按结果自学升降档' };
         savings.push('省额度效果（近 7 天）：' + (total ? [line(total), ...groups.filter(g => g.key.startsWith('opt/') && g.key !== 'opt/none').map(g => (names[g.key.slice(4)] || g.key.slice(4)) + ' ' + line(g))].join('，') : '暂无记录'));
+        if (scope?.n) savings.push(`改动行数预估（近 30 天）：合入 ${scope.n} 单，${scope.over} 单超出预计`);
         if (periods[0].rework?.length) savings.push('近 7 天返工最多的 5 类活：' + periods[0].rework.map(g =>
           `${g.cls}（${g.n} 次），最常见：${g.reasons[0][0]}（${g.reasons[0][1]} 次）`).join('；'));
       }
