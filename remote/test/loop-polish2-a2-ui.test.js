@@ -114,14 +114,14 @@ test('默认值表和服务端、本机存储的默认逐项一致', () => {
   // 手机：提醒第一次默认开（没有文件就开），家里直连默认关
   has(repo('remote/phone-push.js'), /catch \(e\) \{ on = e\.code === 'ENOENT'; \}/); assert.equal(D('phone-push'), true);
   has(repo('local/phone-direct.js'), /let on = false,/); assert.equal(D('phone-direct'), false);
-  // 本机存储：通知三项照 loop-notify.js 的 PREF；深浅色第一次打开跟随系统；发送方式空值按 Enter
-  const pref = /const PREF = \{ done: \['lp\.notify\.done', '(\d)'\], wait: \['lp\.notify\.wait', '(\d)'\], sound: \['lp\.notify\.sound', '(\d)'\] \};/.exec(source('loop/loop-notify.js'));
+  // 本机存储：通知四项照 loop-notify.js 的 PREF；深浅色第一次打开跟随系统；发送方式空值按 Enter
+  const pref = /const PREF = \{ done: \['lp\.notify\.done', '(\d)'\], wait: \['lp\.notify\.wait', '(\d)'\], sound: \['lp\.notify\.sound', '(\d)'\], pop: \['lp\.notify\.pop', '(\d)'\] \};/.exec(source('loop/loop-notify.js'));
   assert.ok(pref, '通知默认值的写法变了，改这里和 loop-pages.js 的 NOTIFY_DEF');
-  assert.deepEqual([D('ntf-done'), D('ntf-wait'), D('ntf-sound')], pref.slice(1).map(x => x === '1'));
+  assert.deepEqual([D('ntf-done'), D('ntf-wait'), D('ntf-sound'), D('ntf-pop')], pref.slice(1).map(x => x === '1'));
   has(source('loop/loop-shell.js'), /if \(get\('vpsc-auto-dark'\) === null\) setTheme\(''\);/); assert.equal(D('theme'), '');
   assert.equal(h.ctx.LPUX.sendMode(null), D('sendkey'));
   // 敏感项和没有固定默认的项不在表里
-  assert.deepEqual(Object.keys(h.RESET).sort(), ['awake', 'conc', 'mcp-approve', 'ntf-done', 'ntf-sound', 'ntf-wait', 'patrol', 'phone-direct', 'phone-push',
+  assert.deepEqual(Object.keys(h.RESET).sort(), ['awake', 'conc', 'mcp-approve', 'ntf-done', 'ntf-pop', 'ntf-sound', 'ntf-wait', 'patrol', 'phone-direct', 'phone-push',
     'pick-agy', 'pick-claude', 'pick-codex', 'sendkey', 'textmodel', 'theme']);
 });
 

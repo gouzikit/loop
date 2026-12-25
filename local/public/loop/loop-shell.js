@@ -223,15 +223,19 @@
     const taken = new Set();
     // 需要你处理（第 6 批 O2）：/flow/summary 的 needs 放最上面；里面出现过的单不在下面分组里重复
     const needs = (typeof FW === 'object' && FW.s && FW.s.needs) || null;
+    const { cur: needCur, old: needOld } = window.LPUX ? LPUX.needSplit(needs, LPUX.needHid()) : { cur: needs || [], old: [] };
+    const urgentN = typeof ndUrgent === 'function' ? ndUrgent(needCur).length : needCur.length;
     let html = '';
-    if (needs && needs.length) {
-      const urgent = typeof ndUrgent === 'function' ? ndUrgent(needs).length : needs.length;
-      html += `<div class="lp-group lp-needs-h"><span>需要你处理</span>${urgent ? `<span class="lp-needs-n">${urgent}</span>` : ''}</div>` + needs.map((n) => {
-        const job = needJob(n, jobs); if (job) taken.add(job);
-        const [lab, dot] = needLabel(n);
-        return `<button class="lp-row lp-job lp-need" data-lp-need="${esc(n.kind)}" data-id="${esc(job || '')}"${n.kind === 'code-approve' ? ` data-code="${esc(n.id || '')}"` : ''} aria-current="${Boolean(job && window.LPT && LPT.mode === 'task' && LPT.job === job)}" title="${esc(lab + ' · ' + (n.title ?? '') + (n.why ? '\n' + n.why : ''))}">${mark(dot, dot !== 'off')}<span class="t">${esc(n.title || n.why || lab)}</span><span class="m">${esc(lab)}${n.node ? ' · ' + esc(n.node) : ''}${n.at && typeof flAgo === 'function' ? ' · ' + esc(flAgo(n.at)) : ''}</span></button>`;
-      }).join('');
-    }
+    if (needs) for (const n of needs) { const job = needJob(n, jobs); if (job) taken.add(job); } // 收起的也不掉回下面的分组
+    const needRows = (L) => L.map((n) => {
+      const job = needJob(n, jobs);
+      const [lab, dot] = needLabel(n);
+      return `<button class="lp-row lp-job lp-need" data-lp-need="${esc(n.kind)}" data-id="${esc(job || '')}"${n.kind === 'code-approve' ? ` data-code="${esc(n.id || '')}"` : ''} aria-current="${Boolean(job && window.LPT && LPT.mode === 'task' && LPT.job === job)}" title="${esc(lab + ' · ' + (n.title ?? '') + (n.why ? '\n' + n.why : ''))}">${mark(dot, dot !== 'off')}<span class="t">${esc(n.title || n.why || lab)}</span><span class="m">${esc(lab)}${n.node ? ' · ' + esc(n.node) : ''}${n.at && typeof flAgo === 'function' ? ' · ' + esc(flAgo(n.at)) : ''}</span></button>`;
+    }).join('');
+    if (needCur.length) html += `<div class="lp-group lp-needs-h"><span>需要你处理</span>${urgentN ? `<span class="lp-needs-n">${urgentN}</span>` : ''}</div>` + needRows(needCur);
+    // 放了三天以上的收成一行，不算进数字（12-24：旧单一直占着红色数字，新事反而看漏）
+    if (needOld.length) html += `<button type="button" class="lp-group lp-fold" data-lp="needs-old" aria-expanded="${Boolean(LP.needOld)}" title="放了三天以上还没处理的"><span>较早的 ${needOld.length} 件</span>${ICON.chev}</button>`
+      + (LP.needOld ? needRows(needOld) + '<button type="button" class="lp-fam-more" data-lp="needs-seen" title="只收起提醒，不批准也不拒绝；在全部派单记录里还能处理">全部知道了</button>' : '');
     const inNeeds = new Set(taken);
     // 置顶的单一组放在分组最上面；归档的不进任何分组（「全部」派单记录里还在）
     if (window.LPUX) {
@@ -270,9 +274,14 @@
     if (ended.length) html += `<div class="lp-group"><span>已结束</span><button data-lp-view="jobs" title="全部派单记录">全部 ${endedN}</button></div>` +
       ended.slice(0, ENDED_SHOWN).map((x) => x.html()).join('');
     // 窄窗口侧栏收起时：菜单按钮带琥珀小点，提示左栏里有事等你（UX-A #7）
-    const urgentN = needs && needs.length ? (typeof ndUrgent === 'function' ? ndUrgent(needs).length : needs.length) : 0;
     menuButton?.classList.toggle('lp-dotted', urgentN > 0);
     menuButton?.setAttribute('aria-label', urgentN ? `打开侧栏（${urgentN} 件事等你处理）` : '打开侧栏');
+    // Code 模式的左栏没有这份清单：数字挂在「Flow」切换按钮角上（程序窗口的在顶栏，浏览器和手机的在左栏）
+    const flowN = appMode() === 'code' ? urgentN : 0;
+    for (const b of document.querySelectorAll('[data-lp-mode="flow"], [data-tb-app="flow"]')) {
+      if (flowN) b.dataset.n = flowN > 99 ? '99+' : String(flowN); else delete b.dataset.n;
+      b.setAttribute('aria-label', b.title + (flowN ? `（${flowN} 件事等你处理）` : ''));
+    }
     // 窗口标题「(2) 回环」：等你处理 + 做完没看（单和 Code 会话；归档的、已在「需要你处理」里的不重复数）。程序窗口标题和任务栏跟着变
     const waitN = needs ? urgentN : jobs.filter((j) => stOf.get(j.id).rank === 0 && !(M[j.id] && M[j.id].arch)).length;
     const freshN = jobs.filter((j) => stOf.get(j.id).fresh && !inNeeds.has(j.id) && !(M[j.id] && M[j.id].arch)).length + (Number(window.lpCode?.freshN?.()) || 0);
@@ -400,6 +409,17 @@
     if (k === 'sched' && window.lpSched) return lpSched.open();
     return openView(NEED_GO[k] || 'jobs');
   }
+  // 提醒条上点「去看」（loop-notify.js）：一件就开那一件，几件就去待处理清单
+  window.lpGoNote = (evs) => {
+    const e = evs.length === 1 ? evs[0] : null;
+    if (e && (e.code || e.kind === 'code')) return window.lpCode && lpCode.openSess(e.id);
+    const job = e && ((FL.st && FL.st.jobs) || []).some((j) => j.id === e.id) ? e.id : '';
+    if (appMode() === 'code') { LPUX.appModeSet('flow'); document.documentElement.dataset.app = 'flow'; }
+    openNeed({ dataset: { id: job, lpNeed: e ? e.kind : '' } });
+    render();
+  };
+  // 自己点的，马上换（不等鼠标移开）
+  function redraw() { const h = LP.hover; LP.hover = false; render(); LP.hover = h; }
   window.lpNeedTest = { needJob, needLabel }; // 测试用
 
   // ---- 拖宽（C6）：左栏 200–420，改动区 320 ~ 白纸宽 − 420；键盘 ←→ 每次 16，双击还原 ----
@@ -504,6 +524,12 @@
     if (b.dataset.lpMode) { closeMenu(); return setApp(b.dataset.lpMode); }
     if (b.dataset.lp === 'recent') { put('lp.codeRecent', get('lp.codeRecent', '') === '0' ? '' : '0'); return render(); }
     if (b.dataset.lp === 'flow-more') { const next = !(typeof LP.flowMore === 'boolean' ? LP.flowMore : get('lp.flowMore', '') === '1'); LP.flowMore = next; put('lp.flowMore', next ? '1' : '0'); return render(); }
+    if (b.dataset.lp === 'needs-old') { LP.needOld = !LP.needOld; return redraw(); }
+    if (b.dataset.lp === 'needs-seen') {
+      const all = FW.s?.needs || [], L = LPUX.needSplit(all, LPUX.needHid()).old, undo = LPUX.needHide(L, all);
+      LP.needOld = false; redraw();
+      return toast(`已收起 ${L.length} 件，没有批准也没有拒绝`, 'ok', { label: '撤回', run: () => { undo(); LP.needOld = true; redraw(); } });
+    }
     closeMenu();
     if (b.dataset.lpCode) {
       const c = b.dataset.lpCode;

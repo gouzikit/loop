@@ -53,7 +53,7 @@ test('窗口在前台：只在页内轻提示，正开着看的那一单不提�
   s.data['/flow/status'].jobs = [{ id: 'j1', status: 'done', title: 'A' }, { id: 'j2', status: 'failed', title: 'B' }];
   await s.tick();
   assert.equal(s.posts.length, 0);
-  assert.deepEqual(s.h.notices, [['没做成：B', 'err']]);
+  assert.deepEqual(s.h.notices.map(x => x.slice(0, 2)), [['没做成：B', 'err']]);
 });
 
 test('开关：两项都关就不读；关掉一项只读需要的；刚打开的那一轮只当基线；手机页不管', async () => {
@@ -80,4 +80,15 @@ test('系统通知没弹出来（不是 Windows）：用户允许过就退回浏
   await s.tick();
   assert.equal(s.made.length, 1);
   assert.equal(s.made[0][0], '回环 · 等你确认');
+});
+
+test('前台的轻提示带「去看」，点了交给左栏那套打开方式', async () => {
+  const s = setup({ front: true }), went = [];
+  s.h.ctx.lpGoNote = evs => went.push(evs);
+  await s.tick();
+  s.data['/flow/summary'].needs = [{ kind: 'approve', id: 'j2', title: '加缓存' }];
+  await s.tick();
+  const [msg, , act] = s.h.notices.at(-1);
+  assert.match(msg, /加缓存/); assert.equal(act.label, '去看');
+  act.run(); assert.equal(went[0][0].id, 'j2');
 });

@@ -5,9 +5,12 @@
 (() => {
   const UX = window.LPUX;
   if (!UX || !UX.noteDiff) return;
-  const PREF = { done: ['lp.notify.done', '1'], wait: ['lp.notify.wait', '1'], sound: ['lp.notify.sound', '0'] };
+  const PREF = { done: ['lp.notify.done', '1'], wait: ['lp.notify.wait', '1'], sound: ['lp.notify.sound', '0'], pop: ['lp.notify.pop', '0'] }; // pop：自动弹出待处理小窗（flow.js 的 fwVisible）
   const pref = (k) => { try { return (localStorage.getItem(PREF[k][0]) ?? PREF[k][1]) === '1'; } catch { return PREF[k][1] === '1'; } };
-  const setPref = (k, on) => { try { localStorage.setItem(PREF[k][0], on ? '1' : '0'); } catch { /* 存不了就只管这一次 */ } };
+  const setPref = (k, on) => {
+    try { localStorage.setItem(PREF[k][0], on ? '1' : '0'); } catch { /* 存不了就只管这一次 */ }
+    if (k === 'pop' && typeof fwRender === 'function') fwRender(); // 开关当场生效
+  };
   const phone = () => Boolean(window.LoopPhone || document.documentElement.dataset.phone === '1');
   const EVERY = 8000;
   const N = { prev: null, timer: 0, audio: null };
@@ -67,7 +70,8 @@
     if (pref('sound')) chime();
     if (front) {
       const lines = t.body.split('\n');
-      toast(evs.length === 1 ? (evs[0].cat === 'wait' ? '等你确认 · ' : '') + lines[0] : `${evs.length} 件事：${lines.slice(0, 2).join('；')}${evs.length > 2 ? '…' : ''}`, evs.some((e) => e.bad) ? 'err' : 'ok');
+      toast(evs.length === 1 ? (evs[0].cat === 'wait' ? '等你确认 · ' : '') + lines[0] : `${evs.length} 件事：${lines.slice(0, 2).join('；')}${evs.length > 2 ? '…' : ''}`, evs.some((e) => e.bad) ? 'err' : 'ok',
+        window.lpGoNote ? { label: '去看', run: () => lpGoNote(evs) } : null);
     } else system(t);
   }
 

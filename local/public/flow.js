@@ -2081,7 +2081,7 @@ const FW_EX = [
   ['claude', 'Claude', '✳', '#d97757'], ['codex', 'Codex', '❂', '#10a37f'], ['cursor', 'Cursor', '◆', '#8b8b8b'],
   ['opencode', 'OpenCode', '▣', '#4f7cff'], ['grok', 'Grok', '⊘', '#9a9a9a'], ['agy', '反重力', 'Λ', '#7b61ff'],
 ];
-// show：手动打开（只在工作流页显示，默认关）；有任务在跑 / 等你批准时自动弹出（哪个页面都弹），点 × 收起到下一次有新动静
+// show：手动打开（只在工作流页显示，默认关）。自动弹出默认关，回环在设置 → 通知里打开后，有任务在跑 / 等你批准时哪个页面都弹，点 × 收起到下一次有新动静
 const FW = { s: null, open: store.get('fwOpen', false), show: store.get('fwShow', false), dismiss: '', quota: {}, qAt: 0, busy: false };
 function fwActiveKey() {
   const s = FW.s; if (!s) return '';
@@ -2089,16 +2089,17 @@ function fwActiveKey() {
   if (!s.live && !waits.length) return '';
   return (s.items || []).filter((j) => j.status !== 'awaiting').map((j) => j.id).concat(waits).sort().join(',') || 'live';
 }
+const fwAuto = () => Boolean(typeof window !== 'undefined' && window.lpNotify?.pref('pop'));
 function fwVisible() {
   if (!FW.s || S.page === 'desktop') return false;
   if (FW.show && S.page === 'flow') return true;
+  if (!fwAuto()) return false;
   const k = fwActiveKey();
   return Boolean(k) && k !== FW.dismiss;
 }
 function fwShowBtn() {
   const b = $('#fw-show-btn'); if (!b) return;
-  const auto = !FW.show && fwVisible();
-  b.textContent = FW.show ? '关闭悬浮窗' : auto ? '悬浮窗（自动弹出中）' : '打开悬浮窗';
+  b.textContent = FW.show ? '关闭悬浮窗' : '打开悬浮窗';
   b.classList.toggle('on', FW.show);
 }
 function fwState(id) {
@@ -2303,7 +2304,7 @@ function fwRender() {
   const tile = ([id, name, ic, col]) => { const [st, txt] = fwState(id); return `<span class="fw-tile ${st}" title="${esc(name)}：${esc(txt)}" style="--c:${col}">${ic}<i></i></span>`; };
   const nn = (s.needs || []).length, urgent = ndUrgent(s.needs).length;
   const quota = !S.features || S.features.accounts && S.features.quotaProbe;
-  const head = `<div class="fw-head" data-fw-drag><span class="fw-grip">···</span>${urgent ? `<button class="fw-need" data-act="fw-needs" title="需要你处理：等批准、失败、定时任务停了">需要你 ${urgent}</button>` : ''}${s.live || s.awaiting ? `<span class="fw-sum">${s.live ? `<b class="busy">${s.live}</b>` : ''}${s.awaiting ? `<b class="wait">${s.awaiting}</b>` : ''}</span>` : ''}<button class="fw-tg" data-act="fw-toggle" title="${FW.open ? '收起' : quota ? '展开：各家状态和额度' : '展开：执行者状态'}">${FW.open ? '⌃' : '⌄'}</button><button class="fw-tg" data-act="fw-close" title="关掉悬浮窗（有新任务在跑 / 等你批准时会再弹出${document.documentElement?.hasAttribute('data-loop') ? '' : '；工作流页顶上可以手动打开'}）">×</button></div>`;
+  const head = `<div class="fw-head" data-fw-drag><span class="fw-grip">···</span>${urgent ? `<button class="fw-need" data-act="fw-needs" title="需要你处理：等批准、失败、定时任务停了">需要你 ${urgent}</button>` : ''}${s.live || s.awaiting ? `<span class="fw-sum">${s.live ? `<b class="busy">${s.live}</b>` : ''}${s.awaiting ? `<b class="wait">${s.awaiting}</b>` : ''}</span>` : ''}<button class="fw-tg" data-act="fw-toggle" title="${FW.open ? '收起' : quota ? '展开：各家状态和额度' : '展开：执行者状态'}">${FW.open ? '⌃' : '⌄'}</button><button class="fw-tg" data-act="fw-close" title="关掉悬浮窗（${document.documentElement?.hasAttribute('data-loop') ? '有新任务在跑 / 等你批准时会再弹出，设置 → 通知里可以关掉' : '工作流页顶上可以再打开'}）">×</button></div>`;
   if (!FW.open) { el.innerHTML = head + `<div class="fw-grid">${FW_EX.map(tile).join('')}</div>`; return; }
   const rows = FW_EX.map((x) => { const [st, txt] = fwState(x[0]); return `<div class="fw-row">${tile(x)}<div class="fw-info"><div><b>${esc(x[1])}</b><span class="fw-st ${st}">${esc(txt)}</span></div>${fwQuotaHtml(x[0])}</div></div>`; }).join('');
   const jobs = (s.items || []).filter((j) => j.status !== 'awaiting').map((j) => `<div class="fw-job" data-act="fw-job" data-id="${j.id}"><span class="badge ${(FL_ST[j.status] || [])[1] || ''}">${(FL_ST[j.status] || [j.status])[0]}</span><span class="fw-jt">${esc(j.title)}</span>${j.progress && FL_LIVE.has(j.status) ? `<small class="muted">${esc(j.progress)}</small>` : ''}</div>`).join('');

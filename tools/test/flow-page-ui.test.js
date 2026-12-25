@@ -97,16 +97,32 @@ test('单子标题行和改动文件标签能用 Tab 停上去，回车 / 空格
   assert.equal(prevented, 2);
 });
 
-test('浮窗关闭按钮的提示：回环里没有「工作流页顶上」的打开按钮，就不提它', () => {
+test('浮窗关闭按钮的提示：回环里没有「工作流页顶上」的打开按钮，就说去设置里关', () => {
   for (const loop of [false, true]) {
     const w = page(async () => ({}));
     w.ctx.document.documentElement.hasAttribute = k => loop && k === 'data-loop';
     w.run('fwDrag = fwKeepIn = () => {}; FW.show = true; FW.open = false; FW.s = { needs: [], items: [], live: 0 };');
     w.ctx.fwRender();
     const title = /data-act="fw-close" title="([^"]*)"/.exec(w.$('#fw').innerHTML)[1];
-    assert.match(title, /会再弹出/);
+    assert.equal(/会再弹出.*设置 → 通知/.test(title), loop);
     assert.equal(/工作流页顶上/.test(title), !loop);
   }
+});
+
+test('待处理小窗默认不自己弹出；在设置里打开后有事才弹，点 × 收到下一件新事', () => {
+  const w = page(async () => ({}));
+  let on = false;
+  w.ctx.window = { lpNotify: { pref: k => k === 'pop' && on } };
+  w.run("fwDrag = fwKeepIn = () => {}; FW.s = { needs: [{ kind: 'approve', id: 'j1', title: '改动较大' }], items: [], live: 1 };");
+  for (const at of ['flow', 'code']) { w.ctx.S.page = at; w.ctx.fwRender(); assert.equal(w.$('#fw').hidden, true, at + ' 页不弹'); }
+  on = true;
+  w.ctx.fwRender(); assert.equal(w.$('#fw').hidden, false);
+  w.ctx.ACTS['fw-close'](); assert.equal(w.$('#fw').hidden, true);
+  w.run("FW.s.needs.push({ kind: 'approve', id: 'j2', title: '又一件' })");
+  w.ctx.fwRender(); assert.equal(w.$('#fw').hidden, false);
+  // 手动打开不受开关影响
+  on = false; w.ctx.S.page = 'flow'; w.ctx.fwRender(); assert.equal(w.$('#fw').hidden, true);
+  w.ctx.ACTS['fw-show'](); assert.equal(w.$('#fw').hidden, false);
 });
 
 test('浮窗「还有 N 条」落到派单记录（待处理所在），回环和「打开工作流」不改去向', () => {

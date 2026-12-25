@@ -635,6 +635,40 @@ test('左栏「做完了还没看」：绿点 + 加粗，点开即清；统一�
   FL.st.jobs = jobs.filter(j => ['old', 'ok1'].includes(j.id)); h.render();
   assert.equal(h.doc.title, '回环');
 });
+test('需要你处理：放了三天的收成一行，不算进数字；展开能全部收起、能撤回；再有动静重新出现', () => {
+  const day = 1440, jobs = [
+    { id: 'new1', title: '今天的', status: 'awaiting', executor: 'codex', createdAt: ago(60), endedAt: ago(30) },
+    { id: 'old1', title: '旧的一', status: 'awaiting', executor: 'claude', createdAt: ago(7 * day), endedAt: ago(7 * day) },
+    { id: 'old2', title: '旧的二', status: 'awaiting', executor: 'agy', createdAt: ago(8 * day), endedAt: ago(8 * day) },
+  ];
+  const h = sideList({ st: { jobs }, nodes: [] });
+  const needs = jobs.map(j => ({ kind: 'approve', id: j.id, title: j.title, at: j.endedAt }));
+  h.ctx.FW = { s: { needs } };
+  let label = ''; // 顶栏和左栏的 Flow 按钮走同一段
+  const flowBtn = { title: 'Flow', dataset: {}, setAttribute: (k, v) => { label = v; } };
+  h.doc.querySelectorAll = sel => (/data-lp-mode="flow".*data-tb-app="flow"/.test(sel) ? [flowBtn] : []);
+  h.render();
+  assert.match(h.tasks(), /<span class="lp-needs-n">1<\/span>/); assert.equal(h.doc.title, '(1) 回环');
+  assert.match(h.tasks(), /data-lp="needs-old" aria-expanded="false"[^>]*><span>较早的 2 件/);
+  assert.doesNotMatch(h.tasks(), /旧的一|旧的二/, '不画出来，也不掉回下面的分组');
+  assert.equal(flowBtn.dataset.n, undefined, 'Flow 模式左栏里已经有数字'); assert.equal(label, 'Flow');
+  h.doc.documentElement.dataset.app = 'code'; h.render();
+  assert.equal(flowBtn.dataset.n, '1'); assert.match(label, /1 件事等你处理/);
+  h.doc.documentElement.dataset.app = 'flow';
+
+  h.click('[data-lp]', { lp: 'needs-old' });
+  assert.match(h.tasks(), /旧的一[\s\S]*旧的二[\s\S]*全部知道了/);
+  h.click('[data-lp]', { lp: 'needs-seen' });
+  assert.doesNotMatch(h.tasks(), /较早的|旧的/); assert.match(h.tasks(), /今天的/);
+  const [msg, , act] = h.notices.at(-1);
+  assert.match(msg, /已收起 2 件，没有批准也没有拒绝/);
+  act.run(); assert.match(h.tasks(), /较早的 2 件/);
+  h.click('[data-lp]', { lp: 'needs-seen' });
+  needs[1].at = ago(4 * day); h.render();
+  assert.match(h.tasks(), /较早的 1 件/, '那件事又有动静，重新出现');
+  h.ctx.FW.s.needs = needs.slice(1); h.render();
+  assert.equal(h.doc.title, '回环', '只剩旧的，标题不带数字');
+});
 test('左栏父子行：主控对话派出的单收在父行下，超过 3 单收成「+N」可展开；只有 1 单的不成家；父行点开对话', () => {
   const kid = (id, status, min) => ({ id, title: '子单' + id, status, executor: 'codex', chat: 'c1', createdAt: ago(min), endedAt: status === 'done' ? ago(min - 1) : undefined, startedAt: ago(min) });
   const FL = { st: { jobs: [kid('k1', 'done', 50), kid('k2', 'done', 40), kid('k3', 'running', 30), kid('k4', 'done', 20), kid('k5', 'queued', 10),

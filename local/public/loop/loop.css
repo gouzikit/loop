@@ -1560,6 +1560,9 @@ html:not([data-app="code"]) .lp-code-only { display: none !important; }
 .lp-mode:hover { color: var(--text); }
 .lp-mode[aria-pressed="true"] { background: var(--card); color: var(--text); box-shadow: 0 1px 2px #0000001f; }
 .lp-mode svg { width: 14px; height: 14px; }
+/* Flow 按钮角上的待处理数字：叠着画、不占位，左栏顶上那排很挤 */
+:is(.lp-mode, .tb-app) { position: relative; }
+:is(.lp-mode, .tb-app)[data-n]::after { content: attr(data-n); position: absolute; top: -5px; right: -2px; min-width: 15px; padding: 0 3px; border-radius: 8px; background: var(--bad); color: var(--on-accent); font-size: var(--fs-kbd); line-height: 15px; text-align: center; font-variant-numeric: tabular-nums; pointer-events: none; }
 .lp-fold { width: 100%; border: 0; background: none; cursor: pointer; justify-content: flex-start; gap: 4px; font: inherit; font-size: var(--fs-small); }
 .lp-fold svg { width: 12px; height: 12px; transition: transform var(--dur-1) var(--ease-out); }
 .lp-fold[aria-expanded="false"] svg { transform: rotate(-90deg); }

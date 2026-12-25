@@ -914,7 +914,7 @@
         <div class="lps-panel"><div class="lp-seg" role="group" aria-label="发送方式">${[['enter', 'Enter 发送'], ['ctrl', 'Ctrl+Enter 发送']].map(([t, n]) => `<button data-lps="sendkey" data-t="${t}" aria-pressed="${(get('lp.sendKey', 'enter') === 'ctrl' ? 'ctrl' : 'enter') === t}">${n}</button>`).join('')}</div>
           <div class="lps-field lps-row"><button type="button" class="btn sm ghost" data-lps="keys">查看全部快捷键</button><span class="muted">也可以按 Ctrl+/</span></div></div></section>
       ${window.lpNotify && !window.LoopPhone ? `<section class="lps-sec" id="lps-notify"><div class="lps-l"><h2>通知</h2><p>窗口在前台时右下角轻轻提示一下；在后台时发系统通知。正开着看的那一单不提醒。</p></div>
-        <div class="lps-panel">${[['done', '单子做完了（含没做成、冲突）'], ['wait', '有事等你确认（批准、登录、选择等）'], ['sound', '提醒时响一声']].map(([k, n]) =>
+        <div class="lps-panel">${[['done', '单子做完了（含没做成、冲突）'], ['wait', '有事等你确认（批准、登录、选择等）'], ['sound', '提醒时响一声'], ['pop', '自动弹出待处理小窗']].map(([k, n]) =>
           withDot('ntf-' + k, `<label class="lps-field"><span>${n}</span><input type="checkbox" data-lps-change="ntf" data-k="${k}"${lpNotify.pref(k) ? ' checked' : ''}></label>`)).join('')}
           <div class="lps-field lps-row"><button type="button" class="btn sm ghost" data-lps="ntf-test">发一条试试</button></div></div></section>` : ''}
       ${window.LoopPhone ? '' : `<section class="lps-sec"><div class="lps-l"><h2>选模型建议</h2><p>用自家考题比一比模型。只有点同意才会改选模型表。</p></div>
@@ -1001,7 +1001,7 @@
   // 接口不给默认值，默认值照服务端写在这张表里（remote/test/loop-polish2-a2-ui.test.js 逐项核对和服务端、本机存储的默认一致）。
   // 只列有明确默认值的项。不列：密钥、账号、云端地址和代理出口这类敏感项；项目列表；「按空闲内存 / CPU 少接单」（默认随电脑有没有人看着而变）。
   // 手机上不出圆点：没有悬停，6px 的点一碰就恢复太容易误触。
-  const NOTIFY_DEF = { done: true, wait: true, sound: false };
+  const NOTIFY_DEF = { done: true, wait: true, sound: false, pop: false };
   const flowCfg = body => vps('/flow/config', { method: 'POST', body });
   const nodeReset = patch => saveNode(() => patch).then(ok => { if (!ok) throw Error(P.note || '没保存上'); });
   function relayReset(kind, on) {
@@ -1034,9 +1034,9 @@
   for (const [t, n] of PICK) RESET['pick-' + t] = { name: n + ' 按额度自动挑号', text: '按额度挑', def: true,
     now: () => (P.pick && !P.pick.failed ? P.pick[t]?.on : undefined), ctl: '#lps-pick-' + t,
     save: () => vps('/flow/acct-pick', { method: 'POST', body: { tool: t, on: true } }).then(r => { P.pick = r; dispatchEvent(new Event('lp:acct')); }) };
-  for (const [k, n] of [['done', '做完了提醒'], ['wait', '等你确认提醒'], ['sound', '提醒时响一声']]) RESET['ntf-' + k] = { name: n, text: NOTIFY_DEF[k] ? '开' : '关', def: NOTIFY_DEF[k],
+  for (const [k, n] of [['done', '做完了提醒'], ['wait', '等你确认提醒'], ['sound', '提醒时响一声'], ['pop', '自动弹出待处理小窗']]) RESET['ntf-' + k] = { name: n, text: NOTIFY_DEF[k] ? '开' : '关', def: NOTIFY_DEF[k],
     now: () => window.lpNotify?.pref(k), ctl: `[data-lps-change="ntf"][data-k="${k}"]`,
-    save: () => { lpNotify.setPref(k, NOTIFY_DEF[k]); if (NOTIFY_DEF[k] && k !== 'sound') lpNotify.ask(); } };
+    save: () => { lpNotify.setPref(k, NOTIFY_DEF[k]); if (NOTIFY_DEF[k]) lpNotify.ask(); } };
   const resetName = r => (typeof r.name === 'function' ? r.name() : r.name);
   P.resetting = new Set();
   // 圆点本身是按钮：读屏读「改过默认值，恢复默认」，Tab 能到，回车 / 空格就恢复。保存中只标 aria-busy，不禁用（禁用会把焦点丢到页面最外层）。
@@ -1536,7 +1536,7 @@
     const direct = e.target.closest('#page-settings [data-lps-change="phone-direct"]');
     if (direct) setPhoneDirect(direct);
     const ntf = e.target.closest('#page-settings [data-lps-change="ntf"]');
-    if (ntf && window.lpNotify) { lpNotify.setPref(ntf.dataset.k, ntf.checked); if (ntf.checked && ntf.dataset.k !== 'sound') lpNotify.ask(); if (ntf.checked && ntf.dataset.k === 'sound') lpNotify.chime(); }
+    if (ntf && window.lpNotify) { lpNotify.setPref(ntf.dataset.k, ntf.checked); if (ntf.checked && ['done', 'wait'].includes(ntf.dataset.k)) lpNotify.ask(); if (ntf.checked && ntf.dataset.k === 'sound') lpNotify.chime(); }
     const patrol = e.target.closest('#page-settings [data-lps-change="patrol"]');
     if (patrol) {
       patrol.disabled = true;

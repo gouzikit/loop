@@ -182,6 +182,32 @@ const LPUX_COMMON = (() => {
     return api;
   }
 
+  // ---- 需要你处理：放了三天的收进「较早的」，不再算进数字 ----
+  // 「全部知道了」只在这台电脑上收起提醒，不批准也不拒绝；记的是那件事当时的时间，它再有动静（时间变了）就重新出现。
+  // 没有时间的（额度、上限一类）说的都是现在的情况，一直算新的
+  const NEED_OLD_MS = 3 * 86400e3, NEED_HID = 'lp.needHid';
+  const needId = (n) => n.kind + '\n' + (n.id || '');
+  function needHid(st) {
+    try { const o = JSON.parse((st || localStorage).getItem(NEED_HID) || '{}'); return o && typeof o === 'object' && !Array.isArray(o) ? o : {}; } catch { return {}; }
+  }
+  function needSplit(needs, hid = {}, now = Date.now()) {
+    const out = { cur: [], old: [] };
+    for (const n of needs || []) {
+      if (!(n.at > 0) || now - n.at < NEED_OLD_MS) out.cur.push(n);
+      else if (hid[needId(n)] !== n.at) out.old.push(n);
+    }
+    return out;
+  }
+  // 收起 L 这几件，返回撤回用的函数；已经不在待处理里的旧记录顺手清掉
+  function needHide(L, all, st) {
+    const box = st || localStorage, was = needHid(box), alive = new Set((all || []).map(needId));
+    const next = Object.fromEntries(Object.entries(was).filter(([k]) => alive.has(k)));
+    for (const n of L) next[needId(n)] = n.at;
+    const save = (o) => { try { box.setItem(NEED_HID, JSON.stringify(o)); } catch { /* 存不了就还留在「较早的」里 */ } };
+    save(next);
+    return () => save(was);
+  }
+
   // ---- 做完了 / 等你确认：对比前后两次读到的状态，算出要提醒的事 ----
   // 做完了：工作流的单变成已合入 / 做完 / 失败 / 冲突；Code 会话从在跑变成停下。等你确认：新冒出来的「需要你处理」
   // （失败、冲突、巡检没过算在做完了里，告知和等机器上线不提醒）
@@ -219,7 +245,7 @@ const LPUX_COMMON = (() => {
     return { title: `回环 · ${evs.length} 件事`, body: evs.slice(0, 6).map(one).join('\n') + (evs.length > 6 ? `\n还有 ${evs.length - 6} 件` : '') };
   }
 
-  return { KEYS, keyGroups, keyOf, nextNeed, whyOff, DLG_KEY, DLG_TTL, DLG_MAX, dlgDraftGet, dlgDraftPut, dlgDraft, noteSnap, noteDiff, noteText };
+  return { KEYS, keyGroups, keyOf, nextNeed, whyOff, DLG_KEY, DLG_TTL, DLG_MAX, dlgDraftGet, dlgDraftPut, dlgDraft, needHid, needSplit, needHide, noteSnap, noteDiff, noteText };
 })();
 
 const LPUX = (() => {

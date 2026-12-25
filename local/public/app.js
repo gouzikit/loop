@@ -116,11 +116,19 @@ function refreshLoopWork() {
   if (window.LPT?.mode === 'code') window.lpCode?.refresh?.();
 }
 
-function toast(msg, kind = '') {
+// act：{ label, run } 带一个能点的按钮（去看 / 撤回），多留几秒；点了就收
+function toast(msg, kind = '', act = null) {
   const t = document.createElement('div');
   t.className = 'toast ' + kind; t.textContent = msg;
+  if (act) {
+    t.className += ' nd-undo'; t.textContent = '';
+    const s = document.createElement('span'), b = document.createElement('button');
+    s.textContent = msg; b.type = 'button'; b.className = 'link'; b.textContent = act.label;
+    b.addEventListener('click', () => { t.remove(); act.run(); });
+    t.append(s, b);
+  }
   $('#toasts').append(t);
-  setTimeout(() => t.remove(), kind === 'err' ? 7000 : 3500);
+  setTimeout(() => t.remove(), act ? 8000 : kind === 'err' ? 7000 : 3500);
 }
 
 // 简易对话框：fields = [{ name, label, value, type, placeholder, options }]
