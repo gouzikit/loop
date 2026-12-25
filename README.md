@@ -15,9 +15,24 @@
 
 <br>
 
-<img src="docs/product/img/hero.png" alt="回环工作台：派一单、看改动、批准合并" width="90%">
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/product/img/review-dark.png">
+  <source media="(prefers-color-scheme: light)" srcset="docs/product/img/review.png">
+  <img src="docs/product/img/review.png" alt="回环工作台：三环审单卡、语法高亮 Diff、逐行批注与一键批准合并（自适应亮色 / 夜墨暗色）" width="96%">
+</picture>
+
+<sub>✨ <b>全新视觉升级（标准浅纸 / 夜墨分层双主题）</b>：状态扣环 · 三环审单卡 · 新旧双列行号与行内语法高亮 Diff · 逐行批注返工</sub>
 
 </div>
+
+---
+
+## ✨ 界面一览：标准亮色 × 夜墨暗色 Diff 审阅
+
+| ☀️ 标准浅纸 · 改动审阅 Diff | 🌙 夜墨分层 · 逐行批注与返工 |
+| :---: | :---: |
+| ![标准版改动审阅 Diff](docs/product/img/review.png)<br>**先看后合**：文件树 + 双列行号 + 行内语法高亮，满意再点「批准并合并」 | ![夜墨暗色版逐行批注 Diff](docs/product/img/annotate-dark.png)<br>**逐行批注返工**：点任意一行直接写批注，「带着批注返工」原位续改 |
+| ![夜墨暗色版改动审阅 Diff](docs/product/img/review-dark.png)<br>**夜墨分层暗色 Diff**：长时间代码审阅不刺眼，高对比度语法色与增删区块 | ![夜墨暗色版 Code 会话](docs/product/img/code-dark.png)<br>**Code 对话（夜墨版）**：选任意文件夹开聊，免 Git 自动存底、按文件一键撤销 |
 
 ---
 
@@ -59,11 +74,11 @@
 
 | | | |
 |:-:|:-:|:-:|
-| ![派单在跑](docs/product/img/running.png)<br>**几单并排跑**：每单在自己的副本里，互不踩文件 | ![等你批准的改动](docs/product/img/review.png)<br>**先看后合**：按文件看改动，批准才合进你的文件夹 | ![逐行批注](docs/product/img/annotate.png)<br>**逐行批注**：点哪一行写哪一行，带着批注返工 |
-| ![主控对话和跳点器](docs/product/img/chat-rail.png)<br>**主控拆单**：大事交给主控拆成几单，右侧细条跳到任一轮 | ![页内查找](docs/product/img/find.png)<br>**Ctrl+F**：在长对话里找，折起来的步骤也能找到 | ![Code 会话](docs/product/img/code.png)<br>**Code 会话**：选个文件夹直接说，普通文件夹自动存底 |
-| ![技能与工具](docs/product/img/tools.png)<br>**技能与工具**：统一管理 MCP 插件和 Skills，可按场景找 | ![设置：跑单时不让电脑睡着](docs/product/img/settings.png)<br>**出门也接着跑**：有单在跑时不让电脑空闲睡着 | ![派一单、看改动、批准合并](docs/product/img/hero.png)<br>**两种用法一个窗口**：随手聊和先看后合随时切换 |
+| ![派单在跑](docs/product/img/running.png)<br>**几单并排跑**：每单在自己的副本里，互不踩文件 | ![逐行批注（亮色）](docs/product/img/annotate.png)<br>**逐行批注（亮色）**：点哪一行写哪一行，带着批注返工 | ![Code 会话（亮色）](docs/product/img/code.png)<br>**Code 会话（亮色）**：选个文件夹直接说，普通文件夹自动存底 |
+| ![主控对话和跳点器](docs/product/img/chat-rail.png)<br>**主控拆单**：大事交给主控拆成几单，右侧细条跳到任一轮 | ![页内查找](docs/product/img/find.png)<br>**Ctrl+F**：在长对话里找，折起来的步骤也能找到 | ![技能与工具](docs/product/img/tools.png)<br>**技能与工具**：统一管理 MCP 插件和 Skills，可按场景找 |
+| ![设置：跑单时不让电脑睡着](docs/product/img/settings.png)<br>**出门也接着跑**：有单在跑时不让电脑空闲睡着 | ![派一单、看改动、批准合并（动图）](docs/product/img/hero.png)<br>**完整流转演示**：从派单、看改动、批注返工到批准合并 | ![夜墨暗色版改动审阅 Diff](docs/product/img/review-dark.png)<br>**夜墨分层暗色**：自动跟随系统明暗主题切换 |
 
-> 截图由 `node tools/readme-shots.js` 在隔离环境里用虚构的示范项目生成，不含真实账号和数据。
+> 截图由 `node tools/readme-shots.js`（及 `--scheme dark`）在隔离环境里用虚构的示范项目生成，不含真实账号和数据。
 
 ---
 
