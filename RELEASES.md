@@ -9,4 +9,5 @@ gh attestation verify .\Loop-Setup-<版本>.exe -R gouzikit/loop   # 确认是�
 
 | 版本 | 日期 | 源码提交 | 安装包 SHA-256 | 代码签名 | 打包记录 |
 |---|---|---|---|---|---|
+| 1.2.81 | 2026-12-26 | `b3aada02ad83` | `ab4ad31f90b17d42cd469e6674c8210ef46ba3b94a39413b911a684f9c6c8018` | 未签 | [查看](https://github.com/gouzikit/loop/actions/runs/51915838079) |
 | 1.2.80 | 2026-12-26 | `f68de6a83b9f` | `cd43ea397bf088c4b7ac5172b9fca5da0d45d924ccf08ff2a0b6a0da6c1ffdf9` | 未签 | [查看](https://github.com/gouzikit/loop/actions/runs/51899337543) |
