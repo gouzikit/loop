@@ -363,6 +363,42 @@ test('真实本机媒体读取校验目录，HEAD、单区间、越界和拒绝�
   assert.equal(f._t.jobs().length, 0);
 });
 
+test('回环 App 能批只是提醒看一眼的单，飞书照旧，退不回来的和凭据仍回电脑', async t => {
+  const { f, input, call, conf } = await loop(t);
+  await call('/flow/jobs', { ...input, mode: 'write' });
+  const j = f._t.jobs()[0], base = { status: 'awaiting', risk: [], reviewRisk: '' };
+  const set = (files, extra) => {
+    const patch = files.map(x => `diff --git a/${x.path} b/${x.path}\n+普通改动\n`).join('');
+    fs.writeFileSync(path.join(conf, 'flow', j.id + '.patch'), patch);
+    Object.assign(j, base, { files, sha256: crypto.createHash('sha256').update(patch).digest('hex') }, extra);
+  };
+  const block = async source => [(await call('/flow/job', null, { id: j.id }, source))[1].phoneBlock].flat().join('；');
+  const file = (p, extra) => ({ path: p, add: 1, del: 0, ...extra });
+  const NO_REVIEWER = '没有别家执行者可以复查，作者不审自己，请你看过改动再批准';
+  for (const [files, extra] of [[[file('package.json')]], [[file('src/login.js')]], [[file('src/tokens.css')]], [[file('deploy.sh')]], [[file('a.js', { st: 'D' })]],
+    [[file('a.png', { bin: true })]], [[file('a.js', { add: 600 })]], [Array.from({ length: 25 }, (_, i) => file(i + '.txt'))],
+    [[file('a.txt')], { reviewRisk: NO_REVIEWER }], [[file('a.txt')], { risk: ['改了原有测试：a.test.js'] }]]) {
+    set(files, extra);
+    assert.equal(await block('phone'), '', files[0].path);
+    assert.notEqual(await block('feishu'), '', files[0].path + ' 飞书看不到改动，仍回电脑');
+    assert.equal((await call('/flow/action', { action: 'approve', id: j.id, sha256: j.sha256 }, {}, 'feishu'))[0], 403);
+  }
+  for (const [files, extra] of [[[file('.env')]], [[file('config/secret.json')]], [[file('remote/flow.js')]], [[file('.mcp.json')]],
+    [[file('a.txt')], { verify: 'npm test', verifyResult: { code: 1 } }], [[file('a.txt')], { reviewRisk: '审查没通过' }],
+    [[file('a.txt')], { styleHits: ['sk-x'] }], [[file('a.txt')], { batchCut: ['甲'] }], [[file('a.txt')], { basicCheck: { ok: false } }], [[file('a.txt')], { status: 'conflict' }]]) {
+    set(files, extra);
+    assert.notEqual(await block('phone'), '', JSON.stringify([files, extra]));
+    blocked(await call('/flow/action', { action: 'approve', id: j.id, sha256: j.sha256 }));
+    for (const k of Object.keys(extra || {})) delete j[k];
+  }
+  const { root } = j;
+  set([file('tools/setup.js')]);
+  assert.equal(await block('phone'), '');
+  j.root = path.resolve(__dirname, '../..');
+  assert.match(await block('phone'), /受保护/, '改回环程序自己时名字规则照旧');
+  j.root = root;
+});
+
 test('普通单的批准和拒绝只看单子风险，收回直接开跑的权限不影响新旧手机批单，但不能返工', async t => {
   const { f, input, call, conf, root } = await loop(t);
   await call('/flow/jobs', { ...input, mode: 'write' });

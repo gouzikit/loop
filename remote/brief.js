@@ -7,7 +7,7 @@
 const fs = require('fs');
 const fsp = fs.promises;
 const path = require('path');
-const { writeJson } = require('./jsonfile.js');
+const { writeJson, appendJsonLine } = require('./jsonfile.js');
 const limits = require('./flow-limits.js');
 const { execFile } = require('child_process');
 
@@ -136,7 +136,7 @@ module.exports = function brief({ CONF_DIR, HOME, ledger, rules, now: nowFn }) {
     const msg = await compose();
     beats.beat('brief', true, msg.slice(0, 80));
     const rec = { t, ev: 'Notify', title: 'VPS 晨报', sess: '', cwd: '', msg: msg.slice(0, 2400), slot: '' };
-    fs.appendFile(path.join(CONF_DIR, 'events.jsonl'), JSON.stringify(rec) + '\n', () => {});
+    appendJsonLine(path.join(CONF_DIR, 'events.jsonl'), rec);
     return msg;
   }
   function start() {

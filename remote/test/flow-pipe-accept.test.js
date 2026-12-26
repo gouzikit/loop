@@ -191,3 +191,16 @@ test('L1-08 流水线终态补齐与 commit 步骤取消后不再提交', async 
   assert.equal(r3End.status, 'failed');
   assert.match(r3End.why, /被拒绝/);
 });
+
+test('没有别家来复查的单，本人在回环 App 上看过就能批；审查没结论的仍回电脑', async (t) => {
+  const { NO_REVIEWER } = harness(t).api;
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'vpsc-pipe-app-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const row = (id, why) => ({ id, name: id, status: 'waiting', i: 1, steps: [{ type: 'job' }], jobs: [], wait: { kind: 'approve', job: 'j-' + id, why, manual: true, at: 1 } });
+  fs.writeFileSync(path.join(dir, 'runs.json'), JSON.stringify([row('a', NO_REVIEWER), row('b', '审查没有给出唯一明确的最终结论，请你看过审查结果')]));
+  const { api } = harness(t, '', { DIR: dir });
+  const ready = (pipe, ...args) => api.readyToApprove({ id: 'j-' + pipe, pipe }, ...args);
+  assert.deepEqual([ready('a', false), ready('a', false, true), ready('a', true)], [false, true, true]);
+  assert.deepEqual([ready('b', false), ready('b', false, true), ready('b', true)], [false, false, true]);
+  assert.equal(api.readyToApprove({ id: 'other', pipe: 'a' }, false, true), false);
+});

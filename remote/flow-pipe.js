@@ -18,6 +18,7 @@ const TYPES = ['job', 'review', 'confirm', 'commit'];
 const MAX_PIPES = 30, MAX_STEPS = 12, KEEP_RUNS = 40;
 const LIVE = new Set(['running', 'waiting']);
 const NO_REVIEWER = '没有别家执行者可以复查，作者不审自己，请你看过改动再批准';
+const NO_FINAL = '没有第三家执行者可以终审，请你看过改动再批准';
 const LOCK_MAX = 20; // 和 flow-verify lockPaths 的上限一致
 // 内置流程：不存在 pipes.json 里，不能改也不能删；跑的时候必须给目录
 const TESTS_NOTE = '这一步只写验收测试，不实现功能。\n'
@@ -543,13 +544,14 @@ module.exports = function pipes(o) {
     }
     throw new Error('not found');
   }
-  function readyToApprove(j, signedWindow) {
+  // phoneApp：回环 App 上看得到改动。只是找不到别家来复查的单，本人看过就能批；审查没跑成、结论不清的仍回电脑。
+  function readyToApprove(j, signedWindow, phoneApp = false) {
     if (!j.pipe) return true;
     if (!history.writable) return false;
     const r = runs.find((r) => r.id === j.pipe);
     // 线路已停止或历史记录已清理时，只有窗口能接管遗留补丁。
     if (!r || !LIVE.has(r.status)) return signedWindow;
-    return r.status === 'waiting' && r.wait?.kind === 'approve' && r.wait.job === j.id && (!r.wait.manual || signedWindow);
+    return r.status === 'waiting' && r.wait?.kind === 'approve' && r.wait.job === j.id && (!r.wait.manual || signedWindow || phoneApp && r.wait.why === NO_REVIEWER);
   }
   function legacyParent(job) {
     const history = runs.find(r => r.id === job.pipe)?.jobs || [];
@@ -573,5 +575,5 @@ module.exports = function pipes(o) {
     if (r.cur && isAgyEx(find(r.cur)?.executor)) return true;
     return false;
   }
-  return { _tick: loop, runName: (id) => runs.find((r) => r.id === id)?.name || '', runSug: (id) => runs.find((r) => r.id === id)?.sug || '', NO_REVIEWER, legacyParent, handle, needs, start, activeRunIds, readyToApprove, findPipe, stepText, reviewPrompt, verdictOf, reviewerFor: (target, used) => reviewer({ executor: 'auto' }, target, used), isLive: (pid) => runs.some((r) => r.pipe === pid && LIVE.has(r.status)), isAgyRun };
+  return { _tick: loop, runName: (id) => runs.find((r) => r.id === id)?.name || '', runSug: (id) => runs.find((r) => r.id === id)?.sug || '', NO_REVIEWER, NO_FINAL, legacyParent, handle, needs, start, activeRunIds, readyToApprove, findPipe, stepText, reviewPrompt, verdictOf, reviewerFor: (target, used) => reviewer({ executor: 'auto' }, target, used), isLive: (pid) => runs.some((r) => r.pipe === pid && LIVE.has(r.status)), isAgyRun };
 };

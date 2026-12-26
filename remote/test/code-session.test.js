@@ -1571,6 +1571,16 @@ test('手机 Code 从 Claude 权限桥核对写入的真实目录、后台运行
     await check('Bash', { command: 'npm test', dangerously_disable_sandbox: true }, /隔离/);
     await check('Bash', { command: 'npm test', additional_permissions: { network: true } }, /完整/);
     await check('Bash', { command: 'npm test', run_in_background: false, dangerouslyDisableSandbox: false }, /^$/);
+    // 网页和 MCP：参数整段给手机看，看得全才能批，也不能顺手「本会话都允许」
+    for (const [tool, input, reason] of [['WebFetch', { url: 'https://example.com', prompt: '总结' }, /^$/], ['mcp__docs__search', { query: '接口' }, /^$/],
+      ['mcp__fs__write_file', { path: 'src/a.js', content: '1' }, /^$/], ['mcp__fs__read_file', { path: path.join(fresh, 'a.js') }, /位置/],
+      ['mcp__slack__send_message', { text: 'hi' }, /对外/], ['mcp__docs__search', { query: 'x'.repeat(9000) }, /完整/], ['ExitPlanMode', { plan: '1' }, /完整/]]) {
+      const pending = check(tool, input, reason);
+      const card = { ...cs._t.sessions.get(id).pendingApproval }; // check 会改原卡，先留一份
+      assert.ok(card.args && !(await get(id, 'console')).pendingApproval?.args, tool);
+      if (!card.phoneBlock) assert.equal(card.phoneOnceOnly, true, tool);
+      await pending;
+    }
   } finally {
     child.emit('close', 0);
     await waitUntil(async () => !(await get(id)).running, 3000);
@@ -1745,12 +1755,36 @@ test('手机 Code 普通项目名含 token 不误拦，明写的凭据路径和�
   fs.mkdirSync(cwd);
   const [, { id }] = await post({ action: 'create', executor: 'codex', cwd }, 'console');
   const cli = await start(id);
-  for (const [command, blocked] of [['npm test', false], ['cat tokens.json', true], ['git add auth', true]]) {
+  for (const [command, blocked] of [['npm test', false], ['cat tokens.json', true], ['git add auth.json', true], ['git add auth', false], ['cat src/login.js', false]]) {
     const n = cli.replies.length + 1;
     cli.send({ id: n, method: 'item/commandExecution/requestApproval', params: { command, cwd } });
     const card = await waitUntil(async () => (await get(id)).pendingApproval, 2000);
     assert.equal(Boolean(card.phoneBlock), blocked, command);
     const decide = decision => post({ id, action: 'approve', aid: card.aid, decision });
+    if (blocked) onlyComputer(await decide('allow'));
+    assert.equal((await decide(blocked ? 'reject' : 'allow'))[0], 200);
+    await waitUntil(() => cli.replies.length === n, 2000);
+  }
+  await finish(id);
+});
+
+test('手机 Code 能批子文件夹里的命令，只批这一次，受保护的文件和链接换了位置也认得出', async t => {
+  const { make, start, finish, post, get, proj, fresh } = phoneCode(t);
+  const id = await make(), cli = await start(id);
+  const sub = path.join(proj, 'web'), kept = path.join(proj, 'private-part');
+  for (const d of [sub, path.join(sub, 'dist'), kept, path.join(proj, 'remote')]) fs.mkdirSync(d);
+  fs.writeFileSync(path.join(proj, 'remote', 'flow.js'), '');
+  fs.symlinkSync(fresh, path.join(proj, 'link'), 'junction');
+  for (const [command, cwd, blocked] of [['npm test', sub, false], ['rm -rf dist', sub, false], ['cat .env', sub, true],
+    ['cat a.txt', kept, true], ['rm flow.js', path.join(proj, 'remote'), true], ['npm test', path.join(proj, 'link'), true],
+    ['npm test', fresh, true], ['npm test', path.join(proj, 'missing'), true]]) {
+    const n = cli.replies.length + 1;
+    cli.send({ id: n, method: 'item/commandExecution/requestApproval', params: { command, cwd } });
+    const card = await waitUntil(async () => (await get(id)).pendingApproval, 2000);
+    assert.equal(Boolean(card.phoneBlock), blocked, command + ' @ ' + cwd + ' ' + card.phoneBlock);
+    if (cwd === sub) assert.match(card.detail, /在 web 里运行/);
+    const decide = decision => post({ id, action: 'approve', aid: card.aid, decision });
+    onlyComputer(await decide('allow_session'));
     if (blocked) onlyComputer(await decide('allow'));
     assert.equal((await decide(blocked ? 'reject' : 'allow'))[0], 200);
     await waitUntil(() => cli.replies.length === n, 2000);

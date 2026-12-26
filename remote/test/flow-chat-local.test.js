@@ -157,18 +157,13 @@ test('新单的主控账号取派单当时的对话，忽略提交的账号和�
 });
 
 test('对话完成事件只存提示与定位字段，不写入用户标题和回复正文', async t => {
-  const h = harness(t), events = [];
-  const append = fs.appendFile;
-  t.mock.method(fs, 'appendFile', (file, data, ...rest) => {
-    if (path.basename(file) !== 'events.jsonl') return append(file, data, ...rest);
-    events.push(JSON.parse(data));
-    rest.at(-1)();
-  });
+  const h = harness(t);
   const [, { id }] = await h.post({ action: 'send', text: '客户提问' });
   const { p } = h.runs[0];
   p.stdout.emit('data', JSON.stringify({ type: 'result', session_id: 'one', result: '内部回复' }) + '\n');
   p.emit('exit', 0);
   await new Promise(setImmediate);
+  const events = fs.readFileSync(path.join(h.conf, 'events.jsonl'), 'utf8').trim().split('\n').map(JSON.parse);
   assert.strictEqual(events.length, 1);
   assert.strictEqual(events[0].ev, 'Chat');
   assert.strictEqual(events[0].sid, id);

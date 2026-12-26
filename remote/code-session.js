@@ -33,7 +33,7 @@ const codeFork = require('./code-fork.js');
 const picker = require('./flow-chat-pick.js');
 const flowSolo = require('./flow-solo.js');
 const { redactStyle } = require('./flow-private-output.js');
-const { DANGER_BASH, SECRET_PATH, RISKY, SUDO_FIREWALL, phoneCommandBlock, phonePathBlock } = require('./flow-allow.js');
+const { DANGER_BASH, SECRET_PATH, RISKY, SUDO_FIREWALL, phoneCommandBlock, phonePathBlock, phoneToolBlock, PHONE_CONTROL } = require('./flow-allow.js');
 const {
   createCodeDriver,
   waitStartup,
@@ -1597,7 +1597,8 @@ module.exports = function codeSession({
         hasPathExpansion(file) || /[\0\t\r\n%]|已打码/.test(file) || file.split(/[\\/]/).includes('..')) return unknown;
     const node = isNodeSession(s);
     try {
-      if (!path.isAbsolute(execCwd) || path.relative(s.cwd, execCwd)) return unknown;
+      // 单次批准认会话文件夹里的子文件夹；下面从会话文件夹起逐级核对，子文件夹是链接也会被拦。
+      if (!path.isAbsolute(execCwd) || path.relative(s.cwd, execCwd) && !(once && platform.inside(execCwd, s.cwd))) return unknown;
       if (kind === 'subdir') file = file.split(path.sep).join('/').replace(/\/+$/, '');
       if (once && !path.isAbsolute(file)) {
         // 只在单次批准时接受 ./file，不能借去前缀把相对路径变成绝对路径。
@@ -1656,22 +1657,38 @@ module.exports = function codeSession({
     if (card.kind === 'execute') {
       const cmd = card.command;
       if (toolKind !== 'run' || typeof cmd !== 'string' || !cmd.trim() || cmd.length > proto.APPROVAL_COMMAND_MAX || card.file) return unknown;
-      if (normSlashPath(execCwd) !== normSlashPath(s.cwd)) return '没法确认命令还是在原来的工作文件夹里运行';
       const paths = phonePaths(s);
+      if (normSlashPath(execCwd) !== normSlashPath(s.cwd)) {
+        const sub = path.isAbsolute(execCwd) && path.relative(s.cwd, execCwd);
+        if (!sub || fileBlock(s, sub, 'subdir', s.cwd, true)) return '没法确认命令还是在原来的工作文件夹里运行';
+        // 受保护清单是相对会话文件夹写的，换到子文件夹后先换成完整路径，rm flow.js 才认得出是 remote/flow.js。
+        paths.cwd = normSlashPath(execCwd);
+        paths.extra = [...paths.extra, ...PHONE_CONTROL.filter(p => fs.existsSync(path.join(s.cwd, p)))]
+          .map(p => (typeof p === 'string' && p && !path.isAbsolute(p) ? normSlashPath(path.resolve(s.cwd, p)) : p));
+      }
       if (card.tool.toLowerCase() === 'bash') paths.shell = 'posix';
       return phoneCommandBlock(cmd, target => !fileBlock(s, target, 'subdir', execCwd, true), paths);
+    }
+    // 网页、搜索、MCP 这类工具：参数整段给手机看过就能批一次。放弃计划档等内置动作没有参数卡，照旧回电脑。
+    if (card.args && (['mcp', 'fetch', 'search', 'other'].includes(card.kind) || card.kind === 'read' && !card.file) && !card.command && !/^ExitPlanMode$/i.test(card.tool)) {
+      if (card.args.length > proto.APPROVAL_COMMAND_MAX || path.relative(s.cwd, execCwd)) return unknown;
+      const checkPath = target => !path.relative(s.cwd, path.resolve(s.cwd, target)) || !fileBlock(s, target, 'subdir', s.cwd, true) ? '' : fileBlock(s, target, 'edit', s.cwd, true);
+      return card.file && checkPath(card.rawFile || card.file) || phoneToolBlock(card.tool, card.args, phonePaths(s), checkPath);
     }
     // 移动有源和目标两处，只有一个展示路径时无法确定另一处。
     if (!['edit', 'read', 'delete'].includes(card.kind) || card.command) return unknown;
     if (card.kind === 'edit' && !['edit', 'create'].includes(toolKind) ||
         card.kind === 'read' && toolKind !== 'read' || card.kind === 'delete' && !['delete', 'delete_file'].includes(card.tool.toLowerCase())) return unknown;
+    // 相对路径在子文件夹里会指到别的文件，卡片上看不出来
+    if (path.relative(s.cwd, execCwd) && !path.isAbsolute(card.rawFile || card.file || '')) return '没法确认这个文件的位置';
     return fileBlock(s, card.rawFile || card.file, card.kind, execCwd, true);
   }
 
   // 只对已通过单次核对的卡判断能否签发或复用会话授权。保留 M2 的命令和文件范围。
   function canRemember(s, card) {
-    if (card.background || card.phoneOnceOnly) return false;
+    if (card.background || card.phoneOnceOnly || !['execute', 'edit', 'read', 'delete'].includes(card.kind)) return false;
     const execCwd = card.execCwd || s.init?.cwd || s.cwd;
+    if (path.relative(s.cwd, execCwd)) return false; // 子文件夹里的只批这一次
     if (card.kind !== 'execute') return !fileBlock(s, card.rawFile || card.file, card.kind, execCwd);
     const cmd = card.command;
     if (cmd.length >= 500 || !/^[\w./ -]+$/.test(cmd)) return false;
@@ -1690,7 +1707,7 @@ module.exports = function codeSession({
   }
 
   function phoneApproval(s, card, original = card) {
-    const incomplete = (original.command || '') !== (card.command || '') || (original.file || '') !== (card.file || '') ||
+    const incomplete = (original.command || '') !== (card.command || '') || (original.file || '') !== (card.file || '') || (original.args || '') !== (card.args || '') ||
       !card.options?.includes('allow');
     const phoneBlock = approvalBlock(s, original) || (incomplete ? '手机上看不到这一步的完整内容' : '') ||
       (original === card ? '' : approvalBlock(s, card));
@@ -1718,6 +1735,7 @@ module.exports = function codeSession({
     const { phoneOnceOnly, ...view } = card;
     if (voiceCard(card)) view.voiceOk = true; // 只管显示，提交时按 voiceAllowed 再核对一次
     if (view.command) view.command = view.command.slice(0, 500);
+    delete view.args; // 电脑上照旧看 detail 那一段
     return view;
   }
 
@@ -1830,9 +1848,14 @@ module.exports = function codeSession({
       detail: redact(String(reqInfo.detail || '')).slice(0, 500),
       ...(reqInfo.command && { command: redact(String(reqInfo.command)).slice(0, proto.APPROVAL_COMMAND_MAX) }),
       ...(reqInfo.file && { file: redact(String(reqInfo.file)).slice(0, 300) }),
+      ...(reqInfo.args && { args: redact(String(reqInfo.args)).slice(0, proto.APPROVAL_COMMAND_MAX) }),
       options: ['allow', 'allow_session', 'reject'],
       createdAt: now(),
     };
+    // 执行者进了子文件夹：卡片上写明命令在哪里跑
+    const sub = reqInfo.command && reqInfo.execCwd && path.isAbsolute(reqInfo.execCwd) ? path.relative(s.cwd, reqInfo.execCwd) : '';
+    if (sub) card.detail = ('在 ' + sub.split(path.sep).join('/') + ' 里运行').slice(0, 500);
+    if (sub) card.execCwd = reqInfo.execCwd;
     Object.assign(card, phoneApproval(s, card, reqInfo));
     if (allowedOnPhone(s, card)) return Promise.resolve({ decision: 'allow', fromPhone: true });
     const showCard = (c, t) => {

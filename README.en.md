@@ -77,7 +77,7 @@ On the computer, open **设置 → 高级 → 手机接力** (Settings → Advan
 | Approve plain `test` / `build` / `lint` / `typecheck` commands | Yes | Yes |
 | Start jobs that change files, merge, send back with comments | No | Yes |
 | Continue Code sessions, undo a turn or file | No | Yes |
-| Approve most other everyday commands | No | Yes |
+| Approve most other everyday commands, web and MCP tools | No | Yes |
 | Allow a new folder, loosen permissions, undo a merged Flow job, approve high-impact commands, change accounts or pairing | On the computer only | On the computer only |
 
 The browser gets fewer permissions because its page is served by the cloud. If that server were compromised, it could serve a page that misuses the phone's key. The app carries its own code and verifies the signature of any update. **[Download the Android app](https://dl.dogclass.cn/loop/android/loop-latest.apk)** (APK, about 16 MB), or build it yourself with [product/mobile/README.md](product/mobile/README.md) (in Chinese).

@@ -366,6 +366,18 @@ function makeGit(root, { bin = 'git', env, indexFile, timeout = 25000, onGitSpaw
   };
 }
 
+// 取一个文件的快照内容，准备写回用户文件夹时用。Git 的对象编号就是内容摘要：对不上（子进程输出丢了一截或是空的）重取一次，
+// 还不对就报错，绝不把残缺内容写进去（12-26：GitHub 的 Node 18 上出现过取回空内容）
+async function readBlob(git, oid) {
+  const algo = { 40: 'sha1', 64: 'sha256' }[String(oid).length];
+  if (!algo) throw fault(409, '快照里的文件编号无效');
+  for (let i = 0; i < 2; i++) {
+    const buf = await git(['cat-file', 'blob', oid]);
+    if (crypto.createHash(algo).update(`blob ${buf.length}\0`).update(buf).digest('hex') === oid) return buf;
+  }
+  throw fault(409, '从快照取出的内容不完整，没有写入，请重试');
+}
+
 // .git（包括 worktree 指针）只用来区分普通文件夹和需要提示的情况，不能替 Git 确认仓库。
 async function hasGitMarker(root) {
   let dir = root;
@@ -1189,7 +1201,7 @@ async function precheckRestoreSingleFile(ctx, git, commitSha, relPath, { checkPr
   const repoRel = toRepoRel(rel, prefix);
   const lsOut = (await git(['--literal-pathspecs', 'ls-tree', '-z', commitSha, '--', repoRel])).toString('utf8').replace(/\0$/, '');
   if (!lsOut) return { rel, repoRel, full, existsInCommit: false };
-  const mode = lsOut.split(' ')[0];
+  const [mode, , oid] = lsOut.split(/[ \t]/, 3);
   // 检查现有父目录链：不允许越界软链或被普通文件占用
   const dirParts = rel.split('/').slice(0, -1);
   let cur = realRoot;
@@ -1209,14 +1221,14 @@ async function precheckRestoreSingleFile(ctx, git, commitSha, relPath, { checkPr
     const resolvedTarget = path.resolve(path.dirname(full), linkTarget);
     if (!platform.inside(resolvedTarget, realRoot)) throw fault(403, '快照内符号链接超出工作目录');
   }
-  return { rel, repoRel, full, existsInCommit: true, mode };
+  return { rel, repoRel, full, existsInCommit: true, mode, oid };
 }
 
 // 从指定快照提交按原始字节还原单个工作区文件：直接读取快照 blob 写回工作区（绕过 autocrlf / .gitattributes / LFS），
 // 绝不修改用户 .git/index；快照里没有的文件仅从工作区删除。
 async function restoreSingleFile(ctx, git, commitSha, relPath, prechecked = null) {
   const plan = prechecked || await precheckRestoreSingleFile(ctx, git, commitSha, relPath);
-  const { rel, repoRel, full, existsInCommit, mode } = plan;
+  const { rel, full, existsInCommit, mode, oid } = plan;
   if (!existsInCommit) {
     const st = await lstatStrict(full);
     if (st && (st.isSymbolicLink() || st.isFile())) {
@@ -1224,7 +1236,7 @@ async function restoreSingleFile(ctx, git, commitSha, relPath, prechecked = null
     }
     return { path: rel, action: 'deleted' };
   }
-  const blob = await git(['cat-file', 'blob', commitSha + ':' + repoRel]);
+  const blob = await readBlob(git, oid);
   await fsp.mkdir(path.dirname(full), { recursive: true });
   const existing = await fsp.lstat(full).catch(() => null);
   if (existing && existing.isSymbolicLink()) {
@@ -3695,6 +3707,7 @@ module.exports = {
   HEX40_RE,
   SHA_RE,
   makeGit,
+  readBlob,
   decodeRelPath,
   safeRelPath,
   assertPathInside,

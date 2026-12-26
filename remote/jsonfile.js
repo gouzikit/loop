@@ -45,6 +45,10 @@ function writeText(file, text, { durable = false, preserveMode = false } = {}) {
     return false;
   }
 }
+// 事件流水追加一行。同步写：以前异步追加没人等，进程退出会丢，日志轮转或删目录时也可能正好撞上。写不进去不影响主流程。
+function appendJsonLine(file, rec) {
+  try { fs.appendFileSync(file, JSON.stringify(rec) + '\n'); return true; } catch { return false; }
+}
 // 可写状态必须保留加载结果。空表仅用于展示或首次创建，读错后不能授权保存、清理或迁移。
 // 私有文件仍由调用方提供受保护的读取函数，不能退回普通文件读取。
 const isRecord = x => x !== null && typeof x === 'object' && !Array.isArray(x);
@@ -145,4 +149,4 @@ async function readResponseJson(response, maxBytes) {
   try { return JSON.parse(buf.toString('utf8', 0, length).replace(/^\uFEFF/, '')); }
   catch { throw Object.assign(Error('返回的 JSON 格式不对'), { status: 502 }); }
 }
-module.exports = { loadJsonState, isRecord, isRows, writeJson, writeText, readJson, readJsonStrict, readResponseJson, logLines };
+module.exports = { loadJsonState, isRecord, isRows, writeJson, writeText, appendJsonLine, readJson, readJsonStrict, readResponseJson, logLines };

@@ -563,11 +563,11 @@ function makeGitOps({ gitBin = 'git', env, storeEnv } = {}) {
       if (!entry) return { kind: 'absent' };
       if (entry.type === 'tree') return { kind: 'tree' };
       if (entry.type === 'blob' && entry.mode === '120000') {
-        const target = (await git(['cat-file', 'blob', entry.oid])).toString('utf8');
+        const target = (await codeView.readBlob(git, entry.oid)).toString('utf8');
         return { kind: 'symlink', target };
       }
       if (entry.type === 'blob' && (entry.mode === '100644' || entry.mode === '100755')) {
-        const buf = await git(['cat-file', 'blob', entry.oid]);
+        const buf = await codeView.readBlob(git, entry.oid);
         return { kind: 'file', exec: entry.mode === '100755', buf };
       }
       return { kind: 'other', mode: entry.mode, type: entry.type };

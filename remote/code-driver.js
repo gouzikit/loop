@@ -282,6 +282,12 @@ function extractFilePath(input) {
 }
 
 // 仅标记卡片没有展示全的情况。原始请求里的位置、文件和命令不能与展示采用的那一份相冲突。
+// 命令和文件以外的工具，把参数原样带给批准卡（手机上要看全才能批）
+function approvalArgs(input) {
+  if (!input || typeof input !== 'object' || Array.isArray(input) || !Object.keys(input).length) return '';
+  try { return JSON.stringify(input, null, 1); } catch { return ''; }
+}
+
 function approvalMismatch(input, cwd, file, command) {
   if (!input || typeof input !== 'object') return false;
   return Boolean(input.unverified || input.grantRoot || input.grant_root || input.additionalPermissions ||
@@ -1544,6 +1550,7 @@ function createCodeDriver({
         detail: input?.command || file || JSON.stringify(input || {}).slice(0, 200),
         command: input?.command || '',
         file: file ? relToCwd(file, cwd) : '',
+        ...(!input?.command && { args: approvalArgs(input) }),
       });
       if (outcome.decision === 'allow_session') {
         await onAllowSession?.(allowKey);
@@ -2545,18 +2552,19 @@ function createCodeDriver({
           const outcome = await requestApproval({
             tool: call?.name || kind,
             kind,
-            rawFile: file,
+            rawFile: file, execCwd,
             ...approvalFlags(call), ...approvalFlags(call?.args), ...approvalFlags(call?.rawInput),
             // 保留原手机会话授权范围。长期选项排在前面时依然只许手机点一次。
             phoneOnceOnly: options.find(o => o.kind === 'allow_once' || o.kind === 'allow_always')?.kind !== 'allow_once',
             unverified: !call?.name || editPaths.length > 1 || !onceId ||
               call?.locations != null && !Array.isArray(call.locations) ||
               call?.locations?.[0]?.path !== locPaths[0] ||
-              [call, call?.args, call?.rawInput].some(input => approvalMismatch(input, cwd, file, call?.rawInput?.CommandLine)),
+              [call, call?.args, call?.rawInput].some(input => approvalMismatch(input, execCwd, file, call?.rawInput?.CommandLine)),
             title: call?.title || call?.name || kind,
             detail: call?.rawInput?.CommandLine || file || call?.title || '',
             command: call?.rawInput?.CommandLine || '',
             file: file ? relToCwd(file, cwd) : '',
+            ...(!call?.rawInput?.CommandLine && { args: approvalArgs(call?.rawInput) && approvalArgs(call?.args) ? approvalArgs({ rawInput: call.rawInput, args: call.args }) : approvalArgs(call?.rawInput) || approvalArgs(call?.args) }),
           });
           if (outcome.decision === 'allow_session' || outcome.decision === 'allow') {
             if (outcome.decision === 'allow_session' && onceId) await onAllowSession?.(allowKey);
@@ -2891,11 +2899,11 @@ function createCodeDriver({
           const outcome = await requestApproval({
             tool: isCmd ? 'commandExecution' : isFile ? 'fileChange' : method,
             kind: isCmd ? 'execute' : isFile ? 'edit' : 'other',
-            rawFile: file,
+            rawFile: file, execCwd: params.cwd || cwd,
             ...approvalFlags(params), ...approvalFlags(change),
             unverified: files.length > 1 || Boolean(params.changes && params.fileChanges ||
               changes && typeof changes !== 'object') ||
-              [params, change].some(input => approvalMismatch(input, cwd, file, params.command)),
+              [params, change].some(input => approvalMismatch(input, params.cwd || cwd, file, params.command)),
             title: isCmd ? ('运行命令：' + String(params.command || params.parsedCmd || '').slice(0, 80)) : ('修改文件：' + (file ? relToCwd(file, cwd) : '未知路径')),
             detail: params.command || params.reason || (params.grantRoot ? 'grantRoot: ' + params.grantRoot : '') || files.join(', ') || '',
             command: params.command || '',

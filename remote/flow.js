@@ -213,7 +213,7 @@ const procCpu = require('./proc-cpu.js');
 
   // ---------------------------------------------------------------- 存储
   const bjt = require('./time.js'); // 北京时间格式化（VPS 系统时区不一定是北京）
-  const { writeJson, writeText, readJson, loadJsonState, isRecord, isRows } = require('./jsonfile.js'); // 状态文件一律「唯一临时文件 + 改名」，不会写出半截、也不会互相覆盖
+  const { writeJson, writeText, appendJsonLine, readJson, loadJsonState, isRecord, isRows } = require('./jsonfile.js'); // 状态文件一律「唯一临时文件 + 改名」，不会写出半截、也不会互相覆盖
   const classifyMod = require('./flow-classify.js'); // 额度 / 余额 / 限流 / 登录报错分类（有样本测试）
   const placeMod = require('./flow-place.js'); // N1 ① 大文件夹自动认路（纯函数，有测试）
   const paceMod = require('./flow-pace.js'); // N1 ③ 进度说人话（纯函数，有测试）
@@ -794,8 +794,21 @@ const procCpu = require('./proc-cpu.js');
   // N1 ④ 没找到测试只做了基础检查的普通单：电脑上照样列这一条，手机不因为它拦（sudo / 防火墙 / 密钥等照旧回电脑）
   const NO_CHECK = '未自动检查：项目里没找到测试，改完只查了有没有留下冲突标记';
   const CONFLICT_LEFT = '改动里留着冲突标记（<<<<<<< / >>>>>>>），多半是没改完';
-  const phoneBlockOf = j => j.status === 'conflict' ? ['有冲突'] : risks(j).filter(r => r !== requestedReview && r !== NO_CHECK && !scopeMod.isLinesRisk(r))
-    .concat(j.status === 'awaiting' && !pipe.readyToApprove(j, false) ? ['流程还没走到批准这一步'] : []);
+  // 这些只是提醒「看一眼再批」，手机上看得到改动和这句提醒，合进去也能撤销，所以回环 App 可以批（12-26 用户定）。
+  // 飞书卡片看不到改动，仍按下面的 phoneBlockOf。验收没过、终审没过、密钥、受保护的文件、冲突等不在这里，照旧回电脑。
+  const PHONE_LOOK = [/^用的是第 \d+ 轮的改动/, /^改动较大（/, /^改了 \d+ 个文件$/, /^删除了 \d+ 个文件$/, /^有二进制文件改动$/,
+    /但没改测试$/, /^改了原有测试：/, /^起点验收就有 /, /^改了依赖清单/, /^改了部署 \/ 脚本 \/ CI 配置/, /，任务里没提(?:：|$)/,
+    /^目录保存的验收命令已变更/, /^这是验收测试（没跑验收命令）/];
+  // 凭据和受保护的文件按手机那套重算：login.js、tokens.css 这类普通文件不算
+  const NAME_RISK = /^(?:动了密钥 \/ 凭证类文件|改了受保护的文件)(?:：|$)/;
+  const appBlockOf = j => {
+    const at = j.root || j.cwd || '', inApp = path.isAbsolute(at) && platform.inside(at, path.resolve(__dirname, '..')); // 改的就是回环程序自己时不放宽名字
+    const why = phoneBlockOf(j, true), named = why.some(r => NAME_RISK.test(r));
+    return why.filter(r => ![pipe.NO_REVIEWER, pipe.NO_FINAL, TEMP_VERIFY].includes(r) && !NAME_RISK.test(r) && !PHONE_LOOK.some(re => re.test(r)))
+      .concat(named ? mergeFileRisks(j.files || [], { ...mergeOptions(j.files || [], j.lock, jobPlatform(j)), block: '', phone: !inApp }).filter(r => NAME_RISK.test(r)) : []);
+  };
+  const phoneBlockOf = (j, app = false) => j.status === 'conflict' ? ['有冲突'] : risks(j).filter(r => r !== requestedReview && r !== NO_CHECK && !scopeMod.isLinesRisk(r))
+    .concat(j.status === 'awaiting' && !pipe.readyToApprove(j, false, app) ? ['流程还没走到批准这一步'] : []);
   function assess(j) {
     const why = [];
     if (j.usedRound) why.push(`用的是第 ${j.usedRound} 轮的改动（之后 ${j.round - j.usedRound} 轮已撤掉）`);
@@ -2445,7 +2458,7 @@ const procCpu = require('./proc-cpu.js');
       const spec = makeApplySpec(j, bytes, hash, commit);
       // 排入合并队列前再次核对手机和单子风险。批准已有改动不要求文件夹允许直接开跑。
       phoneCheck?.();
-      if (phoneCheck && (j.status !== 'awaiting' || !j.files?.length || phoneBlockOf(j).length))
+      if (phoneCheck && (j.status !== 'awaiting' || !j.files?.length || appBlockOf(j).length))
         throw Object.assign(Error('这一步要到电脑上做'), { status: 403 });
       return node.apply(spec, manual);
     });
@@ -2536,7 +2549,7 @@ const procCpu = require('./proc-cpu.js');
   // 终审：作者和预审者之外再换一家只读看一遍；不通过或没人可审都记成要你看的原因。合并仍由你批准。
   async function finalReview(t) {
     const res = await createReviewJob(t, { final: true, via: '自动终审', titlePrefix: '终审' });
-    if (!res) { t.reviewRisk = '没有第三家执行者可以终审，请你看过改动再批准'; log(t, t.reviewRisk); save(); return event(t, `${t.title}：${t.reviewRisk}`); }
+    if (!res) { t.reviewRisk = pipe.NO_FINAL; log(t, t.reviewRisk); save(); return event(t, `${t.title}：${t.reviewRisk}`); }
     log(t, `已派 ${nodeRunners[res.executor].name} 终审 → ${res.job.id}`); save();
   }
   async function finalDone(r) {
@@ -4566,7 +4579,7 @@ const procCpu = require('./proc-cpu.js');
     saveAuthState();
     if (!old || Date.now() - old.at > 6 * 3600e3) {
       const rec = { t: Date.now(), ev: 'Flow', sess: '', cwd: '', msg: `${node ? '节点 ' + node + ' · ' : ''}${AUTH_NAME[ex] || ex}${acc ? '（账号 ' + acc + '）' : ''} 没登录或登录过期了，到「AI 账号」页登录一下`, slot: '', sid: 'auth-' + k };
-      fs.appendFile(path.join(CONF_DIR, 'events.jsonl'), JSON.stringify(rec) + '\n', () => {});
+      appendJsonLine(path.join(CONF_DIR, 'events.jsonl'), rec);
     }
     return true;
   }
@@ -5917,7 +5930,7 @@ const procCpu = require('./proc-cpu.js');
         }
       };
       const block = async j => {
-        const why = phoneBlockOf(j);
+        const why = appBlockOf(j);
         if (j.status === 'awaiting' && !j.files?.length) why.push('没能核对这次改动');
         if (!why.length && j.files?.length) {
           try {
@@ -6243,7 +6256,7 @@ const procCpu = require('./proc-cpu.js');
         throw e;
       }
       if (!res) {
-        throw fault(409, isFinal ? '没有第三家执行者可以终审，请你看过改动再批准' : pipe.NO_REVIEWER);
+        throw fault(409, isFinal ? pipe.NO_FINAL : pipe.NO_REVIEWER);
       }
       log(j, `手动派 ${nodeRunners[res.executor].name} ${isFinal ? '终审' : '审查'} → ${res.job.id}`);
       save();
@@ -7829,7 +7842,7 @@ const procCpu = require('./proc-cpu.js');
           previewCut, patchError, ...(patchFull && { patchFull }), sid: j.sid || '', root: j.root || '', ...(j.outputs && { outputList: j.outputs }),
           ...(j.recipeRun && { recipeRun: j.recipeRun }), ...(j.deferredExtra && actor === 'you' && { deferredExtra: j.deferredExtra }),
           ...shotDetail(j, actor),
-          ...(mobile && ['awaiting', 'conflict'].includes(j.status) && { phoneBlock: [...phoneBlockOf(j), ...(phoneWhy ? [phoneWhy] : []), ...(actor === 'phone' && (!hash || patchError) ? ['没能核对这次改动'] : [])] }),
+          ...(mobile && ['awaiting', 'conflict'].includes(j.status) && { phoneBlock: [...(actor === 'phone' ? appBlockOf : phoneBlockOf)(j), ...(phoneWhy ? [phoneWhy] : []), ...(actor === 'phone' && (!hash || patchError) ? ['没能核对这次改动'] : [])] }),
           tok: j.tok || null, cost: j.gateway?.amount ?? usageMod.costOf(j) ?? null, ...(j.gateway?.amount != null && { costCur: 'CNY' }) }]; // D24：网关单金额是人民币，其余按 API 标价估的美元
       }
       if (p === '/flow/action' && M === 'POST') {
@@ -7944,13 +7957,13 @@ const procCpu = require('./proc-cpu.js');
           const why = !phoneApproval && cfg.mcpApprove === false ? ['你已关闭「Claude 可批准低风险单」'] : risks(j);
           // 已绑定用户亲点可满足「先给你看」。任何其他风险、旧补丁或流程人工审查仍须窗口。
           // 手机能不能批和卡片上显示的同一套规则（phoneBlockOf）：「未自动检查」不拦，冲突标记 / 其他风险照旧回电脑（U8）
-          if (phoneApproval && (b.commit || phoneBlockOf(j).length)) return [403, { error: '请到电脑控制台操作' }];
+          if (phoneApproval && (b.commit || (actor === 'phone' ? appBlockOf : phoneBlockOf)(j).length)) return [403, { error: '请到电脑控制台操作' }];
           if (!phoneApproval && why.length) return [403, { error: '请转告用户到控制台任务详情核对改动并点「批准并合并」：' + why.join('；') }];
         }
         if (['reject', 'rework', 'revert', 'retry'].includes(b.action)) j.userActed = Date.now(); // 处理过的单不再自动返工
         if (b.action === 'approve') {
           if (j.status !== 'awaiting' && j.status !== 'conflict') throw new Error('这个任务不在等批准');
-          if (!pipe.readyToApprove(j, signedWindow)) {
+          if (!pipe.readyToApprove(j, signedWindow, actor === 'phone')) {
             if (mobile) return [403, { error: '请到电脑控制台操作' }];
             throw new Error('请到控制台查看流程进度，在任务详情出现「批准并合并」后核对改动');
           }

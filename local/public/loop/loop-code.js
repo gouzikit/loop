@@ -1435,7 +1435,7 @@
         acts = `<div class="cm-card-a"><button type="button" class="btn sm primary" data-cm="approve" ${bind(a.aid)} data-v="allow">批准</button>${sessOk ? `<button type="button" class="btn sm" data-cm="approve" ${bind(a.aid)} data-v="allow_session" title="这个会话里同类的操作都不再问">本会话都允许</button>` : ''}<button type="button" class="btn sm ghost" data-cm="approve" ${bind(a.aid)} data-v="reject">拒绝</button>${reasonBtn}</div>${reasonBox}`;
       }
       h += `<div class="cm-card cm-approve" role="alertdialog" aria-labelledby="cm-ap-h"><div class="h" id="cm-ap-h">${window.lpNeedIc || ''}<b>${esc(a.title || '要你批准')}</b><span class="muted">${esc(a.tool || '')}</span></div>
-        ${riskLine}${a.command ? `<pre class="cm-cmd">${esc(a.command)}</pre>` : ''}${a.file ? `<p class="mono">${esc(a.file)}</p>` : ''}${a.detail && a.detail !== a.command ? `<pre class="cm-detail">${esc(a.detail)}</pre>` : ''}
+        ${riskLine}${a.command ? `<pre class="cm-cmd">${esc(a.command)}</pre>` : ''}${a.file ? `<p class="mono">${esc(a.file)}</p>` : ''}${a.args ? `<pre class="cm-cmd">${esc(a.args)}</pre>` : a.detail && a.detail !== a.command ? `<pre class="cm-detail">${esc(a.detail)}</pre>` : ''}
         ${acts}</div>`;
     }
     const qq = s.pendingQuestion;
@@ -1786,16 +1786,18 @@
     }
     b.hidden = !allow;
     // 点不了时悬停说清为什么（输入框锁着的原因已经写在占位文字里）；挂着行批注时没写字也能发（批注随这一句发出）
-    UX.whyOff(b, !allow ? '这一步要到电脑上做' : busy ? '正在发送…' : CM.err ? '会话没读出来，先重新读取' : t.disabled ? t.placeholder || '现在不能发'
+    UX.whyOff(b, !allow ? noSendWhy() : busy ? '正在发送…' : CM.err ? '会话没读出来，先重新读取' : t.disabled ? t.placeholder || '现在不能发'
       : !(t.value.trim() || activePend().length || vnList(CM.id).length) ? '先写要说的话，或附上文件' : '');
     paintVNotes();
   }
+  // 手机发不了消息：多半是用浏览器扫码配的对，说清楚怎么换，不只说一句「到电脑上做」。
+  const noSendWhy = () => (inPhone() && !pCan('POST', '/flow/code/session', 'send') ? '浏览器配对只能看，在电脑上点「用回环 App 扫码」重新配对就能发' : '这一步要到电脑上做');
   function paintComposer() {
     const s = S0(), t = $id('cm-input'); if (!t) return;
     const allow = canComposeNow(s);
     const lock = !allow || Boolean(s && (s.dirMissing || s.terminalOpen));
     t.disabled = lock;
-    t.placeholder = !allow ? '这一步要到电脑上做' : !s ? (CM.id ? '读取中…' : '描述任务或提出问题（@ 引用文件，/ 命令和模板）') : s.dirMissing ? '工作目录不在了：这个会话只能看历史' : s.nodeTerm ? '终端里正在聊：聊完点上面的「聊完了，补回来」再在这里发' : s.terminalOpen ? '终端里正在聊：关掉终端窗口再回来发'
+    t.placeholder = !allow ? noSendWhy() : !s ? (CM.id ? '读取中…' : '描述任务或提出问题（@ 引用文件，/ 命令和模板）') : s.dirMissing ? '工作目录不在了：这个会话只能看历史' : s.nodeTerm ? '终端里正在聊：聊完点上面的「聊完了，补回来」再在这里发' : s.terminalOpen ? '终端里正在聊：关掉终端窗口再回来发'
       : s.hasPendingPlan ? '说说计划哪里要改（还是计划档，不会动文件）……' : s.running && s.queueHold ? '发送后会留在待发列表，已暂停自动发送' : s.running ? '它还在做，发出的消息会排队，做完自动发' : '接着说……（@ 引用文件，/ 命令和模板）  ' + UX.keyHint(UX.sendMode(get('lp.sendKey', '')));
     const attBtn = $id('cm')?.querySelector?.('[data-cm="attach"]');
     if (attBtn) {

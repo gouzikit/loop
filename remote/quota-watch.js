@@ -10,7 +10,7 @@
 const fs = require('fs');
 const fsp = fs.promises;
 const path = require('path');
-const { writeJson } = require('./jsonfile.js');
+const { writeJson, appendJsonLine } = require('./jsonfile.js');
 const bjt = require('./time.js'); // 北京时间格式化（VPS 系统时区不一定是北京）
 
 const TICK = 5 * 60e3;
@@ -35,7 +35,7 @@ module.exports = function quotaWatch({ CONF_DIR, listSlotNames, slotInfo, usage,
 
   function emit(msg) {
     const rec = { t: now(), ev: 'Notify', title: '额度提醒', sess: '', cwd: '', msg: msg.slice(0, 300), slot: '' };
-    fs.appendFile(path.join(CONF_DIR, 'events.jsonl'), JSON.stringify(rec) + '\n', () => {});
+    appendJsonLine(path.join(CONF_DIR, 'events.jsonl'), rec);
   }
 
   // Claude 用量两种格式都认：新格式 limits[]，旧格式 five_hour / seven_day

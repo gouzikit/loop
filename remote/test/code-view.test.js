@@ -34,6 +34,25 @@ function initRepo(dir) {
   git(dir, 'commit', '-qm', 'initial');
 }
 
+test('写回用户文件前核对快照内容：取回空的或残缺的重取一次，还不对就报错且不动原文件', async t => {
+  const dir = mkTemp(t);
+  git(dir, 'init', '-q');
+  git(dir, 'config', 'user.name', 'test'); git(dir, 'config', 'user.email', 'test@example.com');
+  fs.writeFileSync(path.join(dir, 'a.js'), 'const v = 2;\n');
+  git(dir, 'add', '.'); git(dir, 'commit', '-qm', 'one');
+  const oid = git(dir, 'rev-parse', 'HEAD:a.js'), real = codeView.makeGit(dir);
+  let calls = 0;
+  const once = async args => (++calls === 1 ? Buffer.alloc(0) : real(args));
+  assert.equal((await codeView.readBlob(once, oid)).toString(), 'const v = 2;\n');
+  assert.equal(calls, 2);
+  await assert.rejects(codeView.readBlob(async args => (await real(args)).subarray(0, 5), oid), /内容不完整/);
+
+  // 真的空文件照常放行
+  fs.writeFileSync(path.join(dir, 'empty.txt'), '');
+  git(dir, 'add', '.'); git(dir, 'commit', '-qm', 'two');
+  assert.equal((await codeView.readBlob(real, git(dir, 'rev-parse', 'HEAD:empty.txt'))).length, 0);
+});
+
 test('Code 差异三个范围按原名和新名整块剔除私密文件及二进制正文，保留子目录下的正常文本', async t => {
   const repo = mkTemp(t), sub = path.join(repo, '项目 A');
   require('./helpers/git-fixture.js').gitRepo(repo, {

@@ -46,7 +46,7 @@ const RISKY = [
   [CODE_SETTINGS, SETTINGS_RISK],
 ];
 
-function mergeFileRisks(files, { protectedPaths = [], platformName = process.platform, block = mergeBlock(files), locked = [], hidePaths = false } = {}) {
+function mergeFileRisks(files, { protectedPaths = [], platformName = process.platform, block = mergeBlock(files), locked = [], hidePaths = false, phone = false } = {}) {
   const why = [];
   const paths = files.flatMap(f => [f.from, f.path].filter(Boolean));
   const key = p => {
@@ -57,14 +57,14 @@ function mergeFileRisks(files, { protectedPaths = [], platformName = process.pla
     if (hits.length) why.push(hidePaths ? label : label + '：' + hits.slice(0, 3).join('、'));
   }
   if (locked.length) why.push('改了锁定的验收文件' + (hidePaths ? '' : '：' + locked.join('、')));
-  for (const [re, label] of RISKY) report(label, paths.filter(p => re.test(key(p))));
+  for (const [i, [re, label]] of RISKY.entries()) report(label, paths.filter(p => (phone && !i ? phoneSecretFile(key(p)) : re.test(key(p)))));
   if (block && !why.some(item => item.startsWith(block))) why.push(block);
   // 配置只追加仓库相对路径，不能移除内置保护。
   const extra = Array.isArray(protectedPaths) ? protectedPaths : [];
   const protectedKeys = [...PROTECTED, ...extra].filter(p => typeof p === 'string' && p).map(key);
   report('改了受保护的文件', paths.filter(p => {
     const name = key(p);
-    return PROTECTED_NAME.test(name) || protectedKeys.some(s => name === s || name.startsWith(s + '/'));
+    return !phone && PROTECTED_NAME.test(name) || protectedKeys.some(s => name === s || name.startsWith(s + '/'));
   }));
   return why;
 }
@@ -73,6 +73,20 @@ const PATCH_SUDO_FIREWALL = new RegExp('^(?:[+ -].*)?' + SUDO_FIREWALL.source, '
 
 // Code 手机卡的「允许一次」。不改变 Flow 的风险表、Claude 白名单、文件引用和会话授权。
 // 只看卡上写明的内容，不展开变量、不执行命令，也不猜脚本、包管理器内部会读哪些文件。
+// 手机上认「这是不是凭据文件」（12-26 用户定：一般的都要能在手机上批）。只认真正存凭据的：.env、密钥和证书、
+// 名字带 secret / token 之类的数据文件。login.js、tokens.css、password-form.vue 这些源码不算。
+const SECRET_WORD_RE = /secret|credential|passw(?:or)?d|(?:^|[._-])(?:tokens?|api[-_]?keys?)(?=$|[._*?-])/;
+const SECRET_DATA_RE = /^(?:[^.]*|.*\.(?:json[c5]?|ya?ml|toml|ini|conf|cfg|config|txt|csv|xml|properties|env|db|sqlite3?|bak|enc|gpg|[^.]*[*?][^.]*))$/;
+const ENV_SAMPLE_RE = /^\.env[._-](?:[\w-]+[._-])?(?:example|sample|template)$/;
+function phoneSecretFile(rel) {
+  const segs = String(rel).toLowerCase().split('/'), base = segs.pop() || '';
+  if (ENV_SAMPLE_RE.test(base)) return false;
+  if (/^\.env(?:$|[._*?-])|\.(?:pem|key|p12|pfx|jks|keystore|kdbx?|ppk)$|^id_(?:rsa|dsa|ecdsa|ed25519)/.test(base) || segs.includes('.ssh')) return true;
+  if (/^auth\.(?:json|ya?ml|toml)$/.test(base)) return true;
+  if (!SECRET_DATA_RE.test(base) || /design[-_.]?tokens?/.test(base)) return false;
+  return SECRET_WORD_RE.test(base) || segs.some(s => /^(?:secrets?|credentials?|passwords?|tokens?)$/.test(s));
+}
+
 const PRIVATE = '涉及密钥、账号或私人设置';
 const CONTROL = '涉及回环自己的程序、配对或设置';
 const SYSTEM = '这条命令要改系统设置或使用管理员权限';
@@ -1022,6 +1036,17 @@ function checkContainment(target, isMutate, appCanon, extraCanons, cwd, { checkA
   }
   return ancestorHit ? ANCESTOR_SCOPE : '';
 }
+// 目标落在回环自己的程序目录里时，返回它在里面的相对路径。没给工作目录就没法确认，按在里面算。
+function appRelative(cwd, file, relative) {
+  if (!cwd) return relative;
+  const app = canonicalFsPath(APP_ROOT_RAW);
+  const target = canonicalFsPath(isLocalAbsPath(file) ? file : joinFsPath(cwd, relative || file));
+  // code-session 传来的工作目录可能去掉了盘符
+  for (const base of isWinDrivePath(app) && !isWinDrivePath(target) ? [app, app.slice(2)] : [app]) {
+    if (pathInside(target, base)) return target.slice(base.length).replace(/^\/+/, '');
+  }
+  return '';
+}
 function checkKeyRules(key, relative, file, { isMutate, kind, skipProtectedName, extra, cwd, skipIncomplete = false }) {
   for (let i = skipIncomplete ? 1 : 0; i < PHONE_PATH_RULES.length; i++) {
     const [, pattern, reason] = PHONE_PATH_RULES[i];
@@ -1031,9 +1056,10 @@ function checkKeyRules(key, relative, file, { isMutate, kind, skipProtectedName,
   if (isMutate && /(?:^|\/)\.(?:config|docker)$/.test(key)) return PRIVATE;
   // 私人目录和回环代码按完整位置认。文件名里的 token、install 等只看明写的部分，
   // 否则在名为 tokenizer 的普通项目里，连 npm test 也会被当成读取凭据。
-  if (key && (SECRET_PATH.test(key) || isPrivatePath(key)) || relative && RISKY[0][0].test(relative)) return PRIVATE;
+  if (key && (SECRET_PATH.test(key) || isPrivatePath(key) && !ENV_SAMPLE_RE.test(key.slice(key.lastIndexOf('/') + 1))) || relative && phoneSecretFile(relative)) return PRIVATE;
+  // auth、login、update 这类名字只在回环自己的程序目录里才算受保护，别的项目里就是普通文件。
   // 普通子命令（如 npm install）不是 install 文件。明确作为读写目标的裸文件名仍要检查。
-  if (!skipProtectedName && relative && (kind !== 'argument' || /[./]/.test(file)) && PROTECTED_NAME.test(relative)) return CONTROL;
+  if (!skipProtectedName && file && (kind !== 'argument' || /[./]/.test(file)) && PROTECTED_NAME.test(appRelative(cwd, file, relative))) return CONTROL;
 
   const full = '/' + key + '/';
   // 明写了目录和通配文件名时，不能用 remote/agent.* 绕过。普通的 remote/*.md 仍可读。
@@ -1521,6 +1547,49 @@ function phonePathBlock(file, opts = {}) {
   } catch {
     return CONTROL;
   }
+}
+
+// 命令和文件以外的工具（网页、搜索、MCP）：参数整段摆在卡片上，看完就能批一次。
+// 对外发送、发布、删除、付款这类退不回来的，和参数里写到密钥或回环自己的，仍回电脑。
+const TOOL_ACT_RE = /(?:^|_)(?:send|reply|post|tweet|email|publish|deploy|release|merge|push|upload|submit|comment|delete|remove|destroy|drop|purge|transfer|pay|purchase|refund|grant|revoke|invite|share|create_or_update|create_(?:issue|pull|pr|repo\w*|branch|event))(?:$|_)/;
+const TOOL_RUN_RE = /(?:^|_)(?:exec|execute|run_code|shell|ssh|terminal|eval)(?:$|_)/;
+const TOOL_PATH_KEY_RE = /(?:^|_)(?:path|paths|file|files|filename|dir|directory|folder|cwd|root|source|destination)$/;
+const toolWords = name => String(name).replace(/([a-z\d])([A-Z])/g, '$1_$2').replace(/[^A-Za-z\d]+/g, '_').toLowerCase();
+// checkPath：文件和文件夹参数的完整核对（在项目里、不是链接），返回空串才算过。
+function phoneToolBlock(tool, args, scope = {}, checkPath = null) {
+  const words = toolWords(tool);
+  if (TOOL_ACT_RE.test(words)) return '这一步会对外发送、发布或删除';
+  if (TOOL_RUN_RE.test(words)) return '这个工具会直接运行代码';
+  let input;
+  try { input = JSON.parse(args); } catch { return '手机上看不到这一步的完整内容'; }
+  const walk = (v, name, depth) => {
+    if (depth > 12) return PARTIAL;
+    if (Array.isArray(v)) {
+      for (const x of v) { const why = walk(x, name, depth + 1); if (why) return why; }
+      return '';
+    }
+    if (v && typeof v === 'object') {
+      for (const [k, x] of Object.entries(v)) {
+        const why = walk(x, toolWords(k), depth + 1) || INCOMPLETE.test(k) && PARTIAL;
+        if (why) return why;
+      }
+      return '';
+    }
+    if (typeof v !== 'string' || !v.trim()) return '';
+    const text = v.trim();
+    if (INCOMPLETE.test(v)) return PARTIAL;
+    if (/^(?:command|cmd|command_line|script)$/.test(name)) return phoneCommandBlock(v, null, scope);
+    if (/^https?:\/\//i.test(text)) return /["$\x60\\\s]/.test(text) ? PARTIAL : phoneCommandBlock('curl "' + text + '"', null, { ...scope, shell: 'posix' });
+    const file = text.replace(/^file:\/\/\/?(?=[A-Za-z]:|\/)/i, '');
+    const located = TOOL_PATH_KEY_RE.test(name) || file !== text || /^(?:[A-Za-z]:[\\/]|~|\.\.?[\\/]|\\\\)/.test(file);
+    if (located) {
+      if (/\n/.test(file)) return PARTIAL;
+      return phonePathBlock(file, { ...scope, kind: 'argument' }) || file !== '.' && checkPath?.(file) || '';
+    }
+    if (text.length < 300 && !/\s/.test(text) && /[\\/]|^\.|^[\w-]+\.\w+$/.test(text)) return phonePathBlock(text, { ...scope, kind: 'argument' });
+    return SECRET_PATH.test(text) ? PRIVATE : '';
+  };
+  try { return walk(input, '', 0); } catch { return PARTIAL; }
 }
 
 const DELETE_TOOL_RE = /(?:^|[\s/;|&({])(remove-item|ri|rm|del|erase|rd|rmdir)(?:\.exe)?(?=[\s/<>]|\.\.|$)/gi;
@@ -3239,7 +3308,83 @@ function unwrapCommandIdx(toks, startIdx = 0) {
 }
 
 // 检查每段开头命令词，以及 sudo/env/xargs/timeout/stdbuf 等包装器后面的命令词是否藏了变量、命令替换或转义。
-function checkHiddenCommandWords(events, { fromQuotedArg = false } = {}) {
+// PowerShell 的 if / foreach / while / try 和 $x = … 摊平成一条条普通命令，条件、每个分支、等号右边都照常逐条核对。
+// 只在看得出是 PowerShell 时用。分支里换目录、有转义或 here-string、括号对不上的，原样返回，照旧回电脑。
+const PS_HINT_RE = /(?:^|[;{(\s])\$(?:script:|global:)?[A-Za-z_]\w*\s*\+?=(?!=)|\$LASTEXITCODE\b|\$_\b|\b(?:Get|Set|Test|Select|Where|ForEach|Write|Out|New|Remove|Start|Sort|Measure|Copy|Move|Join|Split|ConvertTo|ConvertFrom)-[A-Z]\w+|\bforeach\s*\(|\b(?:if|while)\s*\([^)]*\)\s*\{/;
+const PS_FLAT_BAIL_RE = /<<|@['"]|[\x60\0]|(?:^|\s)#|\b(?:function|filter|read|then|fi|done|esac)\b|(?:^|[\s;{(])[A-Za-z_]\w*=/i;
+const PS_MOVE_RE = /\b(?:cd|chdir|pushd|popd|set-location|sl|push-location|pop-location)\b/i;
+// & $x、. $x、Start-Process $x、node -e $x 是把变量内容当程序跑，照旧回电脑（分词会把 & 当分隔符，所以在这里看原文）。
+const PS_CALL_RE = /&\s*[$(]|(?:^|[\s;{(|])\.\s*[$(]|(?:^|[\s;{(|])(?:start-process|saps|start|invoke-command|icm|start-job|sajb|foreach-object|foreach|where-object|%|\?|-e|-c|-p|-r|--eval|--print|--require)\s+(?:-\w+\s+)*["']?\$/i;
+function isPowerShellText(raw) { return PS_HINT_RE.test(raw) && !PS_FLAT_BAIL_RE.test(raw) && !PS_CALL_RE.test(raw); }
+function closePs(s, i) {
+  // s[i] 是 ( 或 {，返回配对的位置，对不上返回 -1
+  const stack = [];
+  for (; i < s.length; i++) {
+    const ch = s[i];
+    if (ch === "'" || ch === '"') {
+      i = s.indexOf(ch, i + 1);
+      if (i < 0) return -1;
+    } else if (ch === '(' || ch === '{') stack.push(ch === '(' ? ')' : '}');
+    else if (ch === ')' || ch === '}') {
+      if (stack.pop() !== ch) return -1;
+      if (!stack.length) return i;
+    }
+  }
+  return -1;
+}
+function flattenPowerShell(s, depth = 0) {
+  if (depth > 8) return null;
+  let out = '', i = 0, blocks = false;
+  while (i < s.length) {
+    const gap = /^[\s;]+/.exec(s.slice(i));
+    if (gap) { out += gap[0]; i += gap[0].length; continue; }
+    const rest = s.slice(i);
+    const assign = /^\$(?:script:|global:)?[A-Za-z_]\w*\s*\+?=(?!=)\s*/i.exec(rest);
+    if (assign) { i += assign[0].length; continue; }
+    const head = /^(if|elseif|while|foreach)\s*(?=\()/i.exec(rest) || /^(else|try|finally|catch)\s*(?:\[[\w.]+\]\s*)?(?=\{)/i.exec(rest);
+    if (head) {
+      blocks = true;
+      i += head[0].length;
+      if (s[i] === '(') {
+        const end = closePs(s, i);
+        if (end < 0) return null;
+        let cond = s.slice(i + 1, end).trim();
+        if (/^foreach$/i.test(head[1])) cond = cond.replace(/^\$[A-Za-z_]\w*\s+in\s+/i, '');
+        const not = /^(?:!|-not\b)\s*\(/i.exec(cond);
+        if (not && closePs(cond, not[0].length - 1) === cond.length - 1) cond = cond.slice(not[0].length, -1).trim();
+        out += cond + ' ; ';
+        i = end + 1;
+        while (/\s/.test(s[i] || '')) i++;
+      }
+      if (s[i] !== '{') return null;
+      const end = closePs(s, i);
+      const body = end < 0 ? null : flattenPowerShell(s.slice(i + 1, end), depth + 1);
+      if (body === null) return null;
+      out += body + ' ; ';
+      i = end + 1;
+      if (/^\s*[|&,.]/.test(s.slice(i))) return null;
+      continue;
+    }
+    // 普通语句：照抄到本层的分号或换行。
+    for (; i < s.length && s[i] !== ';' && s[i] !== '\n'; i++) {
+      const ch = s[i];
+      if (ch === '}' || ch === ')') return null;
+      const end = ch === "'" || ch === '"' ? s.indexOf(ch, i + 1) : ch === '(' || ch === '{' ? closePs(s, i) : i;
+      if (end < 0) return null;
+      out += s.slice(i, end + 1);
+      i = end;
+    }
+  }
+  return blocks && PS_MOVE_RE.test(s) ? null : out;
+}
+// PowerShell 里单独一个 $x、$x.Count 只是取值，$x = … 是赋值，都不会把变量内容当命令跑（要跑得写 & $x）。
+// bash 里 $x 会直接运行，所以看不出是 PowerShell 时不走这条。
+const PS_VALUE_RE = /^\(?\$(?:script:|global:)?[A-Za-z_]\w*(?:\.[A-Za-z_]\w*|\[-?\d+\])*\)?$/;
+function isPsValue(toks, i) {
+  if (!PS_VALUE_RE.test(toks[i].raw) || i > 0 && !SHELL_KEYWORDS.has(toks[i - 1].raw)) return false;
+  return i + 1 === toks.length || /^-(?:eq|ne|gt|ge|lt|le|like|match|notmatch|contains|in|and|or)$/i.test(toks[i + 1].raw);
+}
+function checkHiddenCommandWords(events, { fromQuotedArg = false, powershell = false } = {}) {
   let varReason = '';
   for (const ev of events) {
     if (ev.type !== 'cmd') continue;
@@ -3249,6 +3394,7 @@ function checkHiddenCommandWords(events, { fromQuotedArg = false } = {}) {
       while (i < toks.length && (/^[A-Za-z_]\w*=/.test(toks[i].raw) || PS_ENV_ASSIGN_RE.test(toks[i].raw) || toks[i].raw === '!' || toks[i].raw === '&' || toks[i].raw === '.' || SHELL_KEYWORDS.has(toks[i].raw))) i++;
       if (i >= toks.length) break;
       const tok = toks[i];
+      if (powershell && isPsValue(toks, i)) break;
       if (HIDDEN_CMD_WORD.test(tok.raw)) {
         if (!fromQuotedArg || /\\x/i.test(tok.raw)) return HIDDEN;
         if (!varReason) varReason = VAR_PARTIAL;
@@ -4130,8 +4276,10 @@ function phoneCommandBlock(command, checkDir, scope = {}, depth = 0) {
       return '';
     }
     // PowerShell 也把弯引号当引号、把几种长横线当开关前缀。递归删除检查和规则表用同一份归一结果。
-    const raw = (shell ? joinShellLines(command, shell) : command)
+    const source = (shell ? joinShellLines(command, shell) : command)
       .replace(/[\u2018-\u201b]/g, "'").replace(/[\u201c-\u201f]/g, '"').replace(/[\u2013-\u2015]/g, '-');
+    const powershell = !cmdMode && (!shell || shell === 'powershell') && isPowerShellText(source);
+    const raw = powershell && flattenPowerShell(source) || source;
     const parsed = tokenizeShell(raw, { isWin: fsCtx.isWin, cmdMode });
     if (parsed.unclosed) return PARTIAL;
     // 只看命令词法层的 function name、name () 和 alias。提交说明、heredoc 正文里的示例不算定义。
@@ -4152,7 +4300,7 @@ function phoneCommandBlock(command, checkDir, scope = {}, depth = 0) {
     const dlExecWhy = checkDownloadAndExec(parsed.events, raw, { isWin: fsCtx.isWin });
     if (dlExecWhy) return dlExecWhy;
 
-    const hiddenWhy = checkHiddenCommandWords(parsed.events, { fromQuotedArg });
+    const hiddenWhy = checkHiddenCommandWords(parsed.events, { fromQuotedArg, powershell });
     if (hiddenWhy && hiddenWhy !== VAR_PARTIAL) return hiddenWhy;
 
     if (parsed.ambiguousQuote) return PARTIAL;
@@ -4993,4 +5141,4 @@ function apply(home, b) {
 
 module.exports = { checkRule, rulesHash, targetFile, currentAllow, merge, apply, MAX_RULES, MAX_FS_CALLS,
   DANGER_BASH, SECRET_PATH, PROTECTED, PROTECTED_NAME, RISKY, SUDO_FIREWALL, PATCH_SUDO_FIREWALL,
-  mergeBlock, mergeFileRisks, phoneCommandBlock, phonePathBlock };
+  mergeBlock, mergeFileRisks, phoneCommandBlock, phonePathBlock, phoneToolBlock, PHONE_CONTROL };

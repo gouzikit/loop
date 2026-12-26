@@ -16,7 +16,7 @@ const { inside } = require('./platform/index.js');
 const fs = require('fs');
 const fsp = fs.promises;
 const path = require('path');
-const { loadJsonState, isRows } = require('./jsonfile.js');
+const { loadJsonState, isRows, appendJsonLine } = require('./jsonfile.js');
 const { category } = require('./flow-size.js');
 const picker = require('./flow-chat-pick.js');
 const codeFork = require('./code-fork.js');
@@ -684,7 +684,7 @@ module.exports = function flowChat({ HOME, CONF_DIR, NAME_RE, accounts, usage, l
       } else if (!(c.queue && c.queue.length && !c.queueHold)) {
         // 回完一轮：发一条事件（控制台在后台时弹 Windows 通知，开了手机提醒的推到手机）
         const rec = { t: Date.now(), ev: 'Chat', sess: '', cwd: c.cwd || '', msg: '本轮已结束，请到控制台查看', slot: c.slot || '', sid: c.id };
-        fs.appendFile(path.join(CONF_DIR, 'events.jsonl'), JSON.stringify(rec) + '\n', () => {});
+        appendJsonLine(path.join(CONF_DIR, 'events.jsonl'), rec);
       }
       c.upd = Date.now(); save();
       // 排队的下一条接着发（手动模式 queueHold 时不自动出队，除非 queue-send / steer 明确触发）
