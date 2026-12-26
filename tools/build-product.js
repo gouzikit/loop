@@ -44,7 +44,7 @@ const SIGN_KEY = process.env.VPSC_SIGN_KEY || path.join(require('os').homedir(),
 const PUB_FILE = path.join(ROOT, 'product', 'update-pubkey.pem');
 let signKey, pubkey;
 // 只暂存时默认无需私钥；显式提供了现有发行私钥，可单独验收签过名的内置插件。
-if (keyless) pubkey = fs.readFileSync(PUB_FILE, 'utf8');
+if (keyless) pubkey = fs.readFileSync(PUB_FILE, 'utf8').replace(/\r\n/g, '\n'); // GitHub 上检出的是 CRLF，写进程序包的要和本机打的一样
 else if (!stageOnly || process.env.VPSC_SIGN_KEY && fs.existsSync(SIGN_KEY)) {
   if (!stageOnly && !fs.existsSync(SIGN_KEY)) {
     if (fs.existsSync(PUB_FILE)) { console.error(`找不到更新签名私钥 ${SIGN_KEY}（product/update-pubkey.pem 已存在，重新生成会让老用户收不到更新）。从备份恢复它，或设 VPSC_SIGN_KEY。`); process.exit(1); }
