@@ -1,0 +1,12 @@
+# 发布记录
+
+每一版都由 GitHub Actions 从本仓库的源码打包，这张表也由它自动写。下载后可以自己核对：
+
+```powershell
+Get-FileHash .\Loop-Setup-<版本>.exe          # 和表里的 SHA-256 比
+gh attestation verify .\Loop-Setup-<版本>.exe -R gouzikit/loop   # 确认是从本仓库打出来的
+```
+
+| 版本 | 日期 | 源码提交 | 安装包 SHA-256 | 代码签名 | 打包记录 |
+|---|---|---|---|---|---|
+| 1.2.80 | 2026-12-26 | `f68de6a83b9f` | `cd43ea397bf088c4b7ac5172b9fca5da0d45d924ccf08ff2a0b6a0da6c1ffdf9` | 未签 | [查看](https://github.com/gouzikit/loop/actions/runs/51899337543) |
