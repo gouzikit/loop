@@ -80,7 +80,7 @@ On the computer, open **设置 → 高级 → 手机接力** (Settings → Advan
 | Approve most other everyday commands | No | Yes |
 | Allow a new folder, loosen permissions, undo a merged Flow job, approve high-impact commands, change accounts or pairing | On the computer only | On the computer only |
 
-The browser gets fewer permissions because its page is served by the cloud. If that server were compromised, it could serve a page that misuses the phone's key. The app carries its own code and verifies the signature of any update. It isn't attached to Releases yet; to build it, see [product/mobile/README.md](product/mobile/README.md) (in Chinese).
+The browser gets fewer permissions because its page is served by the cloud. If that server were compromised, it could serve a page that misuses the phone's key. The app carries its own code and verifies the signature of any update. **[Download the Android app](https://dl.dogclass.cn/loop/android/loop-latest.apk)** (APK, about 16 MB), or build it yourself with [product/mobile/README.md](product/mobile/README.md) (in Chinese).
 
 Messages are encrypted with AES-256-GCM. The key travels in the QR code, after the `#`, and is not sent to the relay. The relay forwards ciphertext and keeps it in memory for at most 3 minutes. You can pair up to 3 phones per computer, and each pairing lasts 30 days. No cloud account is needed, although signing in raises the buffer limit.
 

@@ -193,6 +193,7 @@ test('发安装包：核证书、不许倒退；清单签名、下载地址在�
   assert.equal(m.url, DL + 'android/loop-1.2.21.apk');
   assert.ok(!DL.includes('aliyuncs.com'), '安装包不能走 OSS 默认域名下载（ApkDownloadForbidden）');
   assert.ok(b.objs.get('android/loop-1.2.21.apk').equals(fakeApk(cert)));
+  assert.ok(b.objs.get('android/loop-latest.apk').equals(fakeApk(cert)), '固定下载地址是同一个包');
   assert.equal(b.puts[0][2]['x-oss-meta-sha256'], sha(fakeApk(cert)));
   await assert.rejects(publishApk({ io: b.io, key: privateKey, pubkey: PUB, file, cert: fp, log: quiet }), /--force/);
   const old = path.join(dir, 'loop-android-1.2.19-release.apk');

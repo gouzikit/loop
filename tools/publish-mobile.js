@@ -68,7 +68,8 @@ function bucketIo(info, cred) {
       return Buffer.from(await r.arrayBuffer());
     },
     async has(key, sha256) {
-      const r = await fetch(info.base + key, { method: 'HEAD', signal: AbortSignal.timeout(20000) });
+      // 安装包经默认域名查会回 400（ApkDownloadForbidden），走下载域名查
+      const r = await fetch((key.endsWith('.apk') ? info.download : info.base) + key, { method: 'HEAD', signal: AbortSignal.timeout(20000) });
       if (r.status === 404) return false;
       if (!r.ok) fail(`查 ${key} 失败：HTTP ${r.status}`);
       return !sha256 || r.headers.get('x-oss-meta-sha256') === sha256;
@@ -164,10 +165,12 @@ async function publishApk({ io, key, file, pubkey, force = false, now = Date.now
   }
   const sha256 = crypto.createHash('sha256').update(buf).digest('hex');
   const k = `android/loop-${version}.apk`;
-  if (await io.has(k, sha256)) log('  安装包已在桶里');
-  else {
-    log(`  上传 ${k}（${(buf.length / 1024 ** 2).toFixed(1)} MB）`);
-    await io.put(k, buf, 'application/vnd.android.package-archive', { 'x-oss-meta-sha256': sha256, 'content-disposition': `attachment; filename="loop-${version}.apk"` });
+  // loop-latest.apk 是同一个包的固定地址，README 的下载链接用它，发新版不用改文档
+  for (const at of [k, 'android/loop-latest.apk']) {
+    if (await io.has(at, sha256)) { log(`  ${at} 已在桶里`); continue; }
+    log(`  上传 ${at}（${(buf.length / 1024 ** 2).toFixed(1)} MB）`);
+    await io.put(at, buf, 'application/vnd.android.package-archive', { 'x-oss-meta-sha256': sha256, 'content-disposition': `attachment; filename="loop-${version}.apk"`,
+      ...(at === k ? {} : { 'cache-control': 'no-cache' }) });
   }
   const m = { kind: 'loop-android', version, url: feedInfo().download + k, sha256, size: buf.length, issuedAt: now };
   await io.put('android/latest.json', signed(m, key, pubkey), 'application/json', { 'cache-control': 'no-cache' });
