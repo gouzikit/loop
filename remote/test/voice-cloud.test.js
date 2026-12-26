@@ -137,6 +137,47 @@ test('百炼默认型号：DashScope 原生接口，词表当热词，不发对�
   assert.match(j.note, /没有识别结果/);
 });
 
+test('百炼默认型号报参数错（400）：换 qwen3-asr-flash 再试一次；欠费、Key 不对、没人说话、手选的型号都不换', async (t) => {
+  const v = fakeVendor(t), h = harness(t);
+  const VOICE = [400, { code: 'InvalidParameter', message: 'The voice property is required.' }]; // 12-25 真机遇到的
+  const native = (hit) => hit.url.startsWith('/api/v1/');
+  const chat = [200, { choices: [{ index: 0, message: { role: 'assistant', content: '在vpsconsole里改' } }] }];
+  await h.post('key', { provider: 'bailian', key: KEY });
+  await h.post('settings', { asr: 'bailian', lang: 'zh', cloud: { bailian: { base: await v.base } } });
+  v.on((hit) => (native(hit) ? VOICE : chat));
+  let r = await h.post('recognize?hints=vps-console', null, pcm());
+  assert.deepEqual(await r.json(), { text: '在 vps-console 里改' });
+  assert.equal(h.calls.local, 0, '换型号成功就不用本机');
+  assert.deepEqual(v.seen.map((x) => [x.url, JSON.parse(x.body).model]),
+    [['/api/v1/services/aigc/multimodal-generation/generation', 'fun-asr-flash-2026-06-15'], ['/v1/chat/completions', 'qwen3-asr-flash']]);
+  assert.match(JSON.parse(v.seen[1].body).messages[0].content[0].text, /vps-console/, '词表照样带上');
+
+  // 两次都不行：回落本机，提示写第一次的原因
+  v.seen.length = 0;
+  v.on((hit) => (native(hit) ? VOICE : [500, { message: '第二次的错' }]));
+  r = await (await h.post('recognize', null, pcm())).json();
+  assert.equal(r.text, '本机听到的');
+  assert.match(r.note, /voice property is required/);
+  assert.equal(v.seen.length, 2, '只多试一次');
+
+  for (const [why, reply] of [['欠费', [400, { code: 'Arrearage', message: 'x' }]], ['额度用完', [400, { code: 'AllocationQuota.FreeTierOnly', message: 'x' }]],
+    ['Key 不对', [401, { code: 'InvalidApiKey', message: 'x' }]], ['Key 不对（400）', [400, { code: 'InvalidApiKey', message: 'x' }]],
+    ['限流', [429, { code: 'Throttling', message: 'x' }]], ['服务出错', [500, { message: 'x' }]], ['没人说话', [400, {}]]]) {
+    v.seen.length = 0;
+    v.on(() => reply);
+    await h.post('recognize', null, pcm());
+    assert.equal(v.seen.length, 1, why + '：不换型号');
+  }
+
+  // 自己选的型号不偷偷换
+  await h.post('settings', { cloud: { bailian: { base: await v.base, model: 'qwen-audio-3.0-asr-flash' } } });
+  v.seen.length = 0;
+  v.on((hit) => (native(hit) ? VOICE : chat));
+  r = await (await h.post('recognize', null, pcm())).json();
+  assert.equal(r.text, '本机听到的');
+  assert.equal(v.seen.length, 1);
+});
+
 test('百炼 qwen3-asr-flash：OpenAI 兼容 chat/completions，Bearer 鉴权、整段 WAV base64、词表当上下文、结果过纠错', async (t) => {
   const v = fakeVendor(t), h = harness(t);
   v.on(() => [200, { choices: [{ index: 0, message: { role: 'assistant', content: '在vpsconsole里改' } }] }]);

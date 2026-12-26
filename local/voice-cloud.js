@@ -43,6 +43,7 @@ const PROVIDERS = {
 // 这几个型号走 DashScope 原生接口（出处 https://help.aliyun.com/zh/model-studio/qwen-audio-asr-http-api ，2026-12-22 查）：
 // 热词 parameters.vocabulary（词 → 权重 1–5；含汉字的词最多 15 字，纯英文最多 7 段）。接口也收前几轮对话当上下文，实测没更准，就不往外发
 const NATIVE_ASR = /^(?:qwen-audio-3|fun-asr-flash)/;
+const ASR_BACKUP = 'qwen3-asr-flash'; // 默认型号被拒时的备用，走兼容接口
 const hotOk = (w) => (/^[\x20-\x7e]+$/.test(w) ? w.trim().split(/\s+/).length <= 7 : [...w].length <= 15);
 const KEY_RE = /^[\x21-\x7e]{16,400}$/;
 const MODEL_RE = /^[\w.:/-]{1,100}$/;
@@ -204,7 +205,9 @@ function cloud({ root, settings, fetchImpl, platform, timeoutMs = TIMEOUT_MS }) 
   }
   function vendorErr(status, j) {
     const msg = j && (j.error?.message || j.message || (typeof j.error === 'string' ? j.error : '')) || '';
-    return Object.assign(new Error(vendorWhy(status, j) + (msg ? '：' + redact(msg).slice(0, 120) : '')), { cloud: true, status: 502, bare: status === 400 && Boolean(j) && !Object.keys(j).length });
+    const why = vendorWhy(status, j), bare = status === 400 && Boolean(j) && !Object.keys(j).length;
+    // badReq：服务商不认这个请求（400），又不是欠费、额度、Key 的问题
+    return Object.assign(new Error(why + (msg ? '：' + redact(msg).slice(0, 120) : '')), { cloud: true, status: 502, bare, badReq: why === 'HTTP 400' && !bare });
   }
 
   // 流式（SSE）请求：连上之前和每两块之间都限时 timeoutMs；外面的 signal（页面关了 / 被打断）一停就断开
@@ -298,6 +301,19 @@ function cloud({ root, settings, fetchImpl, platform, timeoutMs = TIMEOUT_MS }) 
     if (typeof t !== 'string') throw Object.assign(new Error('百炼返回里没有识别结果'), { cloud: true });
     return t;
   }
+  async function chatAsr(c, k, audio, list, lang) {
+    const ctx = list.join('、').slice(0, 600);
+    const msgs = [];
+    if (ctx) msgs.push({ role: 'system', content: [{ type: 'text', text: ctx }] }); // 上下文：专有名词，帮模型认词。直接写成字符串会被拒（400，12-22 实测）
+    msgs.push({ role: 'user', content: [audio] });
+    const j = await post(c.base + '/chat/completions', {
+      method: 'POST', headers: { authorization: 'Bearer ' + k, 'content-type': 'application/json' },
+      body: JSON.stringify({ model: c.model, messages: msgs, stream: false, ...(lang && lang !== 'auto' ? { asr_options: { language: lang } } : {}) }),
+    });
+    const t = j.choices && j.choices[0] && j.choices[0].message && j.choices[0].message.content;
+    if (typeof t !== 'string') throw Object.assign(new Error('百炼返回里没有识别结果'), { cloud: true });
+    return t;
+  }
   const words = (o) => [...new Set([...(o.hints || []), ...(o.words || []).map((w) => w && w.word).filter(Boolean)])];
 
   const engines = {
@@ -308,20 +324,15 @@ function cloud({ root, settings, fetchImpl, platform, timeoutMs = TIMEOUT_MS }) 
         const k = keyOf('bailian');
         if (!k) throw Object.assign(new Error('还没填百炼的 Key'), { cloud: true });
         const c = cfgOf(settings, 'bailian');
-        const ctx = words(o).join('、').slice(0, 600);
-        const lang = settings().lang;
+        const list = words(o), lang = settings().lang;
         const audio = { type: 'input_audio', input_audio: { data: 'data:audio/wav;base64,' + wav(samples).toString('base64') } };
-        if (NATIVE_ASR.test(c.model)) return nativeAsr(c, k, audio, words(o), lang);
-        const msgs = [];
-        if (ctx) msgs.push({ role: 'system', content: [{ type: 'text', text: ctx }] }); // 上下文：专有名词，帮模型认词。直接写成字符串会被拒（400，12-22 实测）
-        msgs.push({ role: 'user', content: [audio] });
-        const j = await post(c.base + '/chat/completions', {
-          method: 'POST', headers: { authorization: 'Bearer ' + k, 'content-type': 'application/json' },
-          body: JSON.stringify({ model: c.model, messages: msgs, stream: false, ...(lang && lang !== 'auto' ? { asr_options: { language: lang } } : {}) }),
-        });
-        const t = j.choices && j.choices[0] && j.choices[0].message && j.choices[0].message.content;
-        if (typeof t !== 'string') throw Object.assign(new Error('百炼返回里没有识别结果'), { cloud: true });
-        return t;
+        if (!NATIVE_ASR.test(c.model)) return chatAsr(c, k, audio, list, lang);
+        try { return await nativeAsr(c, k, audio, list, lang); } catch (e) {
+          // 默认型号的原生接口不认请求时（12-25 真机：400「The voice property is required.」），换个型号走兼容接口再试一次。
+          // 手选的型号不换；第二次也不行就报第一次的原因，由外面改用本机识别
+          if (!e.badReq || c.model !== PROVIDERS.bailian.model) throw e;
+          try { return await chatAsr({ ...c, model: ASR_BACKUP }, k, audio, list, lang); } catch { throw e; }
+        }
       },
     },
     openai: {

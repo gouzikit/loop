@@ -3628,6 +3628,11 @@ test('反重力 --help 找不到 --mode 不在整段误判 auto，回退 ACP ava
   const agy2 = caps2.executors.find((e) => e.id === 'agy');
   assert.equal(agy2.permModes.auto.supported, true, 'help 无取值列表时应走 ACP availableModes 探测到 auto');
   assert.equal(agy2.permModes.auto.native, 'auto');
+
+  // 3. 反重力 1.6.1 实测：帮助里写了 auto，ACP 却没有 -> 以 ACP 为准，不亮一个一点就报错的「自动」
+  const hDiffer = setupHarness(t, { agyOpts: { fileName: 'fake-agy-differ.js', version: '1.6.1', modes: ['default', 'accept-edits', 'plan'] } });
+  const [, caps3] = await hDiffer.get('/flow/code/caps');
+  assert.equal(caps3.executors.find((e) => e.id === 'agy').permModes.auto.supported, false, '帮助和 ACP 不一致时听 ACP 的');
 });
 
 test('Claude 原生任务清单：按版本缓存探测 --tools、TaskCreate/TaskUpdate 维护 todos 与事件、单独步骤计数、计划档放行与探测失败回退', async (t) => {

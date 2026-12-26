@@ -1115,7 +1115,9 @@ function createCodeDriver({
     if (cliCaps && Object.hasOwn(cliCaps, executor)) return cliCaps[executor];
     const base = await ensureCli(executor, bin, step) || {};
     const retry = base.acpFailedAt && Date.now() - base.acpFailedAt > 600e3; // 探测失败过，隔十分钟再试
-    if (base.helpModeFound || Array.isArray(base.availableModes) || (base.acpProbed && !retry)) return base;
+    // 不因为 --help 写了模式就不问 ACP：对话走的是 ACP，两边会不一样。反重力 1.6.1 的帮助里有 auto，ACP 却没有，
+    // 信了帮助就会亮出一个一点就报错的「自动」。帮助只在 ACP 探测失败时兜底。
+    if (Array.isArray(base.availableModes) || (base.acpProbed && !retry)) return base;
     const key = binKeyOf(bin);
     if (acpProbeInflight.has(key)) {
       step?.('等已有探测');
@@ -1181,7 +1183,7 @@ function createCodeDriver({
         return next;
       } catch {
         if (background) return probeCache.get(key) || base;
-        const next = { ...base, supportsAuto: false, supportsTurbo: false, acpProbed: true, acpFailedAt: Date.now(), probed: true };
+        const next = { ...base, ...(!base.helpModeFound && { supportsAuto: false, supportsTurbo: false }), acpProbed: true, acpFailedAt: Date.now(), probed: true };
         probeCache.set(key, next);
         return next;
       } finally {
