@@ -127,7 +127,7 @@ function connect(url) {
     const pending = new Map(), handlers = new Map();
     ws.onopen = () => resolve({
       send: (method, params = {}) => new Promise((ok, no) => { const i = ++id; pending.set(i, { ok, no, method }); ws.send(JSON.stringify({ id: i, method, params })); }),
-      on: (ev, fn) => handlers.set(ev, fn),
+      on: (ev, fn) => handlers.set(ev, fn), close: () => ws.close(),
     });
     ws.onerror = (e) => reject(new Error('CDP 连不上：' + (e.message || e.type)));
     ws.onmessage = (m) => {
@@ -193,7 +193,7 @@ function apng(frames) {
   return Buffer.concat(parts);
 }
 
-module.exports = { apng, crc32, serve, launch, launchWindow, run, until, wait }; // 后几个给临时的真窗口补充检查复用
+module.exports = { apng, crc32, serve, launch, launchWindow, connect, run, until, wait }; // 后几个给临时的真窗口补充检查复用
 
 // ---------------------------------------------------------------- 主流程
 async function main() {

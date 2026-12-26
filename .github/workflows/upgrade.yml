@@ -1,0 +1,53 @@
+# 升级实测：装上一版 → 在真窗口里点更新 → 升到这一版，过了才许发布（tools/smoke-upgrade.js 写了都查什么）。
+# - windows.yml 打完包会调它，没过就不建 Release，本机也签不了更新清单
+# - 手动 Run workflow：拿最近一次打好的包重跑一遍，不用重新打包
+# 用临时钥匙签测试清单，正式的更新私钥不在这里。
+name: 升级实测
+on:
+  workflow_call:
+  workflow_dispatch:
+  push:
+    branches: ['ci/upgrade*']
+permissions:
+  contents: read
+  actions: read
+jobs:
+  upgrade:
+    if: github.repository == 'gouzikit/loop'
+    runs-on: windows-latest
+    timeout-minutes: 25
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22.20.0
+      - name: 取这一版（刚打的包）
+        if: github.workflow == 'Windows 安装包'
+        uses: actions/download-artifact@v4
+        with:
+          name: loop-release
+          path: ${{ runner.temp }}/new
+      - name: 取这一版（最近一次打好的包）
+        if: github.workflow != 'Windows 安装包'
+        shell: pwsh
+        run: |
+          $id = gh run list -R $env:GITHUB_REPOSITORY -w windows.yml -s success -L 1 --json databaseId --jq '.[0].databaseId'
+          if (-not $id) { throw '没有打好的包' }
+          gh run download $id -R $env:GITHUB_REPOSITORY -n loop-release -D "$env:RUNNER_TEMP/new"
+          if ($LASTEXITCODE) { throw '取包失败' }
+      - name: 取上一版的安装包
+        shell: pwsh
+        run: |
+          $new = (Get-Content "$env:RUNNER_TEMP/new/latest.unsigned.json" -Raw -Encoding utf8 | ConvertFrom-Json).version
+          $tags = gh release list -R $env:GITHUB_REPOSITORY -L 50 --exclude-drafts --exclude-pre-releases --json tagName --jq '.[].tagName'
+          $old = node tools/smoke-upgrade.js --previous $new $tags
+          if (-not $old) { throw "找不到比 $new 低的版本" }
+          gh release download "v$old" -R $env:GITHUB_REPOSITORY -p "Loop-Setup-$old.exe" -D "$env:RUNNER_TEMP/old"
+          if ($LASTEXITCODE) { throw '取上一版失败' }
+          "OLD_SETUP=$env:RUNNER_TEMP/old/Loop-Setup-$old.exe" | Out-File $env:GITHUB_ENV -Append -Encoding utf8
+          "从 $old 升到 $new"
+      - name: 升级、再升级、坏包换回
+        shell: pwsh
+        run: node tools/smoke-upgrade.js "$env:RUNNER_TEMP/new" $env:OLD_SETUP

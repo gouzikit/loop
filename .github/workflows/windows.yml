@@ -1,5 +1,5 @@
 # Windows 安装包：从公开仓库的源码打包，GitHub 自己的机器上跑。
-# - 推 v1.2.3 标签：打包 → 附来源证明 → 建 GitHub Release → 把校验信息写进 RELEASES.md
+# - 推 v1.2.3 标签：打包 → 附来源证明 → 从上一版真升一次（upgrade.yml）→ 建 GitHub Release → 把校验信息写进 RELEASES.md
 # - 手动 Run workflow：只打包，产物在任务页下载，不发布
 # 更新清单的私钥不在这里：在线更新要等维护者在本机核对来源、签好清单才会推给用户（tools/sign-release.js）。
 # 代码签名（SignPath Foundation）批下来后，在仓库变量里填 SIGNPATH_ORG、机密里填 SIGNPATH_API_TOKEN 就会启用，每次要人工批准。
@@ -125,9 +125,17 @@ jobs:
           path: dist/update-loop/
           retention-days: 30
 
+  # 从上一版真的升一次，没过就不发布；本机签清单也要整个任务成功（tools/sign-release.js）
+  upgrade:
+    needs: build
+    permissions:
+      contents: read
+      actions: read
+    uses: ./.github/workflows/upgrade.yml
+
   release:
     if: github.ref_type == 'tag'
-    needs: build
+    needs: [build, upgrade]
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:
