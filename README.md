@@ -4,14 +4,14 @@
 
 **用你自己的 AI 订阅或 API Key，在本机轻量工作台里处理代码、文档和音视频：改了什么都看得到，能逐行批注，不满意可以恢复原样；出门在外用手机扫码就能跟进，内容端到端加密。**
 
-> **Loop (回环)** is a free, open-source Windows desktop workbench for the AI agents you already use (**Claude Code, Codex, Antigravity**, or **DeepSeek / GLM / Kimi** with your own API key). Pick **any folder** (Git not required), describe the task in plain words, review every change or media output before it lands, and follow or approve jobs from your phone over an end-to-end encrypted relay.
+> **Loop (回环)** is a free, open-source Windows desktop workbench for the AI agents you already use (**Claude Code, Codex, Antigravity**, or **DeepSeek / GLM / Kimi** with your own API key). Pick **any folder** (Git not required), describe the task in plain words, review every change or media output before it lands, and follow jobs from your phone over an end-to-end encrypted relay. **[Read this in English →](README.en.md)**
 
 ![Windows 10/11](https://img.shields.io/badge/Windows-10%20%2F%2011%20(64--bit)-0078D4?style=flat-square)
 ![License](https://img.shields.io/badge/License-Apache--2.0-blue?style=flat-square)
 ![Zero Runtime Deps](https://img.shields.io/badge/Runtime%20Dependencies-Zero%20npm-1b7348?style=flat-square)
 ![Installer](https://img.shields.io/badge/Installer-~28%20MB-b4552d?style=flat-square)
 
-[三分钟上手 →](docs/product/quickstart.md) · [下载安装包](../../releases) · [从源码运行](#方式二从源码运行开发者) · [手机接力](#-手机接力与安全边界) · [English](#loop-in-brief)
+[三分钟上手 →](docs/product/quickstart.md) · [下载安装包](../../releases) · [从源码运行](#方式二从源码运行开发者) · [手机接力](#-手机接力与安全边界) · [English](README.en.md)
 
 <br>
 
@@ -46,7 +46,7 @@
   - **Flow 派单**：每单在自己的副本里做，几单可以并排跑。大文件夹能认出是哪个子项目就自动拆单，认不准先问你。做完停在「等你批准」，可以点某一行写批注让它返工，批准了才合进你的文件夹；合错了也能撤销，可以只撤一个文件。
 - **🎬 音视频：原片不动，常用操作不花 AI 额度**：处理视频素材时，原片由系统设成只读，成品单独放在 `输出/<单号>/`。内置 **降噪、拼接、改尺寸、加字幕** 四个固定做法（第一次用时自动下载 ffmpeg，并校验签名），能用固定做法完成的直接出片、不耗 AI 额度，有额外要求或做不好才交给 AI。窗口里可以原片、成品对照播放，点「接着做」把成品交给下一单。
 - **👀 结果在窗口里直接看**：Markdown、图片（可缩放拖动）、HTML 都能在右侧预览，文件变了自动刷新。HTML 可以切 **自适应 / 手机 375 / 桌面 1280** 三种宽度，确认后还能在隔离框里试运行页面脚本。
-- **📱 手机接力**：手机扫码就能看进度和改动、在 Code 会话里接着问、写批注打回、批准普通操作。不注册云端账号也能用。
+- **📱 手机接力**：手机浏览器扫码就能看进度和改动、叫停任务、批准测试和构建这类检查；用安卓 App 配对，还能派单、在 Code 会话里接着问、写批注打回、批准合并。不注册云端账号也能用。
 - **⚡ 轻**：程序本体（`local/`、`remote/`）没有 npm 运行时依赖，配 Windows 自带的 WebView2 窗口，安装包约 **28 MB**。有单在跑时不让电脑空闲睡着，跑完恢复。
 
 ---
@@ -130,14 +130,21 @@ node local/server.js --loop --open
 
 ## 📱 手机接力与安全边界
 
-在电脑上打开 **「设置 → 高级 → 手机接力」**，点 **「用手机扫码」**，就能在手机浏览器（或配套的安卓 App）里接着跟进。
+在电脑上打开 **「设置 → 高级 → 手机接力」**。那里有两个配对按钮，能做的事不一样：
 
-| 手机上可以做 | 只能回电脑上做 |
-|---|---|
-| 看进度、改动和图片 / 视频预览 | 第一次允许 AI 动一个新的本机文件夹 |
-| 在已允许的文件夹里派新单、在 Code 会话里接着问、换模型 | 放宽权限档（手机上只能往更严的方向调） |
-| 写批注打回、中止任务；Code 会话按轮 / 按文件撤回；音视频单恢复原样 | 撤销已经合进去的 Flow 单 |
-| 批准大部分日常命令（只拦下少数高风险的） | 删除、改敏感配置、对外发送这类高影响命令；改全局设置、AI 账号、配对和吊销手机 |
+| | 浏览器：**「用手机扫码」** | 安卓 App：**「用回环 App 扫码」** |
+|---|:---:|:---:|
+| 看进度、改动和图片 / 视频预览 | ✅ | ✅ |
+| 中止任务、拒绝 | ✅ | ✅ |
+| 在已允许的文件夹里派只读单 | ✅ | ✅ |
+| 批准 `test` / `build` / `lint` / `typecheck` 这类检查命令 | ✅ | ✅ |
+| 派会改文件的单、批准合并、写批注打回、音视频单恢复原样 | 回电脑 | ✅ |
+| 在 Code 会话里接着问、换模型、按轮 / 按文件撤回 | 回电脑 | ✅ |
+| 批准其他大部分日常命令 | 回电脑 | ✅ |
+| 第一次允许一个新文件夹、放宽权限档、撤销已经合进去的 Flow 单 | 回电脑 | 回电脑 |
+| 删除、改敏感配置、对外发送这类高影响命令；改全局设置、AI 账号、配对和吊销手机 | 回电脑 | 回电脑 |
+
+浏览器能做的少，是因为网页由云端下发：万一云端被攻破，换掉的网页可能冒用这台手机的密钥。App 的程序随安装包走，在线更新要验过签名才装。App 目前没有放在 Releases 里，自己构建看 [product/mobile/README.md](product/mobile/README.md)。
 
 - **端到端加密**：内容用 **AES-256-GCM** 加密，密钥放在二维码链接的 `#` 后面，只在电脑和手机之间，不发给服务器。云端只转发密文，在内存里最多留 3 分钟，不写盘。
 - **默认走官方中转，免登录也能用，但有上限**：每台电脑最多配 3 部手机，手机凭据 30 天有效；免登录时每部手机约 1 MiB 缓冲，登录云端账号后约 2 MiB，领取和收发都有频率限制。中转地址在 **「设置 → 高级 → 云端账号」**（先退出云端账号才能改）。
@@ -165,7 +172,7 @@ node local/server.js --loop --open
 
 ## Loop in Brief
 
-**Loop (回环)** is a free, open-source Windows desktop workbench. The core (`local/`, `remote/`) has zero npm runtime dependencies and runs in a native WebView2 shell (~28 MB installer). It combines **Code** (chat-driven edits with automatic snapshots and conflict-aware per-turn / per-file rewind) and **Flow** (parallel jobs in isolated copies, line-by-line review comments, and fixed `ffmpeg` recipes for media) for Claude Code, Codex, Antigravity, OpenCode and your own OpenAI-compatible API keys, plus an end-to-end encrypted phone relay. The UI and docs are in Chinese.
+**Loop (回环)** is a free, open-source Windows desktop workbench. The core (`local/`, `remote/`) has zero npm runtime dependencies and runs in a native WebView2 shell (~28 MB installer). It combines **Code** (chat-driven edits with automatic snapshots and conflict-aware per-turn / per-file rewind) and **Flow** (parallel jobs in isolated copies, line-by-line review comments, and fixed `ffmpeg` recipes for media) for Claude Code, Codex, Antigravity, OpenCode and your own OpenAI-compatible API keys, plus an end-to-end encrypted phone relay. The UI is in Chinese; see the [English README](README.en.md) and the [quickstart with architecture notes](docs/product/quickstart.en.md).
 
 ---
 
@@ -187,7 +194,7 @@ node local/server.js --loop --open
 
 ## Code signing policy
 
-**安装包目前还没有代码签名**，第一次运行时 Windows 可能会提示「未知发布者」。我们准备向 SignPath Foundation 申请免费的开源代码签名，批准后按下面的规则执行：
+**安装包目前还没有代码签名**，第一次运行时 Windows 可能会提示「未知发布者」。我们已经向 SignPath Foundation 申请免费的开源代码签名，正在等审核，批准后按下面的规则执行：
 
 > Free code signing provided by [SignPath.io](https://about.signpath.io/), certificate by [SignPath Foundation](https://signpath.org/).
 >

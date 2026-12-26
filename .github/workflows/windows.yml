@@ -145,7 +145,10 @@ jobs:
         run: |
           VERSION=${TAG#v}
           cat "product/notes/loop/$VERSION.txt" > "$RUNNER_TEMP/notes.md"
-          printf '\n\n---\n[校验信息](%s/RELEASES.md) · [Code signing policy](%s#code-signing-policy)\n' "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/blob/main" "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY" >> "$RUNNER_TEMP/notes.md"
+          # SignPath 要求下载页写明由它签名；没签的版本照实说
+          if [ -n "$VPSC_SIGNED_BY" ]; then SIGN='Free code signing provided by [SignPath.io](https://about.signpath.io/), certificate by [SignPath Foundation](https://signpath.org/).'
+          else SIGN='This project is applying to use [SignPath Foundation](https://signpath.org/) for code signing. This installer is **not signed yet**. / 本项目正在申请由 SignPath Foundation 提供代码签名，这个安装包还没有签名。'; fi
+          printf '\n\n---\n**Code signing**: %s\n\n[Code signing policy](%s#code-signing-policy) · [校验信息](%s/RELEASES.md)\n' "$SIGN" "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY" "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/blob/main" >> "$RUNNER_TEMP/notes.md"
           FILE="$RUNNER_TEMP/loop/Loop-Setup-$VERSION.exe"
           if gh release view "$TAG" > /dev/null 2>&1; then gh release upload "$TAG" "$FILE" --clobber
           else gh release create "$TAG" "$FILE" --verify-tag --title "回环 $VERSION" --notes-file "$RUNNER_TEMP/notes.md"; fi
