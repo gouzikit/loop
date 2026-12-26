@@ -41,14 +41,14 @@
   const P = loadPrefs();
   function save() { try { localStorage.setItem(KEY, JSON.stringify(P)); } catch { /* 存不了：只在这次打开有效 */ } }
 
-  // 每个角色的默认内置包先按固定格式拼出来（只有待机图）：服务还没回话时萌宠也有样子
-  const builtinGuess = C.MODELS.map((m) => {
-    const [id, f] = C.DEFAULT_PACK[m];
-    return { id, name: MODEL_NAME[m], model: m, engine: 'actionpack', actions: { idle: [f] }, builtin: true, urls: { [f]: `loop/pet/packs/${id}/${f}` } };
-  });
+  // 占位形象先按固定格式拼出来：服务还没回话、形象还没下载时萌宠也有样子
+  const [holderId, holderImg] = C.PLACEHOLDER;
+  const builtinGuess = [{ id: holderId, name: MODEL_NAME.generic, model: 'generic', engine: 'actionpack', actions: { idle: [holderImg] }, builtin: true, urls: { [holderImg]: `loop/pet/packs/${holderId}/${holderImg}` } }];
+  const RETRY_MS = 10 * 60e3; // 没下成的形象隔这么久再自动试；点形象库里的按钮不受限
+  const GET_MS = 150000;
   const W = {
     ready: false, el: null, body: null, img: null, mark: null, bubble: null, fx: null, machine: null,
-    packs: { builtin: builtinGuess, packs: [] }, model: P.model, override: 0, timer: 0, bubbleT: 0, clickT: 0,
+    packs: { builtin: builtinGuess, packs: [], catalog: [] }, loaded: false, tried: new Map(), model: P.model, override: 0, timer: 0, bubbleT: 0, clickT: 0,
     lastWave: 0, frame: 0, noClick: false, drawer: null, linker: C.createLinker(), cssDone: false,
   };
 
@@ -56,13 +56,34 @@
   const allPacks = () => [...W.packs.builtin, ...W.packs.packs];
   // 右键抽屉里选的那套存在 localStorage 的 packFor[角色]；没选过用这个角色的默认内置包
   const packOf = (model) => C.pickPack(W.packs.builtin, W.packs.packs, model, P.packFor[model]);
-  async function loadPacks() {
-    try {
-      const r = await api('/api/pet/packs');
-      if (r && Array.isArray(r.builtin) && Array.isArray(r.packs)) W.packs = { builtin: r.builtin.length ? r.builtin : builtinGuess, packs: r.packs };
-    } catch (e) { if (W.el) toast('萌宠动作包没读到：' + e.message, 'warn'); }
+  function take(r) {
+    if (r && Array.isArray(r.builtin) && Array.isArray(r.packs)) W.packs = { builtin: r.builtin.length ? r.builtin : builtinGuess, packs: r.packs, catalog: Array.isArray(r.catalog) ? r.catalog : [] };
     preload();
     if (W.machine) paint(W.machine.state);
+  }
+  async function loadPacks() {
+    try { take(await api('/api/pet/packs')); } catch (e) { if (W.el) toast('萌宠动作包没读到：' + e.message, 'warn'); }
+    W.loaded = true;
+  }
+  // 打开萌宠时：先用本机有的，再看形象库有没有新的，缺的自动下
+  async function refreshPacks() {
+    await loadPacks();
+    try { take(await api('/api/pet/catalog', { method: 'POST', body: {}, timeout: 30000 })); } catch { /* 没网：用本机有的 */ }
+    ensurePack();
+  }
+  async function ensurePack() {
+    if (!W.el || !W.loaded) return;
+    const need = C.needPack(W.packs, W.model, P.packFor[W.model]);
+    if (!need) return;
+    const key = need.model + ':' + need.id;
+    if (Date.now() - (W.tried.get(key) || 0) < RETRY_MS) return;
+    W.tried.set(key, Date.now());
+    const first = (packOf(need.model) || {}).model !== need.model; // 已经有样子、只是更新的，悄悄换
+    if (first) say('正在下载形象，马上就好', 8000);
+    try {
+      take(await api('/api/pet/get', { method: 'POST', body: need, timeout: GET_MS }));
+      if (first && W.model === need.model) say('我来啦');
+    } catch { if (first) say('形象没下载下来，过会儿再试', 5000); }
   }
   function preload() {
     const p = packOf(W.model);
@@ -139,6 +160,7 @@
     W.model = m; W.frame = 0;
     preload();
     if (W.machine) paint(W.machine.state);
+    ensurePack();
   }
   function nextModel() {
     const i = C.MODELS.indexOf(W.model);
@@ -307,11 +329,16 @@
       openDrawer();
     });
     s1.append(sel, check('跟着正在看的任务换角色', P.follow, (on) => { P.follow = on; if (!on) P.model = W.model; save(); sync(); }));
+    const row1 = mk('div', { class: 'pt-row' });
+    const shop = mk('button', { type: 'button', class: 'pt-btn' }, '形象库…');
+    shop.addEventListener('click', openShop);
+    row1.append(shop);
     if (cur && !cur.builtin) {
       const rm = mk('button', { type: 'button', class: 'pt-btn danger' }, '删除这个动作包');
       rm.addEventListener('click', () => removePack(cur));
-      const row = mk('div', { class: 'pt-row' }); row.append(rm); s1.append(row);
+      row1.append(rm);
     }
+    s1.append(row1);
     d.append(s1);
 
     const s2 = mk('section');
@@ -357,6 +384,72 @@
       toast('动作包已删除');
       if (W.drawer) openDrawer();
     } catch (e) { toast('没删掉：' + e.message, 'err'); }
+  }
+
+  // ---------------------------------------------------------------- 形象库
+  const kb = (n) => (n >= 1024 * 1024 ? (n / 1024 / 1024).toFixed(1) + ' MB' : Math.max(1, Math.round(n / 1024)) + ' KB');
+  function openShop() {
+    closeDrawer();
+    const dlg = mk('dialog', { class: 'pt-imp pt-shop', 'aria-labelledby': 'pt-shop-t' });
+    const form = mk('form', { method: 'dialog' });
+    const h = mk('div', { class: 'pt-imp-h' }); h.append(mk('h2', { id: 'pt-shop-t' }, '形象库'));
+    const b = mk('div', { class: 'pt-imp-b' }), note = mk('p', { class: 'pt-muted', role: 'status' }), grid = mk('ul', { class: 'pt-cards' });
+    b.append(note, grid);
+    const f = mk('div', { class: 'pt-imp-f' }); f.append(mk('button', { class: 'pt-b' }, '关闭'));
+    form.append(h, b, f); dlg.append(form);
+    dlg.addEventListener('close', () => dlg.remove());
+    const busy = new Set();
+    function draw() {
+      const at = grid.contains(document.activeElement) ? document.activeElement.dataset.k : '';
+      grid.replaceChildren();
+      const cur = packOf(W.model);
+      for (const e of W.packs.catalog) {
+        const on = Boolean(cur && cur.store && cur.id === e.id), li = mk('li', on ? { class: 'on' } : {});
+        li.append(mk('img', { src: '/api/pet/preview?id=' + encodeURIComponent(e.id), alt: '', loading: 'lazy' }), mk('b', {}, e.name));
+        li.append(mk('span', { class: 'pt-muted', title: e.license || '' }, [e.author, e.installed ? '已下载' : kb(e.bytes)].filter(Boolean).join(' · ')));
+        const row = mk('div', { class: 'pt-row' }), wait = busy.has(e.id);
+        const use = mk('button', { type: 'button', class: 'pt-b' + (on ? '' : ' pri'), 'data-k': 'u' + e.id, disabled: wait || (on && !e.update) },
+          wait ? '下载中…' : on ? (e.update ? '更新' : '正在用') : e.installed ? '用这个' : '下载并使用');
+        use.addEventListener('click', () => choose(e));
+        row.append(use);
+        if (e.installed && !on && !wait) {
+          const del = mk('button', { type: 'button', class: 'pt-b', 'aria-label': '删除' + e.name, 'data-k': 'd' + e.id }, '删除');
+          del.addEventListener('click', () => drop(e));
+          row.append(del);
+        }
+        li.append(row); grid.append(li);
+      }
+      if (at) grid.querySelector('[data-k="' + at + '"]')?.focus();
+    }
+    async function choose(e) {
+      if (busy.has(e.id)) return;
+      if (!e.installed || e.update) {
+        busy.add(e.id); draw();
+        try { take(await api('/api/pet/get', { method: 'POST', body: { id: e.id, model: e.model }, timeout: GET_MS })); note.textContent = ''; }
+        catch (err) { note.textContent = '「' + e.name + '」没下载下来：' + err.message; return; }
+        finally { busy.delete(e.id); draw(); }
+      }
+      P.packFor[e.model] = 'b:' + e.id;
+      setModel(e.model, true);
+      draw();
+    }
+    async function drop(e) {
+      try {
+        await api('/api/pet/remove', { method: 'POST', body: { id: e.id, store: true } });
+        if (P.packFor[e.model] === 'b:' + e.id) { delete P.packFor[e.model]; save(); }
+        await loadPacks();
+      } catch (err) { note.textContent = '没删掉：' + err.message; }
+      draw();
+    }
+    document.body.append(dlg);
+    dlg.showModal();
+    note.textContent = W.packs.catalog.length ? '' : '正在读取形象库…';
+    draw();
+    api('/api/pet/catalog', { method: 'POST', body: { force: true }, timeout: 30000 }).then((r) => {
+      take(r);
+      note.textContent = r.error ? (W.packs.catalog.length ? '没连上形象库，先显示上次的清单' : '形象库连不上：' + r.error) : W.packs.catalog.length ? '' : '形象库里还没有形象';
+      draw();
+    }).catch((err) => { note.textContent = '形象库连不上：' + err.message; });
   }
 
   // ---------------------------------------------------------------- 导入动作包
@@ -554,7 +647,7 @@
     if (!W.ready) return false;
     P.on = true; save();
     mount(); paintToggles();
-    loadPacks();
+    refreshPacks();
     return true;
   }
   function close() {

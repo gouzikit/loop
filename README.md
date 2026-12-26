@@ -189,4 +189,4 @@ node local/server.js --loop --open
 
 - 代码以 [Apache License 2.0](LICENSE) 发布。第三方组件、内置工具和模型的出处与协议，以及商标说明见 [NOTICE](NOTICE)。「回环」名称和图标不随 Apache-2.0 授出。
 - 回环与 Anthropic、OpenAI、Google 无关联，相关产品名称和商标归各自所有者。
-- 内置萌宠为同人风格原创形象。Claude / Gemini 各套形象不随 Apache-2.0 授出，见各套目录的 LICENSE.txt。Codex 萌宠形象 © ZipZipPipe（CrossPet / lokicorvus 二创），按 [CC BY-NC-SA 4.0](https://creativecommons.org/licenses/by-nc-sa/4.0/) 经作者授权随仓库分发，**不随 Apache-2.0 授出**，详见 [packs/codex-zzp/LICENSE.txt](local/public/loop/pet/packs/codex-zzp/LICENSE.txt)。
+- 萌宠形象不在仓库和安装包里，打开萌宠时自动下载，**不随 Apache-2.0 授出**，各套的作者和授权见 [NOTICE](NOTICE) 第三节。它们是同人风格的原创形象；仓库里只带一个 Apache-2.0 的占位形象。

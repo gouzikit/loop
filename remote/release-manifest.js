@@ -2,14 +2,16 @@
 // 发行密钥共用，签名用途不共用。旧工具没有 kind，签名原文已有 loop-tool-1 前缀。
 const crypto = require('node:crypto');
 
-// 两个前缀和序列化方式固定在这里，调用方不能给插件验签传入工具的签名原文。
+// 三个前缀和序列化方式固定在这里，调用方不能给插件验签传入工具的签名原文。
 const toolText = m => JSON.stringify(['loop-tool-1', m.tool, m.platform, m.version, m.license || '', m.source || '',
   (m.files || []).map(f => [f.name, f.gz, f.sha256, f.size, f.gzSize])]);
 
-// 插件覆盖除顶层 sig 以外的整份 JSON。对象键排序，数组顺序保留。
-function pluginText(m) {
+// 插件和萌宠形象库覆盖除顶层 sig 以外的整份 JSON。对象键排序，数组顺序保留。
+const pluginText = m => wholeText('loop-plugin-1', m);
+const petsText = m => wholeText('loop-pets-1', m);
+function wholeText(prefix, m) {
   const { sig, ...payload } = m;
-  return JSON.stringify(['loop-plugin-1', payload], (_k, v) => v && typeof v === 'object' && !Array.isArray(v)
+  return JSON.stringify([prefix, payload], (_k, v) => v && typeof v === 'object' && !Array.isArray(v)
     ? Object.fromEntries(Object.keys(v).sort().map(k => [k, v[k]])) : v);
 }
 
@@ -18,6 +20,7 @@ function verifySignature(kind, manifest, pubkey) {
   let signedText;
   if (kind === 'tool' && (manifest.kind === undefined || manifest.kind === 'tool')) signedText = toolText;
   else if (kind === 'plugin' && manifest.kind === 'plugin') signedText = pluginText;
+  else if (kind === 'pets' && manifest.kind === 'pets') signedText = petsText;
   else return false;
   try {
     const key = pubkey?.type === 'public' ? pubkey : crypto.createPublicKey(pubkey);
@@ -27,4 +30,4 @@ function verifySignature(kind, manifest, pubkey) {
   } catch { return false; }
 }
 
-module.exports = { verifySignature, toolText, pluginText };
+module.exports = { verifySignature, toolText, pluginText, petsText };

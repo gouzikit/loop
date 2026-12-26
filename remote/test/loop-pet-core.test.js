@@ -145,37 +145,29 @@ test('选包：选过的那套优先（内置导入同名分得开），没选�
   assert.equal(core.pickPack([], [], 'claude'), null);
 });
 
-test('内置包：一个角色可以有几套，目录名 = manifest id，默认那套都在；正式立绘八种状态齐、透明 webp 每张 ≤ 60 KB；通用角色保留占位 SVG', () => {
+test('要不要下载：这个角色没有自己的形象、选的那套没下过、有新版才要；导入的包和占位角色不要', () => {
+  const e = (id, model, x = {}) => ({ id, model, default: false, installed: false, update: false, ...x });
+  const catalog = [e('quiet', 'claude'), e('genki', 'claude', { default: true }), e('zzp', 'codex', { default: true })];
+  const holder = { id: 'generic', model: 'generic', builtin: true }, genki = { id: 'genki', model: 'claude', builtin: true, store: true };
+  const need = (o, model, want) => core.needPack({ builtin: [holder], packs: [], catalog, ...o }, model, want);
+  assert.deepEqual(need({}, 'claude'), { id: '', model: 'claude' }, '没点名：id 留空，服务按清单挑默认的');
+  assert.deepEqual(need({}, 'claude', 'b:quiet'), { id: 'quiet', model: 'claude' }, '老用户选过的那套');
+  assert.equal(need({}, 'generic'), null);
+  assert.deepEqual(need({ catalog: [] }, 'claude'), { id: '', model: 'claude' }, '清单还没读到也去要，服务会再连一次');
+  assert.equal(need({ builtin: [genki, holder], catalog: [] }, 'claude'), null, '断网、但已经下过：不要');
+  const have = catalog.map((x) => (x.id === 'genki' ? { ...x, installed: true } : x));
+  assert.equal(need({ builtin: [genki, holder], catalog: have }, 'claude'), null);
+  assert.deepEqual(need({ builtin: [genki, holder], catalog: have.map((x) => ({ ...x, update: x.installed })) }, 'claude'), { id: 'genki', model: 'claude' });
+  assert.equal(need({ packs: [{ id: 'mine', model: 'claude', builtin: false }] }, 'claude', 'u:mine'), null, '用着自己导入的不下载');
+});
+
+test('随程序带的只有占位形象，其余在形象库（安装包里不能有不开源的图）', () => {
   const fs = require('node:fs'), path = require('node:path');
   const dir = path.join(__dirname, '../../local/public/loop/pet/packs');
-  assert.deepEqual(fs.readdirSync(dir).sort(), ['claude-genki', 'claude-quiet', 'codex-zzp', 'gemini-cat', 'gemini-twin', 'generic']);
-  const byModel = {};
-  for (const id of fs.readdirSync(dir)) {
-    const files = fs.readdirSync(path.join(dir, id)).filter((f) => f !== 'manifest.json');
-    const m = core.validateManifest(JSON.parse(fs.readFileSync(path.join(dir, id, 'manifest.json'), 'utf8')), { files, svg: true });
-    assert.equal(m.id, id, '目录名和 manifest id 一致（本机服务按这个认包）');
-    (byModel[m.model] ||= []).push(id);
-    for (const s of core.STATES) assert.ok(core.resolveAction(m.actions, s), id + ' ' + s + ' 能回退到图');
-    // 只放图片、manifest 和授权文件，不带草稿、脚本、原图
-    for (const f of files) assert.ok(core.packFiles(m).includes(f) || f === 'LICENSE.txt', id + ' 多了 ' + f);
-    if (m.model === 'generic') {
-      for (const f of core.packFiles(m)) assert.match(fs.readFileSync(path.join(dir, id, f), 'utf8'), /<svg[\s\S]*<text[^>]*>[^<]+<\/text>/, id + ' 占位图标着角色名');
-      continue;
-    }
-    assert.deepEqual(Object.keys(m.actions).sort(), [...core.STATES].sort(), id + ' 八种状态都有自己的图');
-    for (const f of core.packFiles(m)) {
-      const b = fs.readFileSync(path.join(dir, id, f));
-      assert.ok(f.endsWith('.webp') && b.subarray(0, 4).toString('latin1') === 'RIFF' && b.subarray(8, 12).toString('latin1') === 'WEBP', id + '/' + f + ' 是 webp');
-      assert.ok(b.length <= 60 * 1024, id + '/' + f + ' 不超过 60 KB');
-    }
-  }
-  assert.deepEqual(Object.keys(byModel).sort(), [...core.MODELS].sort(), '每个角色都有内置包');
-  for (const m of core.MODELS) {
-    const [id, first] = core.DEFAULT_PACK[m];
-    assert.ok(byModel[m].includes(id), m + ' 的默认包 ' + id + ' 在');
-    assert.ok(fs.existsSync(path.join(dir, id, first)), m + ' 先显示的 ' + first + ' 在');
-  }
-  assert.deepEqual([core.DEFAULT_PACK.claude[0], core.DEFAULT_PACK.gemini[0], core.DEFAULT_PACK.codex[0], core.DEFAULT_PACK.generic[0]], ['claude-genki', 'gemini-twin', 'codex-zzp', 'generic']);
-  // Codex 形象另有授权（CC BY-NC-SA 4.0），授权文件随包
-  assert.match(fs.readFileSync(path.join(dir, 'codex-zzp', 'LICENSE.txt'), 'utf8'), /ZipZipPipe[\s\S]*CC BY-NC-SA 4\.0/);
+  assert.deepEqual(fs.readdirSync(dir), ['generic']);
+  const files = fs.readdirSync(path.join(dir, 'generic')).filter((f) => f !== 'manifest.json');
+  const m = core.validateManifest(JSON.parse(fs.readFileSync(path.join(dir, 'generic', 'manifest.json'), 'utf8')), { files, svg: true });
+  assert.deepEqual([m.id, m.model, m.actions.idle[0]], ['generic', 'generic', core.PLACEHOLDER[1]]); assert.equal(core.PLACEHOLDER[0], 'generic');
+  for (const s of core.STATES) assert.ok(core.resolveAction(m.actions, s), s + ' 能回退到图');
+  for (const f of files) assert.ok(core.packFiles(m).includes(f) && /<svg[\s\S]*<text[^>]*>[^<]+<\/text>/.test(fs.readFileSync(path.join(dir, 'generic', f), 'utf8')), f + ' 占位图标着角色名');
 });

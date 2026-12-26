@@ -154,11 +154,9 @@ test('导入接口：存到 control/pets/<id>/，列表给图片地址，取图�
   const h = harness(t);
   const empty = await h.call('GET', '/api/pet/packs');
   assert.equal(empty.code, 200);
-  // 内置包一个角色可以有几套：按角色排，每个角色的默认那套在前
-  assert.deepEqual(empty.body.builtin.map((p) => p.id), ['claude-genki', 'claude-quiet', 'codex-zzp', 'gemini-twin', 'gemini-cat', 'generic']);
-  assert.deepEqual(empty.body.builtin.map((p) => p.model), ['claude', 'claude', 'codex', 'gemini', 'gemini', 'generic']);
-  assert.equal(empty.body.builtin[0].urls['idle.webp'], 'loop/pet/packs/claude-genki/idle.webp');
-  assert.equal(empty.body.builtin[5].urls['generic.svg'], 'loop/pet/packs/generic/generic.svg');
+  // 随程序带的只有占位，其余从形象库下载（loop-pet-store.test.js）
+  assert.deepEqual(empty.body.builtin.map((p) => p.id), ['generic']);
+  assert.equal(empty.body.builtin[0].urls['generic.svg'], 'loop/pet/packs/generic/generic.svg');
   assert.deepEqual(empty.body.packs, []);
   const ok = await h.call('POST', '/api/pet/import', { manifest: manifest(), files: h.files([['idle.png', PNG], ['happy.gif', GIF], ['extra.webp', WEBP]]) });
   assert.equal(ok.code, 200, JSON.stringify(ok.body));
@@ -246,7 +244,7 @@ test('接线：只在回环版登记、先拒本机调用令牌、手机分级 p
   assert.match(src.slice(at, at + 200), /auth\.cli\(req\)\) return json\(res, 403/);
   assert.match(src, /createPet\(\{ dir: path\.join\(STATE_DIR, 'pets'\)/);
   const tiers = require('../phone-tiers.js');
-  for (const k of ['GET /api/pet/packs', 'GET /api/pet/file', 'POST /api/pet/import', 'POST /api/pet/remove']) assert.equal(tiers[k], 'pc', k);
+  for (const k of ['GET /api/pet/packs', 'GET /api/pet/file', 'POST /api/pet/import', 'POST /api/pet/remove', 'POST /api/pet/catalog', 'POST /api/pet/get', 'GET /api/pet/preview']) assert.equal(tiers[k], 'pc', k);
   const access = require('../../local/phone-access.js');
   assert.equal(access.level('POST', '/api/pet/import'), 'pc');
   assert.equal(access.level('GET', '/api/pet/packs'), 'pc');

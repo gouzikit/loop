@@ -3,7 +3,11 @@
 //   GET  /api/pet/packs   内置包（local/public/loop/pet/packs/）+ 用户导入的包，每个文件给出图片地址
 //   GET  /api/pet/file    导入包里的一张图（?id=&name=）
 //   POST /api/pet/import  导入一个包：{ manifest, files: [{ name, data: base64 }], replace? }
-//   POST /api/pet/remove  删掉一个导入的包：{ id }
+//   POST /api/pet/remove  删掉一个导入的包：{ id }；带 store: true 是删从形象库下载的
+//   POST /api/pet/catalog 看看形象库有没有新的，返回和 packs 一样的清单
+//   POST /api/pet/get     从形象库下载：{ id?, model }，没点名就下这个角色的默认形象
+//   GET  /api/pet/preview 形象库里一套的小图（?id=）
+// 从形象库下载的存 <数据>/control/pet-store/<id>/，界面上和内置包一样看待（记号 b:<id>），见 pet-store.js。
 // 导入的包存 <数据>/control/pets/<id>/（回环里 server.js 传进来的 dir）。只收 manifest 和图片（按文件头核对是真图片），
 // 单包上限 20 MB；文件名必须是清洗过的，目录用 realpath 核对落在 pets 目录里（防符号链接 / 目录联接把读写引到外面）。
 // 只给本机窗口：server.js 先拒本机调用令牌，手机分级表里登记成 pc。
@@ -11,6 +15,7 @@ const fs = require('fs');
 const path = require('path');
 const crypto = require('crypto');
 const core = require('./public/loop/pet/pet-core.js');
+const { createPetStore } = require('./pet-store.js');
 
 const BUILTIN = path.join(__dirname, 'public', 'loop', 'pet', 'packs');
 const MIME = { webp: 'image/webp', png: 'image/png', apng: 'image/apng', gif: 'image/gif', svg: 'image/svg+xml' };
@@ -26,9 +31,11 @@ function realImage(ext, b) {
 }
 const extOf = (n) => n.slice(n.lastIndexOf('.') + 1);
 
-function createPet({ dir, json, readBody, builtinDir = BUILTIN }) {
+function createPet({ dir, storeDir = path.join(path.dirname(dir), 'pet-store'), json, readBody, builtinDir = BUILTIN, source = () => null, fetchImpl, now }) {
   const fail = (status, msg) => Object.assign(new Error(msg), { status });
-  function base() { fs.mkdirSync(dir, { recursive: true }); return fs.realpathSync(dir); }
+  const store = createPetStore({ dir: storeDir, source, fetchImpl, now });
+  const getting = new Map(); // 同一套同时要几次只下一份
+  function base(d = dir) { fs.mkdirSync(d, { recursive: true }); return fs.realpathSync(d); }
   // 目录要真的在 pets 目录里面（带分隔符比前缀），不是指到外面的链接
   function inside(root, p) {
     let real;
@@ -47,22 +54,56 @@ function createPet({ dir, json, readBody, builtinDir = BUILTIN }) {
     } catch { return null; } // 坏包不列出来，也不影响别的包
   }
   function list() {
-    // 内置包：packs/ 下每个目录一套，一个角色可以有几套；按角色排，每个角色的默认那套排前面
-    const broot = fs.realpathSync(builtinDir);
-    const order = (m) => core.MODELS.indexOf(m.model) * 2 + (core.DEFAULT_PACK[m.model][0] === m.id ? 0 : 1);
-    const builtin = fs.readdirSync(broot).filter((n) => !n.startsWith('.')).sort().map((id) => {
+    // 内置包：随程序带的占位形象，加上从形象库下载的；按角色排，形象库标了默认的排前面
+    const broot = fs.realpathSync(builtinDir), entries = store.known().packs, have = new Map();
+    const isDef = (id) => entries.some((e) => e.id === id && e.default);
+    const order = (m) => core.MODELS.indexOf(m.model) * 2 + (isDef(m.id) ? 0 : 1);
+    const app = fs.readdirSync(broot).filter((n) => !n.startsWith('.')).sort().map((id) => {
       const m = readPack(broot, id, true);
       return m && { ...m, builtin: true, urls: Object.fromEntries(core.packFiles(m).map((f) => [f, `loop/pet/packs/${id}/${encodeURIComponent(f)}`])) };
-    }).filter(Boolean).sort((a, b) => order(a) - order(b));
+    }).filter(Boolean);
+    const sroot = base(storeDir);
+    const got = fs.readdirSync(sroot).sort().map((id) => {
+      const m = readPack(sroot, id, false);
+      if (!m) return null;
+      const v = storeVersion(sroot, id);
+      have.set(id, v);
+      return { ...m, builtin: true, store: true, urls: Object.fromEntries(core.packFiles(m).map((f) => [f, `/api/pet/file?store=1&id=${id}&v=${v}&name=${encodeURIComponent(f)}`])) };
+    }).filter(Boolean);
+    const builtin = [...got, ...app.filter((p) => !have.has(p.id))].sort((a, b) => order(a) - order(b));
+    const catalog = entries.map((e) => ({ id: e.id, name: e.name, model: e.model, author: e.author, license: e.license, default: e.default, bytes: e.gzSize,
+      installed: have.has(e.id), update: have.has(e.id) && have.get(e.id) < e.version }));
     const root = base();
     const packs = fs.readdirSync(root).filter((n) => !n.startsWith('.')).sort().map((id) => {
       const m = readPack(root, id, false);
       return m && { ...m, builtin: false, urls: Object.fromEntries(core.packFiles(m).map((f) => [f, `/api/pet/file?id=${id}&name=${encodeURIComponent(f)}`])) };
     }).filter(Boolean);
-    return { builtin, packs, limits: { packBytes: core.LIMITS.packBytes, files: core.LIMITS.files } };
+    return { builtin, packs, catalog, limits: { packBytes: core.LIMITS.packBytes, files: core.LIMITS.files } };
   }
 
-  function importPack(b) {
+  function storeVersion(root, id) {
+    try { const v = JSON.parse(fs.readFileSync(path.join(root, id, 'manifest.json'), 'utf8')).version; return Number.isSafeInteger(v) ? v : 0; } catch { return 0; }
+  }
+  async function getPack({ id, model }) {
+    if (!core.MODELS.includes(model)) throw fail(400, '没有这个角色');
+    try { await store.refresh(); } catch (e) { if (!store.known().packs.length) throw fail(502, '形象库连不上：' + e.message); } // 有上次的清单就接着用
+    const e = store.choose({ id: String(id || ''), model });
+    if (!e) throw fail(404, '形象库里还没有这个角色的形象');
+    const root = base(storeDir);
+    if (readPack(root, e.id, false) && storeVersion(root, e.id) >= e.version) return e.id;
+    if (!getting.has(e.id)) {
+      getting.set(e.id, (async () => {
+        let body;
+        try { body = await store.download(e); } catch (err) { throw fail(502, err.message); }
+        importPack({ ...body, replace: true }, { root, version: e.version });
+      })().finally(() => getting.delete(e.id)));
+    }
+    await getting.get(e.id);
+    return e.id;
+  }
+
+  // version 给了就是从形象库装，记下版本，不占用户导入的名额
+  function importPack(b, { root = base(), version = 0 } = {}) {
     if (!b || typeof b !== 'object' || !Array.isArray(b.files)) throw fail(400, '导入内容不对：要有 manifest 和 files');
     if (!b.files.length || b.files.length > core.LIMITS.files) throw fail(400, `一个动作包放 1 到 ${core.LIMITS.files} 张图`);
     const bufs = new Map();
@@ -79,19 +120,18 @@ function createPet({ dir, json, readBody, builtinDir = BUILTIN }) {
     }
     let m;
     try { m = core.validateManifest(b.manifest, { files: [...bufs.keys()] }); } catch (e) { throw fail(400, e.message); }
-    const root = base();
     const target = path.join(root, m.id);
     if (path.dirname(target) !== root) throw fail(400, '动作包 id 不对');
     const exists = fs.existsSync(target);
     if (exists && !b.replace) throw fail(409, `已经有 id 为 ${m.id} 的动作包，要覆盖请勾选「替换同名的包」`);
     if (exists && !inside(root, target)) throw fail(403, '这个动作包的目录不在回环数据目录里，不动它');
-    if (!exists && fs.readdirSync(root).filter((n) => !n.startsWith('.')).length >= MAX_PACKS) throw fail(400, `最多导入 ${MAX_PACKS} 个动作包，先删掉几个`);
+    if (!version && !exists && fs.readdirSync(root).filter((n) => !n.startsWith('.')).length >= MAX_PACKS) throw fail(400, `最多导入 ${MAX_PACKS} 个动作包，先删掉几个`);
     // 先写进 pets 下的暂存目录，写完整个改名过去；中途出错不留半个包
     const stage = fs.mkdtempSync(path.join(root, '.tmp-'));
     try {
       if (!inside(root, stage)) throw fail(403, '暂存目录不在回环数据目录里');
       for (const f of core.packFiles(m)) fs.writeFileSync(path.join(stage, f), bufs.get(f), { flag: 'wx' }); // guard:ok 写进暂存目录，整包改名后才生效
-      fs.writeFileSync(path.join(stage, 'manifest.json'), JSON.stringify(m, null, 2) + '\n', { flag: 'wx' }); // guard:ok 同上
+      fs.writeFileSync(path.join(stage, 'manifest.json'), JSON.stringify(version ? { ...m, version } : m, null, 2) + '\n', { flag: 'wx' }); // guard:ok 同上
       if (exists) {
         const old = path.join(root, '.old-' + crypto.randomBytes(6).toString('hex'));
         fs.renameSync(target, old);
@@ -102,9 +142,9 @@ function createPet({ dir, json, readBody, builtinDir = BUILTIN }) {
     return { ...m, builtin: false, urls: Object.fromEntries(core.packFiles(m).map((f) => [f, `/api/pet/file?id=${m.id}&name=${encodeURIComponent(f)}`])) };
   }
 
-  function remove(id) {
+  function remove(id, fromStore) {
     if (!ID_RE.test(String(id || ''))) throw fail(400, '动作包 id 不对');
-    const root = base(), d = inside(root, path.join(root, id));
+    const root = base(fromStore ? storeDir : dir), d = inside(root, path.join(root, id));
     if (!d) throw fail(404, '没有这个动作包');
     fs.rmSync(d, { recursive: true, force: true });
   }
@@ -112,12 +152,15 @@ function createPet({ dir, json, readBody, builtinDir = BUILTIN }) {
   function sendFile(res, q) {
     const id = q.get('id') || '', name = q.get('name') || '';
     if (!ID_RE.test(id) || !name || core.cleanName(name) !== name) throw fail(400, '图片地址不对');
-    const root = base(), d = inside(root, path.join(root, id));
+    const root = base(q.get('store') === '1' ? storeDir : dir), d = inside(root, path.join(root, id));
     const f = d && inside(d, path.join(d, name));
     if (!f || !fs.statSync(f).isFile()) throw fail(404, '没有这张图');
     const buf = fs.readFileSync(f);
     if (buf.length > core.LIMITS.packBytes) throw fail(413, '图片太大');
-    res.writeHead(200, { 'content-type': MIME[extOf(name)], 'content-length': buf.length, 'x-content-type-options': 'nosniff',
+    sendImage(res, buf, MIME[extOf(name)]);
+  }
+  function sendImage(res, buf, type) {
+    res.writeHead(200, { 'content-type': type, 'content-length': buf.length, 'x-content-type-options': 'nosniff',
       'content-security-policy': "sandbox; default-src 'none'", 'cache-control': 'private, max-age=300' });
     res.end(buf);
   }
@@ -127,16 +170,28 @@ function createPet({ dir, json, readBody, builtinDir = BUILTIN }) {
     try {
       if (p === '/api/pet/packs' && req.method === 'GET') return json(res, 200, list());
       if (p === '/api/pet/file' && req.method === 'GET') return sendFile(res, u.searchParams);
-      if (p === '/api/pet/import' && req.method === 'POST' || p === '/api/pet/remove' && req.method === 'POST') {
+      if (p === '/api/pet/preview' && req.method === 'GET') {
+        let b;
+        try { b = await store.preview(u.searchParams.get('id') || ''); } catch (e) { throw fail(502, '小图没下载下来：' + e.message); }
+        if (!b || !realImage('webp', b)) throw fail(404, '没有这张小图');
+        return sendImage(res, b, MIME.webp);
+      }
+      if (req.method === 'POST' && ['/api/pet/import', '/api/pet/remove', '/api/pet/catalog', '/api/pet/get'].includes(p)) {
         if (!/^application\/json(?:\s*;|$)/i.test(req.headers['content-type'] || '')) return json(res, 415, { error: '萌宠接口要窗口发的 JSON 请求' });
         const limit = p === '/api/pet/import' ? BODY_MAX : 4096;
         if (Number(req.headers['content-length']) > limit) return json(res, 413, { error: '动作包超过 20 MB，不收' });
         let body;
         try { body = await readBody(req, limit); } catch (e) { return json(res, /too large/.test(e.message) ? 413 : 400, { error: /too large/.test(e.message) ? '动作包超过 20 MB，不收' : '请求内容不是合法的 JSON' }); }
-        if (p === '/api/pet/remove') { remove(body.id); return json(res, 200, { ok: true }); }
+        if (p === '/api/pet/remove') { remove(body.id, body.store === true); return json(res, 200, { ok: true }); }
+        if (p === '/api/pet/catalog') {
+          let error = '';
+          try { await store.refresh(body.force === true); } catch (e) { error = e.message; }
+          return json(res, 200, { ...list(), ...(error && { error }) });
+        }
+        if (p === '/api/pet/get') { const id = await getPack(body); return json(res, 200, { ...list(), id }); }
         return json(res, 200, { ok: true, pack: importPack(body) });
       }
-      if (['/api/pet/packs', '/api/pet/file', '/api/pet/import', '/api/pet/remove'].includes(p)) return json(res, 405, { error: '请求方法不对' });
+      if (['/api/pet/packs', '/api/pet/file', '/api/pet/import', '/api/pet/remove', '/api/pet/catalog', '/api/pet/get', '/api/pet/preview'].includes(p)) return json(res, 405, { error: '请求方法不对' });
       return json(res, 404, { error: '没有这个功能' });
     } catch (e) {
       return json(res, e.status || 500, { error: e.status ? e.message : '萌宠动作包操作失败：' + e.message });

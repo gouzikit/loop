@@ -764,8 +764,8 @@ const media = ED.loop && require('./project-media.js').projectMedia({ dir: STATE
 
 // 本机语音（听写、语音模式）：模型按需下载到数据目录，录音只在本机处理
 const voice = features.voice && require('./voice.js').createVoice({ dataDir: STATE_DIR, json, readBody, log });
-// 回环萌宠动作包：内置包 + 导入的包（存 <数据>/control/pets，回环里 STATE_DIR 就是 control）；只给本机窗口
-const pet = features.loopPet && require('./pet.js').createPet({ dir: path.join(STATE_DIR, 'pets'), json, readBody });
+// 回环萌宠动作包：占位形象 + 从形象库下载的（control/pet-store）+ 导入的（control/pets），回环里 STATE_DIR 就是 control；只给本机窗口
+const pet = features.loopPet && require('./pet.js').createPet({ dir: path.join(STATE_DIR, 'pets'), json, readBody, source: require('./node-recipe.js').releaseSource });
 
 const PRODUCT_ONLY = new Set(['/login.html', '/login.js', '/setup.html', '/wizard.js', '/hostkey.js', '/setup.css']);
 

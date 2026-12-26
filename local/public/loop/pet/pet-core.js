@@ -86,10 +86,11 @@
 
   // ---------------------------------------------------------------- 动作包格式
   // manifest.json：{ id, name, model, engine: 'actionpack', actions: { 状态: [文件…] }, dialogues?, author?, license? }，图片和它放在同一层。
-  // 内置包（local/public/loop/pet/packs/<包 id>/）和导入的包（<数据>/control/pets/<id>/）同一种格式；内置包多认 svg（占位图）。
-  // 一个角色可以有几套内置包，没选过时用 DEFAULT_PACK 这一套（[包 id, 服务还没回话时先显示的待机图]）。
+  // 随程序带的占位包（local/public/loop/pet/packs/generic/）、形象库下载的（<数据>/control/pet-store/<id>/）和导入的（<数据>/control/pets/<id>/）
+  // 同一种格式；随程序带的多认 svg。一个角色可以有几套，没选过时用排在最前的那套：哪套默认由形象库的清单定，本机服务排好序。
+  // PLACEHOLDER：还没下载、服务还没回话时先显示的（[包 id, 待机图]）。
   const MODELS = ['claude', 'codex', 'gemini', 'generic'];
-  const DEFAULT_PACK = { claude: ['claude-genki', 'idle.webp'], codex: ['codex-zzp', 'idle.webp'], gemini: ['gemini-twin', 'idle.webp'], generic: ['generic', 'generic.svg'] };
+  const PLACEHOLDER = ['generic', 'generic.svg'];
   const IMAGE_EXT = ['webp', 'png', 'gif', 'apng'];
   const LIMITS = { files: 64, perState: 8, packBytes: 20 * 1024 * 1024, lines: 12, lineChars: 60 };
   // 缺了的状态按回退链补：review → running → idle，waiting → idle，wave → jump → idle，sleep → idle；其余直接用 idle
@@ -160,12 +161,23 @@
   const packFiles = (m) => [...new Set(Object.values(m.actions).flat())];
   // 选包：内置包和导入的包 id 可能重名，所以记成 'b:<id>' / 'u:<id>'
   const packRef = (p) => (p ? (p.builtin ? 'b:' : 'u:') + p.id : '');
-  // 某个角色用哪套：选过的（记号对得上、角色也对）→ 这个角色的默认内置包 → 这个角色的任意内置包 → 第一个内置包
+  // 某个角色用哪套：选过的（记号对得上、角色也对）→ 这个角色排最前的内置包 → 占位包 → 第一个内置包
   function pickPack(builtin, imported, model, want) {
     const all = [...(builtin || []), ...(imported || [])];
-    const own = (builtin || []).filter((p) => p.model === model);
-    const def = DEFAULT_PACK[model] && DEFAULT_PACK[model][0];
-    return all.find((p) => want && packRef(p) === want && p.model === model) || own.find((p) => p.id === def) || own[0] || (builtin || [])[0] || null;
+    return all.find((p) => want && packRef(p) === want && p.model === model) || (builtin || []).find((p) => p.model === model)
+      || (builtin || []).find((p) => p.id === PLACEHOLDER[0]) || (builtin || [])[0] || null;
+  }
+  // 现在这个角色要不要去形象库下：返回 { id, model }（id 空 = 这个角色的默认形象）或 null。
+  // 选了导入的包、已经有这个角色的形象且不用更新、通用角色没点名，都不用下。
+  function needPack({ builtin, packs, catalog }, model, want) {
+    const cur = pickPack(builtin, packs, model, want), w = String(want || '');
+    if (cur && !cur.builtin) return null;
+    const id = w.startsWith('b:') ? w.slice(2) : '';
+    const entry = (catalog || []).find((e) => e.id === (id || (cur && cur.id)));
+    if (model === 'generic' && !(entry && entry.model === model)) return null;
+    const mine = cur && cur.model === model && (!id || cur.id === id || !entry);
+    if (mine && !(entry && entry.update)) return null;
+    return { id: entry ? entry.id : id, model };
   }
 
   // ---------------------------------------------------------------- 多选图片按文件名归类（借鉴书第四节的关键字表）
@@ -272,6 +284,6 @@
     };
   }
 
-  return { STATES, BASE, RANK, TIMES, createMachine, MODELS, DEFAULT_PACK, packRef, pickPack, IMAGE_EXT, LIMITS, FALLBACK, cleanName, validateManifest, resolveAction, packFiles, KEYWORDS, classifyName,
+  return { STATES, BASE, RANK, TIMES, createMachine, MODELS, PLACEHOLDER, packRef, pickPack, needPack, IMAGE_EXT, LIMITS, FALLBACK, cleanName, validateManifest, resolveAction, packFiles, KEYWORDS, classifyName,
     modelOf, jobState, codeState, derive, createLinker };
 });

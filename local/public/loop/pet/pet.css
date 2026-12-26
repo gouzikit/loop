@@ -130,6 +130,18 @@ html[data-theme="dark"] .pt-drawer { box-shadow: 0 12px 32px rgb(0 0 0 / .5); }
 .pt-imp .pt-b.pri:disabled { opacity: .45; }
 .pt-imp .pt-b:focus-visible { outline: 1px solid var(--focus-line); outline-offset: 2px; }
 
+/* 形象库 */
+.pt-shop .pt-cards { display: grid; grid-template-columns: repeat(auto-fill, minmax(148px, 1fr)); gap: 10px; margin: 0; padding: 0; list-style: none; }
+.pt-shop .pt-cards li { display: grid; justify-items: center; align-content: start; gap: 4px; padding: 12px 8px; border: 1px solid var(--line); border-radius: var(--radius-card, 8px); background: var(--card); text-align: center; }
+.pt-shop .pt-cards li.on { border-color: var(--lp-accent); }
+.pt-shop .pt-cards img { width: 88px; height: 88px; object-fit: contain; }
+.pt-shop .pt-cards b { font-weight: 600; }
+.pt-shop .pt-cards .pt-muted { font-size: var(--fs-small, 12px); overflow-wrap: anywhere; }
+.pt-shop .pt-cards .pt-row { display: flex; flex-wrap: wrap; justify-content: center; gap: 6px; margin-top: 4px; }
+.pt-shop .pt-cards .pt-b { min-height: 28px; padding: 0 10px; font-size: var(--fs-small, 12px); }
+.pt-shop .pt-b:disabled { opacity: .55; }
+.pt-shop p:empty { display: none; }
+
 /* 顶栏 / 左栏的开关 */
 .pt-toggle svg { width: 16px; height: 16px; }
 .pt-toggle[aria-pressed="true"] { color: var(--lp-accent); }

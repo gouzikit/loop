@@ -193,7 +193,7 @@ function apng(frames) {
   return Buffer.concat(parts);
 }
 
-module.exports = { apng, crc32, serve, launchWindow, run, until, wait }; // 后几个给临时的真窗口补充检查复用
+module.exports = { apng, crc32, serve, launch, launchWindow, run, until, wait }; // 后几个给临时的真窗口补充检查复用
 
 // ---------------------------------------------------------------- 主流程
 async function main() {

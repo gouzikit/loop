@@ -20,26 +20,17 @@ Claude、Claude Code 是 Anthropic 的商标；Codex 是 OpenAI 的商标；Anti
 （反重力）是 Google 的商标；其他产品名称归各自所有者。回环与这些公司没有关联，
 只是调用用户自己安装、登录的官方程序。
 
-回环与 Anthropic、OpenAI、Google 无关联；内置萌宠为同人风格原创形象，相关名称和
+回环与 Anthropic、OpenAI、Google 无关联；萌宠为同人风格原创形象，相关名称和
 商标归各自所有者。
-Loop is not affiliated with Anthropic, OpenAI or Google. The built-in desktop
+Loop is not affiliated with Anthropic, OpenAI or Google. The desktop
 pets are original fan-style characters; the related names and trademarks
 belong to their respective owners.
 
-内置萌宠形象（local/public/loop/pet/packs/ 下 claude-genki、claude-quiet、
-gemini-twin、gemini-cat 四套）和回环名称、图标一样，属于回环的品牌形象，
-© 湖北省狗子课堂教育科技有限责任公司，不随 Apache License 2.0 授出：可以随本
-仓库原样分发、在回环及其未改名的构建中使用；发布修改版或衍生产品时请移除或换成
-你自己的形象，也不要单独拿去用作别的产品或商品。generic 占位形象随代码按
-Apache-2.0 授出。codex-zzp 一套另有协议，见下文第二节第 3 条。
-
-The built-in pet artwork in local/public/loop/pet/packs/ (claude-genki,
-claude-quiet, gemini-twin, gemini-cat) is part of the Loop brand, like the
-name and icon, and is NOT licensed under the Apache License 2.0. You may
-redistribute it unmodified with this repository and use it in Loop builds;
-forks and derivative works must remove or replace it and must not use it for
-other products or merchandise. The generic placeholder pet is Apache-2.0.
-The codex-zzp pack has its own license (see section 2, item 3).
+萌宠形象不在本仓库和安装包里，打开萌宠时从形象库下载，见下文第三节第 7 条。
+仓库里只有 generic 占位形象，随代码按 Apache-2.0 授出。
+The pet artwork is neither in this repository nor in the installer; it is
+downloaded on demand (see section 3, item 7). Only the generic placeholder
+pet is included here, under Apache-2.0.
 
 ======================================================================
 二、随源码分发的第三方内容
@@ -65,22 +56,13 @@ The codex-zzp pack has its own license (see section 2, item 3).
    发行安装包时，完整的逐 crate 许可证清单可用 `cargo about` 等工具从
    Cargo.lock 生成。
 
-3. Codex 萌宠形象（动作包 codex-zzp）
-   位置：local/public/loop/pet/packs/codex-zzp/
-   版权：© ZipZipPipe（CrossPet / lokicorvus 二创）
-   协议：CC BY-NC-SA 4.0，经作者授权随本仓库分发，不随 Apache-2.0 授出；
-         他人使用需遵守 CC BY-NC-SA 4.0 或另行取得作者授权。
-         全文见 local/public/loop/pet/packs/codex-zzp/LICENSE.txt
-   The Codex pet artwork is © ZipZipPipe (derivative of CrossPet / lokicorvus),
-   licensed under CC BY-NC-SA 4.0 and distributed here with the author's
-   permission. It is NOT licensed under the Apache License 2.0.
-
 ======================================================================
 三、运行时按需下载的组件（不随源码或安装包分发）
 ======================================================================
 
-以下语音组件只在用户于设置里主动下载时，从上游发布地址（或其镜像）
-下载到本机，并核对大小和哈希。回环不对这些模型做修改。
+第 1 到 6 条的语音组件只在用户于设置里主动下载时，从上游发布地址（或其镜像）
+下载到本机，并核对大小和哈希。回环不对这些模型做修改。第 7 条的萌宠形象在用户
+打开萌宠时从回环的更新源下载，同样核对签名、大小和哈希。
 
 1. sherpa-onnx 运行时（npm 包 sherpa-onnx-node 及对应平台插件）
    出处：k2-fsa/sherpa-onnx  https://github.com/k2-fsa/sherpa-onnx
@@ -110,6 +92,19 @@ The codex-zzp pack has its own license (see section 2, item 3).
    协议：FunASR 模型协议（FunASR MODEL_LICENSE），要求注明出处：
          使用、修改、分享时须注明模型来源和作者，并保留模型名称。
          该协议不同于 Apache-2.0，请在下载前自行阅读上游协议全文。
+
+7. 萌宠形象（形象库，不随 Apache-2.0 授出）
+   - claude-genki、claude-quiet、gemini-twin、gemini-cat：
+     © 湖北省狗子课堂教育科技有限责任公司，和回环名称、图标一样属于回环的品牌
+     形象。可以在回环及其未改名的构建中使用；发布修改版或衍生产品时请换成你自己
+     的形象，也不要单独拿去用作别的产品或商品。
+     Part of the Loop brand, not licensed under Apache-2.0. For use in Loop
+     builds only; forks and derivative works must use their own artwork.
+   - codex-zzp：© ZipZipPipe（CrossPet / lokicorvus 二创），CC BY-NC-SA 4.0；
+     另经作者同意由回环使用和分发。他人使用需遵守 CC BY-NC-SA 4.0 或另行取得
+     作者授权。https://creativecommons.org/licenses/by-nc-sa/4.0/
+     © ZipZipPipe (derivative of CrossPet / lokicorvus), CC BY-NC-SA 4.0;
+     used and distributed by Loop with the author's permission.
 
 云端语音识别（阿里云百炼 fun-asr-flash 等）和云端朗读（qwen3-tts-flash）为 API 调用，使用用户自己的 Key，
 受阿里云服务条款约束，不涉及模型分发。
