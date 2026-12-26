@@ -68,6 +68,8 @@ node --test remote/test/abort-timeout.test.js  # 只跑一个文件（换成你�
 
 ## 5. 打安装包
 
+官方安装包由 `.github/workflows/windows.yml` 打：推 `v<版本>` 标签就打包并建 Release。它带 `--keyless`（不需要更新私钥），分 `--step exes`、`installer`、`manifest` 三步，中间留给代码签名。自己打包看下面。
+
 ```powershell
 node tools/build-product.js --edition loop
 ```

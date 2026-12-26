@@ -204,7 +204,7 @@ async function publish() {
   const { m, files } = prepareRelease(latestBuf, { dir: UPD, edition: LOOP ? 'loop' : 'product', prefix: PREFIX,
     pubkey: fs.readFileSync(path.join(ROOT, 'product', 'update-pubkey.pem'), 'utf8') });
   // 打包时的更新源要和这里一致，否则装出去的程序查的是别的地址
-  const built = JSON.parse(fs.readFileSync(path.join(ROOT, 'dist', LOOP ? 'loop-stage' : 'product-stage', 'app', 'update.json'), 'utf8')).feed;
+  const built = JSON.parse(fs.readFileSync(path.join(UPD, 'build.json'), 'utf8')).feed;
   if (built !== feed) die(`dist 里的安装包是按更新源 ${built || '（空）'} 打的，和现在的 ${feed} 不一样，重新打包`);
 
   if (!fs.existsSync(CRED)) die(`还没配 AccessKey：先运行 node tools/publish-update.js --setup`);

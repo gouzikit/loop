@@ -1,0 +1,161 @@
+# Windows 安装包：从公开仓库的源码打包，GitHub 自己的机器上跑。
+# - 推 v1.2.3 标签：打包 → 附来源证明 → 建 GitHub Release → 把校验信息写进 RELEASES.md
+# - 手动 Run workflow：只打包，产物在任务页下载，不发布
+# 更新清单的私钥不在这里：在线更新要等维护者在本机核对来源、签好清单才会推给用户（tools/sign-release.js）。
+# 代码签名（SignPath Foundation）批下来后，在仓库变量里填 SIGNPATH_ORG、机密里填 SIGNPATH_API_TOKEN 就会启用，每次要人工批准。
+name: Windows 安装包
+on:
+  push:
+    tags: ['v[0-9]+.[0-9]+.[0-9]+']
+  workflow_dispatch:
+concurrency:
+  group: windows-${{ github.ref }}
+  cancel-in-progress: false
+permissions:
+  contents: read
+env:
+  RUST_VERSION: 1.99.1
+  NSIS_URL: https://github.com/tauri-apps/binary-releases/releases/download/nsis-3.11/nsis-3.11.zip
+  NSIS_SHA256: c7d27f780ddb6cffb4730138cd1591e841f4b7edb155856901cdf5f214394fa1
+  CARGO_TERM_COLOR: never
+  VPSC_SIGNED_BY: ${{ vars.SIGNPATH_ORG != '' && 'signpath' || '' }}
+jobs:
+  build:
+    # 开发仓库是私有的，Windows 机器要花钱，只在公开仓库打
+    if: github.repository == 'gouzikit/loop'
+    runs-on: windows-latest
+    timeout-minutes: 90
+    permissions:
+      contents: read
+      actions: read
+      id-token: write
+      attestations: write
+    steps:
+      - name: 换行和开发机保持一致
+        run: git config --global core.autocrlf true
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22.20.0 # 随包带的就是这个 node.exe，换版本老用户要下一次完整安装包
+      - name: 核对标签和版本号
+        if: github.ref_type == 'tag'
+        shell: pwsh
+        run: |
+          $v = (Get-Content VERSION -Raw).Trim()
+          if ("v$v" -ne $env:GITHUB_REF_NAME) { throw "标签 $env:GITHUB_REF_NAME 和 VERSION $v 不一样" }
+      - name: 准备 Rust 和 NSIS
+        shell: pwsh
+        run: |
+          rustup toolchain install $env:RUST_VERSION --profile minimal
+          if ($LASTEXITCODE) { throw 'Rust 没装上' }
+          rustup default $env:RUST_VERSION
+          $zip = Join-Path $env:RUNNER_TEMP 'nsis.zip'
+          Invoke-WebRequest $env:NSIS_URL -OutFile $zip
+          if ((Get-FileHash $zip).Hash -ne $env:NSIS_SHA256) { throw 'NSIS 压缩包校验不对' }
+          Expand-Archive $zip -DestinationPath (Join-Path $env:RUNNER_TEMP 'nsis')
+          $exe = Get-ChildItem (Join-Path $env:RUNNER_TEMP 'nsis') -Recurse -Filter makensis.exe | Sort-Object { $_.FullName.Length } | Select-Object -First 1
+          "MAKENSIS=$($exe.FullName)" | Out-File $env:GITHUB_ENV -Append -Encoding utf8
+      - name: 下载 Rust 依赖
+        run: |
+          cargo fetch --locked --manifest-path product/launcher/Cargo.toml
+          cargo fetch --locked --manifest-path product/window/Cargo.toml
+      - name: 编程序
+        run: node tools/build-product.js --edition loop --keyless --step exes
+
+      - name: 送签：启动器、程序窗口、卸载程序
+        id: exes
+        if: env.VPSC_SIGNED_BY != ''
+        uses: actions/upload-artifact@v4
+        with:
+          name: unsigned-exes
+          path: |
+            dist/loop-stage/vps-console.exe
+            dist/loop-stage/loop-ui.exe
+            dist/loop-stage/uninstall.exe
+          retention-days: 3
+      - name: 等签名（要人工批准）
+        if: env.VPSC_SIGNED_BY != ''
+        uses: signpath/github-action-submit-signing-request@v3
+        with:
+          api-token: ${{ secrets.SIGNPATH_API_TOKEN }}
+          organization-id: ${{ vars.SIGNPATH_ORG }}
+          project-slug: loop
+          signing-policy-slug: release-signing
+          artifact-configuration-slug: programs
+          github-artifact-id: ${{ steps.exes.outputs.artifact-id }}
+          wait-for-completion-timeout-in-seconds: 1800
+          output-artifact-directory: dist/loop-stage
+
+      - name: 打安装包
+        run: node tools/build-product.js --edition loop --keyless --step installer
+
+      - name: 送签：安装包
+        id: installer
+        if: env.VPSC_SIGNED_BY != ''
+        uses: actions/upload-artifact@v4
+        with:
+          name: unsigned-installer
+          path: dist/回环-安装包-*.exe
+          retention-days: 3
+      - name: 等签名（要人工批准）
+        if: env.VPSC_SIGNED_BY != ''
+        uses: signpath/github-action-submit-signing-request@v3
+        with:
+          api-token: ${{ secrets.SIGNPATH_API_TOKEN }}
+          organization-id: ${{ vars.SIGNPATH_ORG }}
+          project-slug: loop
+          signing-policy-slug: release-signing
+          artifact-configuration-slug: installer
+          github-artifact-id: ${{ steps.installer.outputs.artifact-id }}
+          wait-for-completion-timeout-in-seconds: 1800
+          output-artifact-directory: dist
+
+      - name: 出更新清单（没签名）
+        run: node tools/build-product.js --edition loop --keyless --step manifest
+      - name: 装一遍、起一下、卸掉
+        shell: pwsh
+        run: node tools/smoke-installer.js dist/update-loop
+      - name: 来源证明
+        uses: actions/attest-build-provenance@v4
+        with:
+          subject-path: dist/update-loop/*
+      - uses: actions/upload-artifact@v4
+        with:
+          name: loop-release
+          path: dist/update-loop/
+          retention-days: 30
+
+  release:
+    if: github.ref_type == 'tag'
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      TAG: ${{ github.ref_name }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: loop-release
+          path: ${{ runner.temp }}/loop
+      - name: 建 Release，附安装包
+        run: |
+          VERSION=${TAG#v}
+          cat "product/notes/loop/$VERSION.txt" > "$RUNNER_TEMP/notes.md"
+          printf '\n\n---\n[校验信息](%s/RELEASES.md) · [Code signing policy](%s#code-signing-policy)\n' "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/blob/main" "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY" >> "$RUNNER_TEMP/notes.md"
+          FILE="$RUNNER_TEMP/loop/Loop-Setup-$VERSION.exe"
+          if gh release view "$TAG" > /dev/null 2>&1; then gh release upload "$TAG" "$FILE" --clobber
+          else gh release create "$TAG" "$FILE" --verify-tag --title "回环 $VERSION" --notes-file "$RUNNER_TEMP/notes.md"; fi
+      - name: 写发布记录
+        run: |
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          git fetch origin main
+          git checkout -B main origin/main
+          node tools/release-log.js "$RUNNER_TEMP/loop" "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
+          git add RELEASES.md
+          git diff --cached --quiet || git commit -m "记录回环 ${TAG#v} 的校验信息"
+          git push origin main

@@ -23,6 +23,17 @@ RequestExecutionLevel user
   !error "要用 tools/build-product.js 打包"
 !endif
 
+; 分步打包（build-product.js --step）：/DUNINST_ONLY 编出来的程序只写出 uninstall.exe 就退出，签过名放进 STAGE；
+; 正式打包带 /DUNINST_READY，卸载程序随顶层文件一起装，不再现写
+!ifdef UNINST_ONLY
+Function .onInit
+  SetSilent silent
+  WriteUninstaller "$EXEDIR\uninstall.exe"
+  SetErrorLevel 0
+  Quit
+FunctionEnd
+!endif
+
 ; 代码签名（tools/build-product.js 配了证书才会定义 SIGNCMD）：安装包和卸载程序生成后各签一次
 !ifdef SIGNCMD
   !finalize '"${SIGNCMD}" "%1"' = 0
@@ -46,7 +57,7 @@ VIAddVersionKey /LANG=2052 "ProductVersion" "${VERSION}"
 !define MUI_ABORTWARNING
 !define MUI_WELCOMEPAGE_TITLE "安装 ${APPNAME} ${VERSION}"
 !ifdef LOOP_EDITION
-!define MUI_WELCOMEPAGE_TEXT "在这台电脑上打开看板和工作流。"
+!define MUI_WELCOMEPAGE_TEXT "在这台电脑上打开看板和工作流。$\r$\n$\r$\n只装在当前用户下，会建桌面和开始菜单快捷方式，可以在「设置 › 应用」里卸载。$\r$\n$\r$\n装好后会定期检查新版本。云端账号和手机接力是可选的，用到时才会把数据发到我们的服务器，收什么、存多久见隐私政策：$\r$\nhttps://loop.dogclass.cn/privacy"
 !else
 !define MUI_WELCOMEPAGE_TEXT "把一台 Linux 服务器（Debian / Ubuntu）变成你的云端工作站：远程桌面、网页终端、Claude / Codex 工作台。$\r$\n$\r$\n打开后用服务器 IP、用户名和密码登录，按向导一步步自动搭好。$\r$\n$\r$\n本程序只通过 SSH 连接服务器，不需要管理员权限安装。"
 !endif
@@ -108,7 +119,9 @@ Section "Install"
   RMDir /r "$INSTDIR\runtime.prev"
   ; 顶层文件（启动器、窗口程序、图标）
   File /r /x app /x runtime "${STAGE}\*"
+!ifndef UNINST_READY
   WriteUninstaller "$INSTDIR\uninstall.exe"
+!endif
   Goto installed
 
   bad_swap:

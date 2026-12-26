@@ -915,10 +915,11 @@ test('开跑后 Git 才认不出仓库，也会说明本轮不能撤销', async 
   const id = await h.make();
   const [status] = await h.post({ action: 'send', id, text: '第一轮' }, 'console');
   assert.equal(status, 200);
+  const [turn] = h.cs._t.sessions.get(id).turns;
+  await waitUntil(() => turn.startCommit); // 机器忙时开跑前的快照晚一步补上，拍好了再弄坏仓库
   fs.writeFileSync(path.join(h.proj, '.git', 'HEAD'), 'broken\n');
   await h.finish(id);
   const done = await h.get(id, 'console');
-  const [turn] = h.cs._t.sessions.get(id).turns;
   assert.ok(turn.startCommit && !turn.endCommit);
   assert.equal(turn.status, 'completed');
   assert.equal(done.turns[0].canRevert, false);
@@ -935,10 +936,11 @@ test('桌面新会话直接发送只写一次树，单独创建后再发送仍�
     ...opts, onGitSpawn: args => gitCalls.push(args[0]),
   }));
   const [, first] = await h.post({ action: 'send', executor: 'codex', cwd: h.proj, text: '新会话' }, 'console');
+  const s = h.cs._t.sessions.get(first.id);
+  await waitUntil(() => s.turns[0].startCommit); // 机器忙时晚一步补上
   assert.equal(extraProbe.mock.callCount(), 0);
   assert.equal(gitCalls.filter(x => x === 'write-tree').length, 1);
   assert.equal(gitCalls.filter(x => x === 'rev-parse').length, 1);
-  const s = h.cs._t.sessions.get(first.id);
   const git = (...args) => cp.execFileSync('git', args, { cwd: h.proj, encoding: 'utf8' }).trim();
   assert.equal(git('rev-parse', s.turns[0].startCommit + '^'), s.baseCommit);
   await h.finish(first.id);
@@ -950,6 +952,7 @@ test('桌面新会话直接发送只写一次树，单独创建后再发送仍�
   fs.writeFileSync(path.join(h.proj, 'README.md'), '中间改动');
   await h.post({ action: 'send', id, text: '已有会话' }, 'console');
   const existing = h.cs._t.sessions.get(id);
+  await waitUntil(() => existing.turns[0].startCommit);
   assert.equal(git('show', existing.baseCommit + ':README.md'), '# demo');
   assert.equal(git('show', existing.turns[0].startCommit + ':README.md'), '中间改动');
   fs.writeFileSync(path.join(h.proj, 'README.md'), '执行中改动');

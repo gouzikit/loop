@@ -8,6 +8,11 @@
 // 产物：dist/VPS控制台-安装包-<版本>.exe，版本号在仓库根 VERSION。
 // 需要：Rust（编启动器）、NSIS（默认用 Tauri 自带的 %LOCALAPPDATA%\tauri\NSIS，或设 MAKENSIS）。
 // 内置的 Node 默认就是运行本脚本的这个 node.exe（或设 NODE_EXE 指定）。
+//
+// GitHub 上打包（.github/workflows/windows.yml）用这两个参数，更新私钥不进 GitHub：
+//   --keyless   不要私钥：内置插件用仓库里预先签好的清单（product/signed-plugins/），更新清单只出没签名的
+//               latest.unsigned.json，回到本机由 tools/sign-release.js 核对来源后签名
+//   --step exes|installer|manifest   分三步跑，中间能把程序和安装包送去代码签名；不带就一次跑完
 // ============================================================================
 const fs = require('fs');
 const path = require('path');
@@ -22,7 +27,10 @@ const { enabled, excluded, loopBrand } = require('../remote/features.js');
 const pos = process.argv.indexOf('--edition');
 const edition = pos === -1 ? 'product' : process.argv[pos + 1];
 if (!['product','loop'].includes(edition)) throw Error('构建版本只能是 product 或 loop');
-const loop = edition === 'loop', stageOnly = process.argv.includes('--stage-only');
+const loop = edition === 'loop', stageOnly = process.argv.includes('--stage-only'), keyless = process.argv.includes('--keyless');
+const stepAt = process.argv.indexOf('--step'), only = stepAt === -1 ? '' : process.argv[stepAt + 1];
+if (stepAt !== -1 && !['exes', 'installer', 'manifest'].includes(only)) throw Error('--step 只能是 exes、installer 或 manifest');
+const step = (name) => !only || only === name;
 const title = loop ? loopBrand.title : 'VPS控制台';
 const STAGE = path.join(DIST, edition + '-stage');
 const OUT = path.join(DIST, `${title}-安装包-${VERSION}.exe`);
@@ -36,7 +44,8 @@ const SIGN_KEY = process.env.VPSC_SIGN_KEY || path.join(require('os').homedir(),
 const PUB_FILE = path.join(ROOT, 'product', 'update-pubkey.pem');
 let signKey, pubkey;
 // 只暂存时默认无需私钥；显式提供了现有发行私钥，可单独验收签过名的内置插件。
-if (!stageOnly || process.env.VPSC_SIGN_KEY && fs.existsSync(SIGN_KEY)) {
+if (keyless) pubkey = fs.readFileSync(PUB_FILE, 'utf8');
+else if (!stageOnly || process.env.VPSC_SIGN_KEY && fs.existsSync(SIGN_KEY)) {
   if (!stageOnly && !fs.existsSync(SIGN_KEY)) {
     if (fs.existsSync(PUB_FILE)) { console.error(`找不到更新签名私钥 ${SIGN_KEY}（product/update-pubkey.pem 已存在，重新生成会让老用户收不到更新）。从备份恢复它，或设 VPSC_SIGN_KEY。`); process.exit(1); }
     const kp = crypto.generateKeyPairSync('ed25519');
@@ -51,7 +60,7 @@ if (!stageOnly || process.env.VPSC_SIGN_KEY && fs.existsSync(SIGN_KEY)) {
 }
 let feed = process.env.VPSC_UPDATE_FEED;
 if (feed == null) { try { const u = JSON.parse(fs.readFileSync(path.join(ROOT, 'product', 'update.json'), 'utf8')); feed = (loop ? u.loopFeed : u.feed) || ''; } catch { feed = ''; } }
-const { signedText, releaseText, packApp } = require(path.join(ROOT, 'local', 'update.js'));
+const { packApp } = require(path.join(ROOT, 'local', 'update.js'));
 
 function run(cmd, args, opts = {}) {
   const r = spawnSync(cmd, args, { stdio: 'inherit', ...opts });
@@ -67,13 +76,25 @@ function copyDir(src, dst, skip = () => false) {
   }
 }
 
-console.log(`== ${loop ? title : '发行版'} ${VERSION}`);
+const stagedNode = path.join(STAGE, 'runtime', loop ? loopBrand.runtime : 'vpsc-node.exe');
+const UNINST = path.join(STAGE, 'uninstall.exe'); // 分步打包时先生成好，签过名再装进安装包
+const makensis = [process.env.MAKENSIS, path.join(process.env.LOCALAPPDATA || '', 'tauri', 'NSIS', 'makensis.exe'),
+  'C:\\Program Files (x86)\\NSIS\\makensis.exe'].find((p) => p && fs.existsSync(p));
+function nsis(out, extra = []) {
+  if (!makensis) { console.error('没找到 makensis.exe（装 NSIS 或设 MAKENSIS）'); process.exit(1); }
+  run(makensis, ['/V2', '/INPUTCHARSET', 'UTF8', ...(loop ? [`/DAPPNAME=${title}`, `/DAPPDIR=${title}`, `/DDATAFOLDER=${loopBrand.data}`,
+    `/DNODEEXE=${loopBrand.runtime}`, `/DUIEXE=${loopBrand.window}`, '/DLOOP_EDITION'] : []) /* 不能叫 LOOP：NSIS 的 define 不分大小写，和 LogicLib 的 Loop 宏撞名 */,
+  ...extra, `/DVERSION=${VERSION}`, `/DSTAGE=${STAGE}`, `/DOUTFILE=${out}`, path.join(ROOT, 'product', 'installer.nsi')]);
+}
+
+console.log(`== ${loop ? title : '发行版'} ${VERSION}${only ? ' · ' + only : ''}`);
+if (step('exes')) {
 fs.rmSync(STAGE, { recursive: true, force: true });
 fs.mkdirSync(STAGE, { recursive: true });
 
 console.log('== 程序文件');
 const omit = new Set(excluded(enabled(edition)));
-if (signKey) omit.add('remote/plugins'); // 仅放入下方实际签过的文件
+if (pubkey) omit.add('remote/plugins'); // 仅放入下方实际签过的文件
 // 安装包不带测试夹具；发行版保持原清单。
 if (loop) omit.add('remote/test');
 for (const folder of ['local','remote'])
@@ -81,12 +102,11 @@ for (const folder of ['local','remote'])
 // 回环「添加 VPS」要把装机脚本传到执行机（local/vps-hosts.js 按 app/tools/worker/install.sh 读）；tools 目录其余不进安装包
 if (loop) { fs.mkdirSync(path.join(STAGE, 'app', 'tools', 'worker'), { recursive: true }); fs.copyFileSync(path.join(ROOT, 'tools', 'worker', 'install.sh'), path.join(STAGE, 'app', 'tools', 'worker', 'install.sh')); }
 fs.writeFileSync(path.join(STAGE, 'app', 'VERSION'), VERSION + '\n');
-if (signKey) {
+if (pubkey) {
   require('./publish-plugin.js').stageBuiltins(path.join(STAGE, 'app', 'remote'), VERSION, { signKey, pubkey });
   fs.writeFileSync(path.join(STAGE, 'app', 'local', 'release-root.js'), `'use strict';\nmodule.exports = ${JSON.stringify(pubkey)};\n`);
 }
 // --stage-only 默认仍只暂存应用。显式 --stage-runtime 可在不打包时核对实际随包 Node。
-const stagedNode = path.join(STAGE, 'runtime', loop ? loopBrand.runtime : 'vpsc-node.exe');
 if (!stageOnly || process.argv.includes('--stage-runtime')) {
   const report = require('./stage-node.js').stageNode(process.env.NODE_EXE || process.execPath, stagedNode);
   fs.writeFileSync(path.join(DIST, edition + '-node.json'), JSON.stringify(report, null, 2) + '\n');
@@ -94,11 +114,8 @@ if (!stageOnly || process.argv.includes('--stage-runtime')) {
   console.log('== 随包 Node', JSON.stringify(report.runtime));
 }
 if (stageOnly) process.exit(0);
-const issuedAt = Date.now();
-{
-  fs.writeFileSync(path.join(STAGE, 'app', 'update.json'), JSON.stringify({ feed, issuedAt }, null, 2));
-  console.log('   更新源', feed || '（没配，装好的程序不会检查更新）');
-}
+fs.writeFileSync(path.join(STAGE, 'app', 'update.json'), JSON.stringify({ feed, issuedAt: Date.now() }, null, 2));
+console.log('   更新源', feed || '（没配，装好的程序不会检查更新）');
 // 回环版用自己的图标（12-16 定稿：黑色圆角方底 + 白色螺旋上升，tools/make-ico.js 从 out/icon-drafts/final 打包）；发行版照旧
 const ICON = path.join(ROOT, 'product', loop ? 'loop.ico' : 'app.ico');
 fs.copyFileSync(ICON, path.join(STAGE, 'app.ico'));
@@ -128,20 +145,38 @@ fs.copyFileSync(path.join(WDIR, 'target', 'release', 'vpsc-window.exe'), path.jo
 // 运行环境指纹：内置 Node + 启动器源码 + 图标 + 安装脚本。和上一版一样时，老用户只下程序包（约 150 KB）；
 // 变了才下完整安装包。启动器按源码算（exe 每次编出来字节都不同），Cargo.toml 去掉版本号那行。
 const rid = crypto.createHash('sha256');
+// 文本都先统一成 LF：12-21 改版本号时工具把 CRLF 写成了 LF，指纹跟着变，老用户白下了一次完整安装包（1.2.42）；GitHub 上检出的换行也和本机不同
+const lf = (f) => fs.readFileSync(f, 'utf8').replace(/\r\n/g, '\n');
 rid.update(fs.readFileSync(stagedNode));
-for (const f of ['src/main.rs', 'build.rs']) rid.update(fs.readFileSync(path.join(LDIR, f)));
-// toml 先统一成 LF：12-21 改版本号时工具把 CRLF 写成了 LF，指纹跟着变，老用户白下了一次完整安装包（1.2.42）
-rid.update(fs.readFileSync(toml, 'utf8').replace(/\r\n/g, '\n').replace(/^version = ".*"$/m, ''));
-for (const f of ['src/main.rs', 'build.rs']) rid.update(fs.readFileSync(path.join(WDIR, f)));
+for (const f of ['src/main.rs', 'build.rs']) rid.update(lf(path.join(LDIR, f)));
+rid.update(lf(toml).replace(/^version = ".*"$/m, ''));
+for (const f of ['src/main.rs', 'build.rs']) rid.update(lf(path.join(WDIR, f)));
 // Cargo.lock 里有窗口程序自己的版本号（每版都变），去掉它，只看依赖
-rid.update(fs.readFileSync(path.join(WDIR, 'Cargo.lock'), 'utf8').replace(/\r\n/g, '\n').replace(/(name = "vpsc-window"\n)version = ".*"/, '$1'));
-rid.update(fs.readFileSync(wtoml, 'utf8').replace(/\r\n/g, '\n').replace(/^version = ".*"$/m, ''));
+rid.update(lf(path.join(WDIR, 'Cargo.lock')).replace(/(name = "vpsc-window"\n)version = ".*"/, '$1'));
+rid.update(lf(wtoml).replace(/^version = ".*"$/m, ''));
 rid.update(fs.readFileSync(ICON));
-rid.update(fs.readFileSync(path.join(ROOT, 'product', 'installer.nsi')));
+rid.update(lf(path.join(ROOT, 'product', 'installer.nsi')));
 if (loop) rid.update('edition:loop'); // 启动器按版本编进不同名字；发行版指纹保持原样
-const runtimeId = rid.digest('hex').slice(0, 16);
-fs.writeFileSync(path.join(STAGE, 'app', 'runtime.id'), runtimeId + '\n');
-console.log('   运行环境指纹', runtimeId);
+if (process.env.VPSC_SIGNED_BY) rid.update('signed:' + process.env.VPSC_SIGNED_BY); // 开始签名（或换证书）那一版，老用户也要换上签过的程序
+const id = rid.digest('hex').slice(0, 16);
+fs.writeFileSync(path.join(STAGE, 'app', 'runtime.id'), id + '\n');
+console.log('   运行环境指纹', id);
+
+if (only) { // 卸载程序平时由安装包在用户电脑上现写出来，没法事先签名：这里先生成一份
+  console.log('== 卸载程序');
+  const gen = path.join(DIST, 'uninstall-gen'), exe = path.join(gen, 'gen.exe');
+  fs.rmSync(gen, { recursive: true, force: true }); fs.mkdirSync(gen, { recursive: true });
+  nsis(exe, ['/DUNINST_ONLY']);
+  run(exe, ['/S']);
+  fs.copyFileSync(path.join(gen, 'uninstall.exe'), UNINST);
+  fs.rmSync(gen, { recursive: true, force: true });
+}
+}
+if (only === 'exes') process.exit(0);
+const issuedAt = JSON.parse(fs.readFileSync(path.join(STAGE, 'app', 'update.json'), 'utf8')).issuedAt;
+const runtimeId = fs.readFileSync(path.join(STAGE, 'app', 'runtime.id'), 'utf8').trim();
+
+if (step('installer')) {
 
 // ---------------------------------------------------------------- 代码签名（可选）
 // 有证书就签：启动器、安装包、卸载程序。没签名的 exe 第一次运行会被 SmartScreen 拦一下，杀毒也更容易误报。
@@ -162,12 +197,10 @@ if (process.env.VPSC_SIGN_PFX || process.env.VPSC_SIGN_THUMB) {
 }
 
 console.log('== NSIS');
-const makensis = [process.env.MAKENSIS, path.join(process.env.LOCALAPPDATA || '', 'tauri', 'NSIS', 'makensis.exe'),
-  'C:\\Program Files (x86)\\NSIS\\makensis.exe'].find((p) => p && fs.existsSync(p));
-if (!makensis) { console.error('没找到 makensis.exe（装 NSIS 或设 MAKENSIS）'); process.exit(1); }
 try { fs.unlinkSync(OUT); } catch { /* 无 */ }
-run(makensis, ['/V2', '/INPUTCHARSET', 'UTF8', ...(loop ? [`/DAPPNAME=${title}`, `/DAPPDIR=${title}`, `/DDATAFOLDER=${loopBrand.data}`,
-  `/DNODEEXE=${loopBrand.runtime}`, `/DUIEXE=${loopBrand.window}`, '/DLOOP_EDITION'] : []) /* 不能叫 LOOP：NSIS 的 define 不分大小写，和 LogicLib 的 Loop 宏撞名 */, ...(signCmd ? [`/DSIGNCMD=${signCmd}`] : []), `/DVERSION=${VERSION}`, `/DSTAGE=${STAGE}`, `/DOUTFILE=${OUT}`, path.join(ROOT, 'product', 'installer.nsi')]);
+nsis(OUT, [...(signCmd ? [`/DSIGNCMD=${signCmd}`] : []), ...(fs.existsSync(UNINST) ? ['/DUNINST_READY'] : [])]);
+}
+if (only === 'installer') process.exit(0);
 
 const buf = fs.readFileSync(OUT);
 const sha256 = crypto.createHash('sha256').update(buf).digest('hex');
@@ -193,10 +226,11 @@ const m = {
   issuedAt, expiresAt: issuedAt + 90 * 86400e3, notes, date: new Date(issuedAt).toISOString().slice(0, 10),
   ...(loop && { edition: 'loop' }), // 回环清单把 edition 签进去（releaseText v3），发行版清单不带
 };
-m.sig = crypto.sign(null, Buffer.from(signedText(m)), signKey).toString('base64');
-m.sigV2 = crypto.sign(null, Buffer.from(releaseText(m)), signKey).toString('base64');
-fs.writeFileSync(path.join(UPD, 'latest.json'), JSON.stringify(m, null, 2));
-console.log(`  更新包 ${UPD}（latest.json + ${file} + ${appFile} ${(pkg.length / 1024).toFixed(0)} KB）${notes ? '' : '  ⚠ 没写更新说明 ' + path.relative(ROOT, notesFile)}`);
+const { signManifest } = require('./sign-release.js');
+const latest = signKey ? 'latest.json' : 'latest.unsigned.json';
+fs.writeFileSync(path.join(UPD, latest), JSON.stringify(signKey ? signManifest(m, signKey) : m, null, 2));
+fs.writeFileSync(path.join(UPD, 'build.json'), JSON.stringify({ feed, commit: process.env.GITHUB_SHA || '' }, null, 2)); // 不上传，发布前核对用
+console.log(`  更新包 ${UPD}（${latest} + ${file} + ${appFile} ${(pkg.length / 1024).toFixed(0)} KB）${notes ? '' : '  ⚠ 没写更新说明 ' + path.relative(ROOT, notesFile)}`);
 if (!prev?.runtime) console.log(`  运行环境指纹 ${runtimeId}（没有上次打包的清单可比）`);
 else if (prev.runtime === runtimeId) console.log(`  运行环境指纹 ${runtimeId}：和上次打包（${prev.version}）相同，从它升级的老用户只下程序包`);
 else console.log(`  ⚠ 运行环境指纹 ${runtimeId}：和上次打包（${prev.version}，${prev.runtime}）不同，老用户要下完整安装包（内置 Node、启动器 / 窗口源码、图标或安装脚本变了）`);

@@ -88,7 +88,7 @@
 
 需要 **Windows 10 / 11（64 位）**。自带运行环境，装在当前用户下，**不要管理员权限**。
 
-1. **安装**：到本仓库的 [Releases](../../releases) 下载 `Loop-Setup-<版本>.exe`，双击安装。
+1. **安装**：到本仓库的 [Releases](../../releases) 下载 `Loop-Setup-<版本>.exe`，双击安装。签名情况见 [Code signing policy](#code-signing-policy)。
 2. **连上模型**：打开左下角 **「AI 账号」**，二选一：
    - **订阅 / 官方命令行**：装好并登录 Claude Code、Codex 或反重力，卡片上有安装命令和登录指引；
    - **自带 API Key（按量计费）**：在 **「按量 API / 自带 Key」** 填 DeepSeek、智谱 GLM、Kimi 或自定义的 OpenAI 兼容接口，可以给每单设金额上限。
@@ -182,6 +182,22 @@ node local/server.js --loop --open
 - 🛡️ **[claude-defender](https://github.com/gouzikit/claude-defender)**（[在线体验](https://gouzikit.github.io/claude-defender/)）：回环官方推荐的 **Claude 多账号独立出口防封底座 & Agent Skill** —— 一键生成 Clash 多端口静态 ISP / 双跳白名单脚本、远端 IPv6 守卫与按套餐自动分配白名单，直接对接回环的多槽位代理。
 - 🌐 **[LINUX DO 社区](https://linux.do)**：真诚开放的技术交流社区，感谢社区与佬友们的思路启发与持续反馈。
 - ✨ 更多零废话 AI 编程效率工具持续更新于作者主页 👉 **[@gouzikit](https://github.com/gouzikit)**，欢迎点个 **Follow** 或 **Star**！
+
+---
+
+## Code signing policy
+
+**安装包目前还没有代码签名**，第一次运行时 Windows 可能会提示「未知发布者」。我们准备向 SignPath Foundation 申请免费的开源代码签名，批准后按下面的规则执行：
+
+> Free code signing provided by [SignPath.io](https://about.signpath.io/), certificate by [SignPath Foundation](https://signpath.org/).
+>
+> - Committers and reviewers: [gouzikit](https://github.com/gouzikit)
+> - Approvers: [gouzikit](https://github.com/gouzikit)
+> - Privacy policy: <https://loop.dogclass.cn/privacy>
+
+Installers are **not signed yet**; the policy above takes effect once the application is approved. Every signing request will be approved manually, and only binaries built from this repository will be signed.
+
+安装包由 [GitHub Actions](.github/workflows/windows.yml) 从本仓库的源码打包，带 GitHub 来源证明，可以用 `gh attestation verify <安装包> -R gouzikit/loop` 核对（从 1.2.80 起）。
 
 ---
 

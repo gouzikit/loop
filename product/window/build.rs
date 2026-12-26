@@ -24,6 +24,9 @@ fn main() {
     let out = PathBuf::from(env::var("OUT_DIR").unwrap());
     let ver = env::var("CARGO_PKG_VERSION").unwrap();
     let v: Vec<&str> = ver.split('.').collect();
+    // 名字跟着版本走（回环 / VPS 控制台），任务管理器和代码签名都认它
+    println!("cargo:rerun-if-env-changed=VPSC_BUILD_NAME");
+    let name = env::var("VPSC_BUILD_NAME").unwrap_or_else(|_| "VPS 控制台".into());
     let vc = format!("{},{},{},0", v[0], v.get(1).unwrap_or(&"0"), v.get(2).unwrap_or(&"0"));
     let rc = out.join("app.rc");
     // rc.exe 读 UTF-16LE（带 BOM）最稳，中文不会乱
@@ -31,10 +34,10 @@ fn main() {
         "1 ICON \"{ico}\"\r\n\
          1 VERSIONINFO\r\nFILEVERSION {vc}\r\nPRODUCTVERSION {vc}\r\nFILEOS 0x40004\r\nFILETYPE 1\r\nBEGIN\r\n\
          BLOCK \"StringFileInfo\"\r\nBEGIN\r\nBLOCK \"080404b0\"\r\nBEGIN\r\n\
-         VALUE \"FileDescription\", \"VPS 控制台\"\r\nVALUE \"ProductName\", \"VPS 控制台\"\r\n\
+         VALUE \"FileDescription\", \"{name}\"\r\nVALUE \"ProductName\", \"{name}\"\r\n\
          VALUE \"FileVersion\", \"{ver}\"\r\nVALUE \"ProductVersion\", \"{ver}\"\r\nVALUE \"OriginalFilename\", \"vpsc-window.exe\"\r\n\
          END\r\nEND\r\nBLOCK \"VarFileInfo\"\r\nBEGIN\r\nVALUE \"Translation\", 0x804, 1200\r\nEND\r\nEND\r\n",
-        ico = ico.display().to_string().replace('\\', "\\\\"), vc = vc, ver = ver
+        ico = ico.display().to_string().replace('\\', "\\\\"), vc = vc, ver = ver, name = name
     );
     let mut bytes = vec![0xFF, 0xFE];
     for u in text.encode_utf16() { bytes.extend_from_slice(&u.to_le_bytes()); }
