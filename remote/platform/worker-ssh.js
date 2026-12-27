@@ -30,6 +30,13 @@ function slotLoginTerminal(host, executor, slot, { config, open = openTerminal }
   return open(['-F', config, '-tt', '-e', 'none', '-o', 'ForwardAgent=no', '-o', 'ForwardX11=no', '-o', 'BatchMode=yes', '-o', 'StrictHostKeyChecking=yes', '--', host,
     `cd /; /usr/sbin/runuser -u worker -- /opt/node22/bin/node /opt/vps-console/local/node-cli.js login ${executor} ${slot} --own-exit; echo; echo 按回车关闭这个窗口; read -r _`]);
 }
+// 同一个登录，不开终端：官方程序在执行机后台跑，经标准输入输出和回环对话（local/login-relay.js）
+function slotLoginArgs(host, executor, slot, config) {
+  if (!validHost(host) || !path.isAbsolute(config || '') || !fs.existsSync(config) || !capsOf(executor)?.nodeAdapter ||
+      !require('../node-proto.js').safeSlot(slot)) throw Error('登录连接参数无效');
+  return ['-F', config, '-T', '-e', 'none', '-o', 'ForwardAgent=no', '-o', 'ForwardX11=no', '-o', 'BatchMode=yes', '-o', 'StrictHostKeyChecking=yes', '--', host,
+    `cd /; exec /usr/sbin/runuser -u worker -- /opt/node22/bin/node /opt/vps-console/local/node-cli.js login ${executor} ${slot} --own-exit --web`];
+}
 function loginTerminal(host, id, executor) {
   if (!validHost(host) || !/^[a-f0-9-]{36}$/.test(id)) throw Error('登录连接参数无效');
   const port = capsOf(executor).loginForwardPort;
@@ -56,4 +63,4 @@ function transfer(host, request, { config } = {}) {
     child.stdin.end(JSON.stringify(request));
   });
 }
-module.exports = { loginTerminal, slotLoginTerminal, validHost, transfer };
+module.exports = { loginTerminal, slotLoginTerminal, slotLoginArgs, validHost, transfer };

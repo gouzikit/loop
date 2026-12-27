@@ -6,7 +6,7 @@
 (() => {
   const V = { list: null, err: '', busy: '', timer: 0, seq: 0 };
   const A = { open: false, step: 'form', form: {}, fp: null, job: '', st: null, err: '', busy: false, timer: 0, seq: 0, run: 0, starting: false };
-  const X = { open: false, name: '', cur: null, pool: null, rows: [], test: null, testedKey: '', err: '', note: '', busy: false, direct: false, run: 0, lost: '', wait: null, timer: 0 };
+  const X = { open: false, name: '', cur: null, pool: null, rows: [], test: null, testedKey: '', err: '', failed: '', note: '', busy: false, direct: false, run: 0, lost: '', wait: null, timer: 0 };
   const EX_IDS = ['claude', 'codex', 'agy', 'opencode'];
   const EX_NAME = { claude: 'Claude', codex: 'Codex', agy: '反重力', opencode: 'OpenCode' };
   const DIRECT_ACK = '我知道这样会用机房 IP 登录账号';
@@ -274,7 +274,7 @@
   function loginHtml(r, i) {
     if (X.cur.installed && !X.cur.installed[r.ex]) return `<span class="lp-pill">没装 ${esc(EX_NAME[r.ex] || r.ex)}</span>`;
     const on = loggedIn(r), busy = X.busy === 'login' && X.wait?.key === rowKey(r);
-    return `<span class="lp-pill ${on ? 'pos' : 'warn'}">${on ? '已登录' : '没登录'}</span><button type="button" class="btn sm${on ? ' ghost' : ''}" data-va="login" data-vx-login="${i}"${X.busy || r.pick !== 'keep' ? ' disabled' : ''}${r.pick !== 'keep' ? ' title="先保存出口再登录"' : ''} aria-label="登录 ${esc(EX_NAME[r.ex] || r.ex)} ${esc(r.slot)}">${busy ? '正在核对出口…' : on ? '重新登录' : '登录'}</button>`;
+    return `<span class="lp-pill ${on ? 'pos' : 'warn'}">${on ? '已登录' : '没登录'}</span><button type="button" class="btn sm${on ? ' ghost' : ''}" data-va="login" data-vx-login="${i}"${X.busy || r.pick !== 'keep' ? ' disabled' : ''}${r.pick !== 'keep' ? ' title="先保存出口再登录"' : ''} aria-label="登录 ${esc(EX_NAME[r.ex] || r.ex)} ${esc(r.slot)}">${busy ? '正在核对出口…' : on ? '重新登录' : '登录'}</button>${X.failed === rowKey(r) && !X.busy ? `<button type="button" class="btn sm ghost" data-va="login" data-vx-term="1" data-vx-login="${i}">改用终端登录</button>` : ''}`;
   }
   function xRow(r, i) {
     const cur = X.cur?.executors?.[r.ex]?.[r.slot] || '';
@@ -335,13 +335,16 @@
       const row = X.rows[Number(b.dataset.vxLogin)];
       if (!row) return;
       stopWait();
-      X.busy = 'login'; X.wait = { key: rowKey(row) }; X.note = ''; xPaint();
+      const terminal = Boolean(b.dataset.vxTerm);
+      X.busy = 'login'; X.wait = { key: rowKey(row) }; X.note = ''; X.failed = ''; xPaint();
       try {
-        const { exit, browser } = await call({ action: 'login', name, executor: row.ex, slot: row.slot });
+        const { exit, browser, web } = await call({ action: 'login', name, executor: row.ex, slot: row.slot, ...(terminal && { terminal }) });
         if (run !== X.run) return;
-        X.note = `出口已核对：${[exit.ip, exit.city, exit.country].filter(Boolean).join(' · ')}。在弹出的黑色窗口里照提示登录 ${EX_NAME[row.ex]} · ${row.slot}，${browser?.ok ? '里面的链接复制到刚打开的隔离窗口里打开，别直接点：直接点会用你平时的浏览器，走的不是这个出口。'
-          : browser ? `隔离窗口没打开（${browser.error}）。用平时的浏览器打开链接，走的是你电脑自己的网络。` : '里面的链接请用这个号平时用的浏览器打开。'}`;
-        X.wait.left = loggedIn(row) ? 0 : 120; // 重新登录看不出变化，不等
+        if (web) {
+          Object.assign(X.wait, { web: true, name, ex: row.ex, slot: row.slot, misses: 0 });
+          X.note = `出口已核对：${exitText(exit)}。正在打开 ${EX_NAME[row.ex]} · ${row.slot} 专用的隔离浏览器，几秒后会出现登录页。`;
+        } else X.note = `出口已核对：${exitText(exit)}。${terminalNote(row, browser)}`;
+        if (!web) X.wait.left = loggedIn(row) ? 0 : 120; // 重新登录看不出变化，不等
       } catch (e) { if (run !== X.run) return; X.err = errText(e); X.wait = null; }
       X.busy = false; xPaint();
       return waitLogin();
@@ -386,10 +389,45 @@
       X.busy = false; return xPaint();
     }
   }
+  const exitText = (exit) => [exit.ip, exit.city, exit.country].filter(Boolean).join(' · ');
+  const terminalNote = (row, browser) => `在弹出的黑色窗口里照提示登录 ${EX_NAME[row.ex]} · ${row.slot}，${browser?.ok ? '里面的链接复制到刚打开的隔离窗口里打开，别直接点：直接点会用你平时的浏览器，走的不是这个出口。'
+    : browser ? `隔离窗口没打开（${browser.error}）。用平时的浏览器打开链接，走的是你电脑自己的网络。` : '里面的链接请用这个号平时用的浏览器打开。'}`;
+  // 隔离窗口里的登录：回环知道什么时候登完，每 1.5 秒问一次
+  function waitWeb() {
+    const run = X.run, w = X.wait;
+    X.timer = setTimeout(async () => {
+      let st = null;
+      try { st = await call({ action: 'login-status', name: w.name, executor: w.ex, slot: w.slot }); w.misses = 0; } catch { w.misses++; }
+      if (run !== X.run || w !== X.wait) return;
+      const row = { ex: w.ex, slot: w.slot }, who = `${EX_NAME[w.ex]} · ${w.slot}`;
+      if (!st && w.misses < 10) return waitWeb();
+      if (st?.running) {
+        const note = st.stage === 'waiting' ? `${who} 的登录页已在隔离浏览器里打开。登录并点「授权」，看到成功提示就完成了；关掉那个窗口就是取消。` : '';
+        if (note && note !== X.note) { X.note = note; if (!X.busy) xPaint(); }
+        return waitWeb();
+      }
+      if (st?.terminal && !st.error) {
+        const wait = loggedIn(row) ? 0 : 120;
+        X.note = '自动登录用不了，已改用终端。' + terminalNote(row, st.browser);
+        X.wait = { key: w.key, left: wait };
+        if (!X.busy) xPaint();
+        return waitLogin();
+      }
+      stopWait();
+      if (st?.ok) {
+        const has = X.cur.loggedIn ||= {};
+        has[w.ex] = [...new Set([...(has[w.ex] || []), w.slot])];
+        X.err = ''; X.note = `${who} 登录成功。`;
+        toast(`${w.name} 的 ${who} 登录成功`, 'ok');
+      } else { X.note = ''; X.failed = w.key; X.err = st?.error || '读不到登录进度，请看隔离窗口里的提示，再重新打开这个弹窗'; }
+      if (!X.busy) xPaint();
+    }, 1500);
+  }
   function stopWait() { clearTimeout(X.timer); X.timer = 0; X.wait = null; }
   // 登录在终端里做，页面不知道什么时候完：10 分钟内每 5 秒读一次执行机，登上了就改成「已登录」
   function waitLogin() {
     clearTimeout(X.timer);
+    if (X.wait?.web) return waitWeb();
     if (!X.wait?.left) return;
     const run = X.run, w = X.wait;
     X.timer = setTimeout(async () => {
@@ -419,7 +457,7 @@
     }
     const run = ++X.run;
     stopWait();
-    Object.assign(X, { open: true, name, cur: null, pool: null, rows: [], test: null, testedKey: '', err: '', note: '', busy: false, direct: false, lost: '' });
+    Object.assign(X, { open: true, name, cur: null, pool: null, rows: [], test: null, testedKey: '', err: '', failed: '', note: '', busy: false, direct: false, lost: '' });
     xPaint();
     if (!d.open) d.showModal();
     try { const cur = await call({ action: 'exits-get', name }); if (run !== X.run) return; X.cur = cur; X.rows = rowsFrom(cur); X.direct = !cur.requireSlotProxy; }

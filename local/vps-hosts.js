@@ -53,6 +53,7 @@ function hosts(dir, { getPort, signedPost, nodeInfo = () => null, spawn = requir
   installScript = path.join(__dirname, '..', 'tools', 'worker', 'install.sh'), archive = () => require('../remote/node-code.js').archive(),
   log = () => {}, now = Date.now, wait = require('timers/promises').setTimeout,
   transfer = require('../remote/platform/worker-ssh.js').transfer, terminal = require('../remote/platform/worker-ssh.js').slotLoginTerminal } = {}) {
+  const { slotLoginArgs } = require('../remote/platform/worker-ssh.js');
   const root = path.join(dir, 'vps');
   const file = path.join(root, 'hosts.json'), knownHosts = path.join(root, 'known_hosts'), sshConfig = path.join(root, 'ssh_config');
   // 旧登记的钥匙留在原处。新 ID 超过显示名长度上限，两个文件命名空间不会重合。
@@ -465,15 +466,26 @@ function hosts(dir, { getPort, signedPost, nodeInfo = () => null, spawn = requir
   }
 
   // 登录按钮：在这台电脑上开一个连到执行机的终端，官方登录由人自己做。出口检查在 local/vps-exits.js
-  async function openLogin(name, executor, slot) {
+  function readyToLogin(name) {
     const h = load().find((x) => x.name === name);
     if (!h || h.pending) throw Error('没有这台执行机，或还没装完');
     if (nodeInfo(name)?.codeMismatch) throw Error('执行机上的程序还没更新到和回环一样，等它自动更新后再登录');
     writeSsh();
+  }
+  // 不开终端的登录：返回那条 SSH 的进程，由 local/login-relay.js 对话。停回环、移除执行机时一起收
+  function openWebLogin(name, executor, slot) {
+    readyToLogin(name);
+    const p = spawn(sshBin('ssh', plat), slotLoginArgs(alias(name), executor, slot, sshConfig), { stdio: ['pipe', 'pipe', 'pipe'], windowsHide: true, env: sshEnv() });
+    const b = { name, proc: p };
+    bridges.add(b); p.once('close', () => bridges.delete(b));
+    return p;
+  }
+  async function openLogin(name, executor, slot) {
+    readyToLogin(name);
     await terminal(alias(name), executor, slot, { config: sshConfig });
   }
 
-  return { probe, openLogin, openBridge, startAdd, addStatus, add, view, toggle, remove, update, exec, start, stop, sync, sshConfig: () => sshConfig, alias,
+  return { probe, openLogin, openWebLogin, openBridge, startAdd, addStatus, add, view, toggle, remove, update, exec, start, stop, sync, sshConfig: () => sshConfig, alias,
     _t: { tunnels, load, writeSsh, keygen } };
 }
 

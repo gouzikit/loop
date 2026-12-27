@@ -78,8 +78,9 @@ function loginWindow({ dir, openBridge, launch = slotProxy.launchIsolatedBrowser
   }
 
   // ip：执行机刚核对过的出口。同一个出口沿用原来的端口，还开着的窗口接着能用；出口换了就换端口，旧窗口会被要求先关掉
-  async function open(name, tool, slot, ip) {
-    const url = slotProxy.DEVICE_LOGIN_URLS[tool] || slotProxy.DEFAULT_LOGIN_URLS[tool];
+  // page：官方程序给的授权网址（local/login-relay.js）；不给就开这家的登录首页，由人把终端里的网址贴进来
+  async function open(name, tool, slot, ip, page = '') {
+    const url = page || slotProxy.DEVICE_LOGIN_URLS[tool] || slotProxy.DEFAULT_LOGIN_URLS[tool];
     if (!url) return null; // 这个程序没有登录网页
     if (!ip) throw Error('执行机没报出口 IP，没法核对');
     const key = [name, tool, slot].join('/');
@@ -108,6 +109,10 @@ function loginWindow({ dir, openBridge, launch = slotProxy.launchIsolatedBrowser
     if (!timer) { timer = setInterval(tick, TICK_MS); timer.unref?.(); }
     return { ok: true };
   }
+  function opened(name, tool, slot) {
+    const line = lines.get([name, tool, slot].join('/'));
+    return Boolean(line?.profile && isOpen(line.profile));
+  }
   // 移除执行机：收线，网页登录资料挪进回收处，免得以后同名的机器接着用
   function forget(name) {
     for (const [key, line] of lines) if (line.name === name) drop(key);
@@ -120,7 +125,7 @@ function loginWindow({ dir, openBridge, launch = slotProxy.launchIsolatedBrowser
     } catch (e) { log('vps-login-window', '隔离窗口资料没挪走', e.message); }
   }
   function stop() { for (const key of [...lines.keys()]) drop(key); }
-  return { open, forget, stop, _t: { lines, tick } };
+  return { open, opened, forget, stop, _t: { lines, tick } };
 }
 
 module.exports = { loginWindow };

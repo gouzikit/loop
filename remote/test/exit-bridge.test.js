@@ -200,6 +200,24 @@ test('回环的登录按钮（--own-exit）：节点允许直连、或只有执�
   assert.deepEqual(require('../../local/node-cli.js').parse(['login', 'claude', '2', '--own-exit']), { pos: ['login', 'claude', '2'], opt: { verify: [], ignored: [], ownExit: true } });
 });
 
+test('回环的网页登录（--web）：照样先查专属出口；网址走标准输出交出去，断开就收', async t => {
+  const { main } = require('../../local/node-cli.js'), { serve, MARK } = require('../../local/login-relay.js');
+  assert.equal(require('../../local/node-cli.js').parse(['login', 'claude', '2', '--own-exit', '--web']).opt.web, true);
+  const dir = fs.mkdtempSync(path.join(process.env.VPSC_TEST_TMP || os.tmpdir(), 'web-login-cli-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  require('../platform/index.js').privateWrite(path.join(dir, 'node.json'), JSON.stringify({ enabled: true, requireSlotProxy: false, executors: { claude: { bin: process.execPath } } }));
+  await assert.rejects(main(['login', 'claude', '2', '--own-exit', '--web', '--dir', dir], () => {}), /没配专属出口/);
+  const { PassThrough } = require('node:stream');
+  const input = new PassThrough(), output = new PassThrough(), url = 'https://claude.com/a?redirect_uri=' + encodeURIComponent('http://localhost:5/cb');
+  let said = '', killed = 0; output.on('data', d => { said += d; });
+  const p = serve({ tool: 'claude', bin: 'x', input, output, timing: { start: 1, total: 1, poll: 5, closed: 9, exit: 1, linger: 1 },
+    login: async o => { o.attach({ kill() { killed++; }, exitCode: 0 }); await o.openUrl(url); assert.equal(o.timing.closed, 0); while (o.windowOpen()) await new Promise(r => setTimeout(r, 5)); throw Error('隔离窗口关掉了'); } });
+  await new Promise(r => setImmediate(r)); input.end();
+  await assert.rejects(p, /关掉了/);
+  assert.equal(said.split('\n')[0], MARK + JSON.stringify({ url }));
+  assert.equal(killed, 0, '网址给过了：由登录流程自己收');
+});
+
 test('非回环版「登录 Claude」的终端带上已配置的代理；没配照旧，要求专属代理而没配就不开窗口', async t => {
   const up = await upstream(t), dir = temp(t), opened = [];
   t.mock.method(require('node:child_process'), 'spawn', (_exe, _args, opts) => {

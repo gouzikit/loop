@@ -12,6 +12,7 @@ const crypto = require('crypto');
 const vm = require('vm');
 const { EXITS_READ, EXITS_PROBE, EXITS_SAVE, LOGIN_CHECK } = require('../remote/platform/vps-remote.js');
 const nodeConfig = require('./node-config.js');
+const webLogin = require('../remote/web-login.js');
 
 const SLOT_RE = /^[A-Za-z0-9][\w-]{0,31}$/;
 const SKIP_PORTS = new Set([7904]);
@@ -67,7 +68,8 @@ function why(r) {
 }
 const upstreamKey = (url) => { try { const u = new URL(url); return `${u.hostname}:${u.port}:${decodeURIComponent(u.username)}`; } catch { return url; } };
 
-function exits({ runOn, openLogin, openWindow = async () => null, localConfig = () => ({}), clashFile = defaultClashFile(), now = Date.now } = {}) {
+function exits({ runOn, openLogin, openWindow = async () => null, windowOpen = () => true, openWebLogin = null, relay = require('./login-relay.js').relay, log = () => {}, localConfig = () => ({}), clashFile = defaultClashFile(), now = Date.now } = {}) {
+  const logins = new Map(); // 执行机/程序/账号 → 网页登录的进度 { running, stage, ok, error, terminal, browser }
   const verified = new Map(); // 名字 → { hash, stamp, at }
 
   async function get(name) {
@@ -155,20 +157,52 @@ function exits({ runOn, openLogin, openWindow = async () => null, localConfig = 
   }
   // 登录一个号：先在执行机上确认它自己的出口是通的，才开隔离窗口和登录终端。允许过机房直连的机器也一样，这里从不直连。
   // 隔离窗口没开成不拦登录，原因交给页面说清楚
-  async function login(name, executor, slot) {
+  // terminal：自动登录没成时，人可以改用终端
+  async function login(name, executor, slot, { terminal = false } = {}) {
     if (!nodeConfig.ids.includes(executor)) throw Error('执行者无效');
     if (typeof slot !== 'string' || !SLOT_RE.test(slot)) throw Error('账号名无效');
-    const r = await runOn(name, LOGIN_CHECK, { input: JSON.stringify({ executor, slot }), timeout: 45000 });
-    const m = /VPSC_LOGIN(\{.*\})/.exec(r.out);
-    if (!m) throw Error('没有开始登录，执行机上查不了出口：' + why(r));
-    const exit = JSON.parse(m[1]);
-    if (exit.error) throw Error('没有开始登录：' + exit.error);
+    // 核对出口要好几秒：先占位再核对，连点两次时第二次马上被拦。没走到网页登录的（没通过、改终端）用完就放开
+    const key = [name, executor, slot].join('/');
+    if (logins.get(key)?.running) throw Error('这个号正在登录，先在隔离窗口里登完，或关掉那个窗口');
+    const state = { running: true };
+    logins.set(key, state);
+    let web = false;
+    try {
+      const r = await runOn(name, LOGIN_CHECK, { input: JSON.stringify({ executor, slot }), timeout: 45000 });
+      const m = /VPSC_LOGIN(\{.*\})/.exec(r.out);
+      if (!m) throw Error('没有开始登录，执行机上查不了出口：' + why(r));
+      const exit = JSON.parse(m[1]);
+      if (exit.error) throw Error('没有开始登录：' + exit.error);
+      web = Boolean(!terminal && openWebLogin && webLogin.supports(executor));
+      if (!web) return { ok: true, exit, ...await byTerminal(name, executor, slot, exit) };
+      byWeb(state, name, executor, slot, exit).catch((e) => { state.error = e.message; }).finally(() => { state.running = false; });
+      return { ok: true, exit, web: true };
+    } finally { if (!web) logins.delete(key); }
+  }
+  async function byTerminal(name, executor, slot, exit) {
     let browser = null;
     try { browser = await openWindow(name, executor, slot, exit.ip); } catch (e) { browser = { ok: false, error: e.message }; }
     await openLogin(name, executor, slot);
-    return { ok: true, exit, ...(browser && { browser }) };
+    return browser && { browser };
   }
-  return { get, importClash, test, save, login, DIRECT_ACK };
+  // 网页登录在后台走，页面用 loginStatus 看进度。没走到网页就不行的（官方程序太旧、没装 Chrome 和 Edge）改用终端
+  async function byWeb(state, name, executor, slot, exit) {
+    try {
+      await relay({ tool: executor, start: () => openWebLogin(name, executor, slot), windowOpen: () => windowOpen(name, executor, slot),
+        onStage: (stage) => { state.stage = stage; },
+        openWindow: async (url) => {
+          try { await openWindow(name, executor, slot, exit.ip, url); }
+          catch (e) { if (e.code === 'NO_BROWSER') e.unsupported = true; throw e; }
+        } });
+      state.ok = true;
+    } catch (e) {
+      if (!e.unsupported) throw e;
+      log('执行机网页登录用不了，改用终端', name, executor, e.message);
+      Object.assign(state, { terminal: true, ...await byTerminal(name, executor, slot, exit) });
+    }
+  }
+  const loginStatus = (name, executor, slot) => logins.get([name, executor, slot].join('/')) || { running: false };
+  return { get, importClash, test, save, login, loginStatus, DIRECT_ACK };
 }
 
 module.exports = { exits, readPool, localPorts, defaultClashFile, DIRECT_ACK };

@@ -349,6 +349,33 @@ test('账号出口里登录：存好出口的号才有按钮；拦下时说原�
   assert.match(h.html(), /先保存出口再登录/);
 });
 
+test('账号出口里登录：网页登录自己等结果；登完变成已登录，取消说原因，用不了改终端', async () => {
+  const h = page();
+  h.B.posts['exits-get'] = () => ({ requireSlotProxy: true, executors: { claude: { 2: 'b:1' } }, installed: { claude: true }, loggedIn: {} });
+  await h.vps.exits('exec-a'); await tick();
+  h.B.posts.login = () => ({ ok: true, exit: { ip: '203.0.113.9', city: 'X', country: 'US' }, web: true });
+  let st; h.B.posts['login-status'] = () => { if (!st) throw Error('断了一下'); return st; };
+  const press = () => h.xAct('login', { dataset: { vxLogin: '0' } }), next = async () => { await h.timers.get(h.X.timer).fn(); await tick(); };
+  await press();
+  assert.match(h.html(), /203\.0\.113\.9 · X · US。正在打开 Claude · 2 专用的隔离浏览器/); assert.doesNotMatch(h.html(), /黑色窗口/);
+  await next(); assert.ok(h.X.timer, '断一下接着问');
+  st = { running: true, stage: 'waiting' }; await next();
+  assert.match(h.html(), /登录并点「授权」/);
+  st = { running: false, ok: true }; await next();
+  assert.match(h.html(), /Claude · 2 登录成功/); assert.match(h.html(), /已登录<\/span><button[^>]*>重新登录/); assert.equal(h.X.timer, 0);
+  assert.deepEqual(h.calls.filter((c) => c[1]?.action === 'login-status').at(-1)[1], { action: 'login-status', name: 'exec-a', executor: 'claude', slot: '2' });
+  await press(); st = { running: false, error: '<隔离窗口关掉了>' }; await next();
+  assert.match(h.html(), /role="alert">[^<]*&lt;隔离窗口关掉了&gt;/); assert.equal(h.X.timer, 0);
+  assert.match(h.html(), /data-vx-term="1"[^>]*>改用终端登录/);
+  h.B.posts.login = () => ({ ok: true, exit: { ip: '203.0.113.9' }, browser: { ok: true } });
+  await h.xAct('login', { dataset: { vxLogin: '0', vxTerm: '1' } });
+  assert.equal(h.calls.filter((c) => c[1]?.action === 'login').at(-1)[1].terminal, true);
+  assert.match(h.html(), /在弹出的黑色窗口里/); assert.doesNotMatch(h.html(), /改用终端登录/);
+  h.B.posts.login = () => ({ ok: true, exit: { ip: '203.0.113.9' }, web: true });
+  await press(); st = { running: false, terminal: true, browser: { ok: true } }; await next();
+  assert.match(h.html(), /已改用终端。在弹出的黑色窗口里/);
+});
+
 test('添加完成但 Claude / Codex 没装上：照样算接上，把原因写出来', async () => {
   const h = page();
   h.B.posts.retry = () => ({ id: 'j1' });

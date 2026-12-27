@@ -374,6 +374,23 @@ test('隔离窗口的线：只放开这一条本机转发，用自管的配置�
   assert.equal(again.killed, true);
 });
 
+test('不开终端的登录：同一套连接参数，不放开转发，执行机那头带 --own-exit --web；停回环一起收', async (t) => {
+  let info = { online: true };
+  const { h, ssh } = setup(t, {}, { nodeInfo: () => info });
+  assert.throws(() => h.openWebLogin('exec-a', 'claude', '2'), /没有这台执行机/);
+  await h.add({ ...base }, () => {});
+  h.openWebLogin('exec-a', 'claude', '2');
+  const c = ssh.calls.at(-1);
+  assert.deepEqual([c.args[0], c.args[1], c.args.at(-2)], ['-F', h.sshConfig(), 'vpsc-exec-a']);
+  assert.ok(c.args.includes('StrictHostKeyChecking=yes') && c.args.includes('-T') && !c.args.some((a) => /^-[LRD]$/.test(a)));
+  assert.match(c.args.at(-1), /runuser -u worker -- \S+node \S+node-cli\.js login claude 2 --own-exit --web$/);
+  assert.throws(() => h.openWebLogin('exec-a', 'claude', '2; id'), /参数无效/);
+  info = { online: true, codeMismatch: true };
+  assert.throws(() => h.openWebLogin('exec-a', 'claude', '2'), /还没更新到/);
+  h.stop();
+  assert.equal(c.killed, true);
+});
+
 test('登录终端：用自管的 ssh_config 和别名连，执行机那头带 --own-exit；没装完、版本不一致、参数不对都不开', async (t) => {
   const opened = [];
   let info = { online: true };

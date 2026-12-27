@@ -375,7 +375,7 @@ async function refreshVpsNodes() {
 if (vpsHosts) setInterval(refreshVpsNodes, 10000).unref();
 // 账号出口：本机节点的号 → Clash 端口做建议分配；真账密只在本进程里现取（local/vps-exits.js）
 const vpsLogin = vpsHosts && require('./vps-login-window.js').loginWindow({ dir: STATE_DIR, openBridge: vpsHosts.openBridge, log: (...a) => log(...a) });
-const vpsExits = vpsHosts && require('./vps-exits.js').exits({ runOn: vpsHosts.exec, openLogin: vpsHosts.openLogin, openWindow: vpsLogin.open, localConfig: () => require('./node-config.js').read(STATE_DIR) });
+const vpsExits = vpsHosts && require('./vps-exits.js').exits({ runOn: vpsHosts.exec, openLogin: vpsHosts.openLogin, openWebLogin: vpsHosts.openWebLogin, openWindow: vpsLogin.open, windowOpen: vpsLogin.opened, log: (...a) => log(...a), localConfig: () => require('./node-config.js').read(STATE_DIR) });
 // 回环「连接 GitHub」：令牌只在本进程里，不给页面、控制面、节点和执行者（docs/acceptance/loop-github-connect.md）
 const github = features.githubConnect && (() => {
   const settings = require('./node-config.js');
@@ -877,7 +877,8 @@ async function handle(req, res, u, uploadTimer) {
         if (b.action === 'toggle') return json(res, 200, { list: vpsHosts.toggle(b.name, b.on === true) });
         if (b.action === 'update') return json(res, 200, await vpsHosts.update(b.name));
         if (b.action === 'remove') { const r = await vpsHosts.remove(b.name, { wipe: b.wipe === true }); vpsLogin.forget(b.name); return json(res, 200, r); }
-        if (b.action === 'login') return json(res, 200, await vpsExits.login(b.name, b.executor, b.slot));
+        if (b.action === 'login') return json(res, 200, await vpsExits.login(b.name, b.executor, b.slot, { terminal: b.terminal === true }));
+        if (b.action === 'login-status') return json(res, 200, vpsExits.loginStatus(b.name, b.executor, b.slot));
         if (b.action === 'exits-get') return json(res, 200, await vpsExits.get(b.name));
         if (b.action === 'exits-import') return json(res, 200, vpsExits.importClash());
         if (b.action === 'exits-test') return json(res, 200, await vpsExits.test(b.name, b.assign));

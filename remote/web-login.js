@@ -81,6 +81,7 @@ const FLOWS = {
   },
 };
 
+const authUrl = (tool, value) => checkUrl(FLOWS[tool]?.hosts || [], value);
 const supports = (tool, version) => Object.hasOwn(FLOWS, tool) && FLOWS[tool].args(version).length > 0;
 
 /**
@@ -160,4 +161,4 @@ function login({ tool, bin, version, env, cwd, openUrl, windowOpen = () => true,
   });
 }
 
-module.exports = { login, supports, checkUrl };
+module.exports = { login, supports, checkUrl, authUrl, TIMING };

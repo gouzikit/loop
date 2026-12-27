@@ -49,6 +49,11 @@ test('出口和执行机核对的一致才开窗口：走本机端口，每台�
   assert.equal(l.url, 'https://claude.ai');
   assert.equal(l.timezone, 'America/Los_Angeles');
   assert.equal(l.country, 'US');
+  assert.equal(s.w.opened('exec-a', 'claude', '2'), true); assert.equal(s.w.opened('exec-a', 'claude', '3'), false);
+  await s.w.open('exec-a', 'claude', '2', IP, 'https://claude.com/oauth?x=1');
+  assert.equal(s.launched.at(-1).url, 'https://claude.com/oauth?x=1', '官方程序给了授权网址就直接开它');
+  assert.equal(s.opened.length, 1); s.launched.pop();
+  s.windowOpen = false; assert.equal(s.w.opened('exec-a', 'claude', '2'), false); s.windowOpen = true;
   await s.w.open('exec-b', 'codex', 'default', IP);
   assert.ok(JSON.parse(s.opened[1].input).authToken !== authToken);
   assert.equal(s.launched[1].url, 'https://auth.openai.com/codex/device');
