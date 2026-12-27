@@ -52,7 +52,35 @@ async function browserUrl(upstream, dial) {
   return held.get(upstream).publicUrl;
 }
 
-function attachBrowser(child, upstream, targetUrl) {
+// Windows 的隔离窗口另开一条转接：不要密码，只认回环自己开的那个浏览器（browser-peer.js），所以不用给浏览器接调试通道。
+// 上级进程要查一两秒，慢的电脑更久，等待放宽到 30 秒。
+const windows = new Map(); // 上游 -> { url, bridge, peers, job }
+async function windowUrl(upstream, { dial = require('./slot-proxy.js').connectThroughProxy, lookup } = {}) {
+  let w = windows.get(upstream);
+  if (!w) {
+    const peers = require('./browser-peer.js').browserPeers(lookup);
+    const bridge = outboundProxy(upstreamTarget, t => dial(upstream, t.host, t.port, 15000),
+      { ...bridgeOptions, requireAuth: false, authorize: peers.allow, connectTimeoutMs: 30000 });
+    w = { url: '', bridge, peers };
+    const invalidate = () => { if (windows.get(upstream) === w) windows.delete(upstream); };
+    bridge.server.once('error', invalidate);
+    bridge.server.once('close', invalidate);
+    w.job = bridge.listen({ host: '127.0.0.1', port: 0 }).then((bound) => { bridge.server.unref(); w.url = bound.url; });
+    windows.set(upstream, w);
+    w.job.catch(invalidate);
+  }
+  await w.job;
+  return w.url;
+}
+// 登记刚开的浏览器：放行它的连接；转接意外断了就关掉它
+function attachWindow(child, upstream) {
+  const w = windows.get(upstream);
+  if (!w) { child?.kill?.('SIGKILL'); throw Error('隔离窗口的转接已断开，请再点一次登录'); }
+  w.peers.add(child);
+  w.bridge.attachChild(child);
+}
+
+function attachBrowser(child, upstream, targetUrl, { timezone = '' } = {}) {
   const entry = held.get(upstream);
   const input = child?.stdio?.[3], output = child?.stdio?.[4];
   const stop = () => {
@@ -60,25 +88,46 @@ function attachBrowser(child, upstream, targetUrl) {
   };
   if (!entry || !input || !output) { stop(); throw Error('无法建立隔离窗口认证管道'); }
   entry.bridge.attachChild(child);
-  const origin = entry.publicUrl, token = entry.bridge.authToken;
+  const origin = String(entry.publicUrl || '').replace(/\/$/, '').toLowerCase(), token = entry.bridge.authToken;
+  const authTypes = new Set(['page', 'iframe', 'service_worker', 'worker']);
+  const cleanTz = typeof timezone === 'string' && /^[A-Za-z0-9_+-]+(?:\/[A-Za-z0-9_+-]+){1,2}$/.test(timezone.trim()) ? timezone.trim() : '';
   let id = 0, buf = '', first = true;
-  const send = (method, params, sessionId) => input.write(JSON.stringify({ id: ++id, method, params, sessionId }) + '\0');
-  const onMessage = ({ method, params, sessionId }) => {
+  const send = (method, params, sessionId) => {
+    if (input.destroyed || input.writableEnded || !input.writable) return false;
+    try {
+      input.write(JSON.stringify({ id: ++id, method, params, ...(sessionId ? { sessionId } : {}) }) + '\0');
+      return true;
+    } catch { return false; }
+  };
+  const onMessage = (msg) => {
+    if (!msg || typeof msg !== 'object' || !msg.method) return;
+    const { method, params = {}, sessionId } = msg;
     if (method === 'Target.attachedToTarget') {
       const session = params.sessionId;
-      if (params.targetInfo.type === 'page') {
+      const type = params.targetInfo?.type;
+      if (session && authTypes.has(type)) {
         send('Fetch.enable', { handleAuthRequests: true }, session);
-        if (first) {
+        if (cleanTz) send('Emulation.setTimezoneOverride', { timezoneId: cleanTz }, session);
+        if (type === 'page' || type === 'iframe') {
+          send('Target.setAutoAttach', {
+            autoAttach: true, waitForDebuggerOnStart: true, flatten: true,
+            filter: [{ type: 'iframe' }, { type: 'worker' }, { type: 'service_worker' }],
+          }, session);
+        }
+        if (first && type === 'page') {
           first = false;
           send('Page.navigate', { url: targetUrl }, session);
         }
       }
-      send('Runtime.runIfWaitingForDebugger', {}, session);
+      if (session) send('Runtime.runIfWaitingForDebugger', {}, session);
     } else if (method === 'Fetch.requestPaused') {
-      send('Fetch.continueRequest', { requestId: params.requestId }, sessionId);
+      if (params.requestId) send('Fetch.continueRequest', { requestId: params.requestId }, sessionId);
     } else if (method === 'Fetch.authRequired') {
       const a = params.authChallenge;
-      const local = a.source === 'Proxy' && a.origin === origin && a.scheme.toLowerCase() === 'basic' && a.realm === 'vps-console-loopback';
+      if (!params.requestId || !a || typeof a !== 'object') return;
+      const challengeOrigin = String(a.origin || '').replace(/\/$/, '').toLowerCase();
+      const local = a.source === 'Proxy' && challengeOrigin === origin &&
+        String(a.scheme || '').toLowerCase() === 'basic' && a.realm === 'vps-console-loopback';
       const authChallengeResponse = local ? { response: 'ProvideCredentials', username: 'bridge', password: token }
         : { response: a.source === 'Proxy' ? 'CancelAuth' : 'Default' };
       send('Fetch.continueWithAuth', { requestId: params.requestId, authChallengeResponse }, sessionId);
@@ -97,10 +146,15 @@ function attachBrowser(child, upstream, targetUrl) {
     while ((end = buf.indexOf('\0')) >= 0) {
       const message = buf.slice(0, end);
       buf = buf.slice(end + 1);
-      try { onMessage(JSON.parse(message)); } catch { return stop(); }
+      let parsed;
+      try { parsed = JSON.parse(message); } catch { return stop(); }
+      try { onMessage(parsed); } catch { /* 单个已销毁目标事件不误杀整个隔离浏览器 */ }
     }
   });
-  send('Target.setAutoAttach', { autoAttach: true, waitForDebuggerOnStart: true, flatten: true, filter: [{ type: 'page' }] });
+  send('Target.setAutoAttach', {
+    autoAttach: true, waitForDebuggerOnStart: true, flatten: true,
+    filter: [{ type: 'page' }, { type: 'iframe' }, { type: 'service_worker' }, { type: 'worker' }],
+  });
 }
 
 async function bridged(upstream, dial = require('./slot-proxy.js').connectThroughProxy) {
@@ -147,4 +201,4 @@ function attachChild(child, proxyUrl) {
   if (/^http:\/\/bridge:[0-9a-f]{64}@127\.0\.0\.1:\d+$/.test(value)) child.kill?.('SIGKILL');
   return () => {};
 }
-module.exports = { openExit, openOrBlock, windowEnv, cliUrl, cliUrlNow, browserUrl, attachBrowser, attachChild };
+module.exports = { openExit, openOrBlock, windowEnv, cliUrl, cliUrlNow, browserUrl, attachBrowser, windowUrl, attachWindow, attachChild };

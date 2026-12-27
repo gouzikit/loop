@@ -423,8 +423,9 @@ function controller(dir, getPort, signedPost, direct, { schedule = platform.wind
           results[slot] = { ok: false, unconfigured: true, explicit: false, label: '', error: effectiveCfg.requireSlotProxy ? '缺少专属代理，已拦截' : '未绑定专属出口（当前走系统默认网络）' };
           return;
         }
-        const r = await slotProxy.probeExitIp(addr);
-        results[slot] = { ...r, explicit: Boolean(explicit) };
+        const r = await slotProxy.probeExitIp(addr, { dataDir: dir });
+        const loginWarn = r.ok ? await slotProxy.loginBlocked(addr, b.executor) : '';
+        results[slot] = { ...r, explicit: Boolean(explicit), ...(loginWarn && { loginWarn }) };
       }));
       const duplicates = slotProxy.detectExitIpConflicts(results);
       const { egressStatus, appendSecurityAudit, securityAuditStats } = require('../remote/security-egress.js');

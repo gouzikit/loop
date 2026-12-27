@@ -50,10 +50,11 @@ async function localLogin(slot, extra) {
   const tool = AI.localTool;
   const opened = await vps('/ai/login', { method: 'POST', body: { tool, slot, ...extra } });
   if (opened?.hint) toast(opened.hint, 'warn');
-  let state;
+  let state, hinted = '';
   do {
     await new Promise(resolve => setTimeout(resolve, 1000));
     state = await vps('/ai/login?tool=' + tool + '&slot=' + encodeURIComponent(slot));
+    if (state.hint && state.hint !== hinted) toast(hinted = state.hint, 'warn'); // 中途改用终端时告诉人接着怎么做
   } while (state.running);
   if (state.error) throw Error(state.error);
   if (state.note) toast(state.note, 'warn');

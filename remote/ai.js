@@ -20,7 +20,8 @@ const fsp = fs.promises;
 const path = require('path');
 const { spawn } = require('child_process');
 const { writeText, readJson, writeJson } = require('./jsonfile.js');
-const { agyEnv } = require('./platform/account-cli.js');
+const { agyEnv, loginEnv } = require('./platform/account-cli.js');
+const webLogin = require('./web-login.js');
 const slotExit = require('./slot-exit.js');
 const hostPlatform = require('./platform/index.js');
 
@@ -594,7 +595,7 @@ function ai({ HOME, CONF_DIR, NAME_RE, listSlotNames, slotPaths, flow, busyChat,
   }
   async function handle(p, M, q, body) {
     if (loop && p === '/ai/login' && M === 'POST') {
-      const { tool, slot = 'default', noBrowser } = await body();
+      const { tool, slot = 'default', noBrowser, auto } = await body();
       const caps = capsOf(tool);
       if (!caps.nodeAdapter || !okSlot(slot) ||
           (!caps.accounts.multiSlot && slot !== 'default')) return [400, { error: '登录参数无效' }];
@@ -610,23 +611,61 @@ function ai({ HOME, CONF_DIR, NAME_RE, listSlotNames, slotPaths, flow, busyChat,
       }
       const key = tool + ':' + slot;
       if (logins.get(key)?.running) return [409, { error: '该账号的登录窗口已打开' }];
-      let loginProxy = '';
+      const version = require('./jsonfile.js').readJson(path.join(CONF_DIR, 'node-status.json'), {})?.checks?.[tool]?.version; // 节点体检记下的；没有就按新版
+      const web = auto === true && webLogin.supports(tool, version);
+      // 网页要跳回固定端口的（Codex 1455），同时登两个号会互相接走：不管走隔离窗口还是平时的浏览器都算；设备码不占端口，不算
+      const usesPort = Boolean(caps.loginForwardPort) && (web || noBrowser !== true);
+      const other = usesPort && [...logins].find(([k, s]) => s.running && s.usesPort && k.startsWith(tool + ':'));
+      if (other) return [409, { error: `${caps.name} 一次只能登录一个号。先登完「${other[0].slice(tool.length + 1)}」，或关掉它的登录窗口` }];
+      // 在任何 await 之前先占位：连点两次不能起两个登录，网页会跳给另一个（State mismatch）
+      const state = { running: true, usesPort };
+      logins.set(key, state);
+      const refuse = (status, error) => { state.running = false; return [status, { error }]; };
+      let loginProxy = '', hint = '';
       try { loginProxy = (await slotExit.ready(CONF_DIR, tool, slot, { home: HOME })).url || ''; }
-      catch (e) { return [503, { error: e.message }]; }
-      let hint = '';
-      if (loginProxy) {
+      catch (e) { return refuse(503, e.message); }
+      if (!web && loginProxy) state.usesPort = false; // 绑了出口的终端登录用设备码
+      const opts = { ...(loginProxy && { proxy: loginProxy }), ...(noBrowser === true && { noBrowser: true }), ...(version && { version }) };
+      const byConsole = () => loginConsole(tool, dir, cli(tool), undefined, opts);
+      const openFirst = async () => {
+        if (!loginProxy) return;
         try { await openLoginWindow(CONF_DIR, tool, slot); }
         catch (e) {
-          if (e.status === 409) return [409, { error: e.message }]; // 窗口还开着旧出口：在那里登录就走错了
+          if (e.status === 409) throw e; // 窗口还开着旧出口：在那里登录就走错了
           hint = '这个号的隔离浏览器没打开：' + e.message + ' 终端里的网址先别用平时的浏览器打开。';
         }
-      }
-      if (logins.get(key)?.running) return [409, { error: '该账号的登录窗口已打开' }]; // 等预检时可能又点了一次
-      const state = { running: true };
-      logins.set(key, state);
-      const version = require('./jsonfile.js').readJson(path.join(CONF_DIR, 'node-status.json'), {})?.checks?.[tool]?.version; // 节点体检记下的；没有就按新版
-      const opts = { ...(loginProxy && { proxy: loginProxy }), ...(noBrowser === true && { noBrowser: true }), ...(version && { version }) };
-      Promise.resolve().then(() => loginConsole(tool, dir, cli(tool), undefined, opts)).then(async () => {
+      };
+      const byWeb = () => webLogin.login({
+        tool, version, bin: cli(tool), cwd: require('os').tmpdir(), spawn: spawnFn,
+        env: loginEnv(tool, dir, !!platform.windows, { proxy: loginProxy, quiet: true }),
+        killTree: platform.processGroup === false ? platform.killTree : undefined,
+        attach: child => slotExit.attachChild(child, loginProxy),
+        windowOpen: () => slotExit.windowOpen(CONF_DIR, tool, slot),
+        openUrl: async url => {
+          try { if (!await openLoginWindow(CONF_DIR, tool, slot, { url, always: true })) throw Error('隔离窗口没有打开'); }
+          catch (e) {
+            if (!loginProxy && e.code === 'NO_BROWSER') e.unsupported = true; // 没绑出口的号可以用平时的浏览器
+            throw e;
+          }
+        },
+      });
+      // 官方程序太旧、给不出网址，才退回终端登录；网址打开以后的失败直接报给人
+      const webOrConsole = async () => {
+        // 先看登录网站通不通，不让人对着浏览器的报错页猜
+        const blocked = loginProxy && await slotExit.loginBlocked(CONF_DIR, tool, slot);
+        if (blocked) { state.error = blocked; throw Error(blocked); }
+        try { return await byWeb(); }
+        catch (e) {
+          if (!e.unsupported) { state.error = e.message; throw e; }
+          log('网页登录用不了，改用终端', tool, e.message);
+        }
+        try { await openFirst(); } catch (e) { state.error = e.message; throw e; }
+        state.hint = hint || (loginProxy ? '这个版本的官方程序不能自动完成登录，已改用终端：把终端里的网址或代码复制到隔离窗口里做完。'
+          : '自动登录用不了，已改用终端登录，请照终端里的提示做。');
+        return byConsole();
+      };
+      if (!web) { try { await openFirst(); } catch (e) { return refuse(409, e.message); } }
+      Promise.resolve().then(web ? webOrConsole : byConsole).then(async () => {
         if (fileProfiles && caps.accounts.homeEnv === 'profile-dir') {
           qCache.delete(key); saveLast(key); quotaGeneration.set(key, Symbol());
           agyPlans.delete(slot);

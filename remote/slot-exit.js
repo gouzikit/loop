@@ -96,13 +96,24 @@ async function open(confDir, tool, slot) {
   return { addr: b.addr, env: exit.env, close: exit.close };
 }
 
-/** 登录时配套打开这个号的隔离浏览器（走它的出口）。没绑出口、或这家没有网页登录的，不开 */
-async function openWindow(confDir, tool, slot, opts) {
+/** 登录时配套打开这个号的隔离浏览器（走它的出口）。没绑出口、或这家没有网页登录的，不开；always：没绑出口也开，走本机网络 */
+async function openWindow(confDir, tool, slot, { always = false, ...opts } = {}) {
   const { addr } = enforceRequiredExit(bound(confDir, tool, slot), slot);
-  if (!addr) return null;
+  if (!addr && !(always && HAS_LOCAL && confDir)) return null;
   const sp = require('../local/slot-proxy.js');
   if (!sp.DEFAULT_LOGIN_URLS[tool]) return null;
   return sp.launchIsolatedBrowser({ dataDir: confDir, tool, slot: slot || 'default', proxyUrl: addr, url: sp.DEVICE_LOGIN_URLS[tool] || '', ...opts });
+}
+/** 经这个号的出口打不打得开登录网站。通或没绑出口返回空串，不通返回原因 */
+async function loginBlocked(confDir, tool, slot) {
+  const { addr } = enforceRequiredExit(bound(confDir, tool, slot), slot);
+  return addr ? require('../local/slot-proxy.js').loginBlocked(addr, tool) : '';
+}
+/** 这个号的隔离浏览器还开着没有 */
+function windowOpen(confDir, tool, slot) {
+  if (!HAS_LOCAL || !confDir) return false;
+  const sp = require('../local/slot-proxy.js');
+  return sp.isolatedBrowserOpen(sp.isolatedProfileDir(confDir, tool, slot));
 }
 /** 移除账号时一起收走的本机东西：隔离浏览器资料和出口绑定。{ undo, unbind }；纯 VPS 部署没有这些 */
 function retire(confDir, tool, slot, opts) {
@@ -112,4 +123,4 @@ function retire(confDir, tool, slot, opts) {
 /** 上面挪走的浏览器资料放在哪（过期清理用），没有就是空串 */
 const retiredDir = (confDir) => HAS_LOCAL && confDir ? path.join(confDir, 'browser-profiles', require('../local/slot-proxy.js').RETIRED_DIR) : '';
 
-module.exports = { bound, requiredBinding, attachChild, ready, warm, childEnv, open, openWindow, retire, retiredDir };
+module.exports = { bound, requiredBinding, attachChild, ready, warm, childEnv, open, openWindow, loginBlocked, windowOpen, retire, retiredDir };

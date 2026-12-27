@@ -183,6 +183,17 @@ function outboundProxy(resolve = publicTarget, dial = net.connect, options = {})
       active.delete(client);
       up?.destroy?.();
     });
+    if (options.authorize) {
+      let allowed = false;
+      try { allowed = await options.authorize(client) === true; } catch { /* 查不出是谁在连：不放行 */ }
+      if (client.destroyed || client.writableEnded) return;
+      if (!allowed) {
+        clearTimeout(deadline);
+        active.delete(client);
+        client.end('HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n');
+        return;
+      }
+    }
     let target;
     try { target = await resolveTarget(req.url); }
     catch {

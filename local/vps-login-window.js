@@ -95,7 +95,11 @@ function loginWindow({ dir, openBridge, launch = slotProxy.launchIsolatedBrowser
       const seen = await probe(proxyUrl, { timeoutMs: 15000 });
       if (!seen.ok) throw Error('经执行机查不到出口：' + redactText(seen.error).slice(0, 200));
       if (seen.ip !== ip) throw Error('窗口和执行机的出口对不上，已停止登录');
-      const r = await launch({ dataDir: path.join(root, name), tool, slot, proxyUrl, url });
+      const r = await launch({
+        dataDir: path.join(root, name), tool, slot, proxyUrl, url,
+        ...(seen.timezone && { timezone: seen.timezone }),
+        ...(seen.country && { country: seen.country }),
+      });
       line.profile = r.userDataDir; line.at = now();
     })();
     line.job = job.catch(() => {}).finally(() => { line.job = null; });

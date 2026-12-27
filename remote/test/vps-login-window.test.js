@@ -27,15 +27,15 @@ function setup(t, o = {}) {
       s.opened.push(call);
       return p;
     },
-    probe: async (url) => { s.probed = url; return s.ip ? { ok: true, ip: s.ip } : { ok: false, error: '探测超时' }; },
+    probe: async (url) => { s.probed = url; return s.ip ? { ok: true, ip: s.ip, ...(s.timezone && { timezone: s.timezone }), ...(s.country && { country: s.country }) } : { ok: false, error: '探测超时' }; },
     launch: async (a) => { if (s.launchError) throw Error(s.launchError); s.launched.push(a); return { ok: true, userDataDir: path.join(a.dataDir, 'browser-profiles', a.tool + '-' + a.slot) }; },
     isOpen: () => s.windowOpen });
   t.after(() => { s.w.stop(); fs.rmSync(dir, { recursive: true, force: true }); });
   return s;
 }
 
-test('出口和执行机核对的一致才开窗口：走本机端口，每台执行机各用各的窗口资料', async (t) => {
-  const s = setup(t);
+test('出口和执行机核对的一致才开窗口：走本机端口，每台执行机各用各的窗口资料，并透传时区与国家', async (t) => {
+  const s = setup(t, { timezone: 'America/Los_Angeles', country: 'US' });
   assert.deepEqual(await s.w.open('exec-a', 'claude', '2', IP), { ok: true });
   const [c] = s.opened, [l] = s.launched;
   const { authToken, ...request } = JSON.parse(c.input);
@@ -47,6 +47,8 @@ test('出口和执行机核对的一致才开窗口：走本机端口，每台�
   assert.ok(proxy.username === 'bridge' && proxy.password === authToken && s.probed === l.proxyUrl);
   assert.equal(l.dataDir, path.join(s.dir, 'vps', 'browsers', 'exec-a'), '不能和本机同名的号共用登录资料');
   assert.equal(l.url, 'https://claude.ai');
+  assert.equal(l.timezone, 'America/Los_Angeles');
+  assert.equal(l.country, 'US');
   await s.w.open('exec-b', 'codex', 'default', IP);
   assert.ok(JSON.parse(s.opened[1].input).authToken !== authToken);
   assert.equal(s.launched[1].url, 'https://auth.openai.com/codex/device');

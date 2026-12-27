@@ -61,19 +61,16 @@ function hideBrowser(env, win) {
     const dir = path.win32.resolve(p.replace(/"/g, '').replace(/%(?:SystemRoot|windir)%/ig, root) || '.').toLowerCase();
     return p.trim() && dir !== root && !dir.startsWith(root + '\\');
   }).join(';');
+  env.BROWSER = 'none';
   return env;
 }
-// opts：proxy 走这个号的出口；noBrowser 不弹默认浏览器（在隔离窗口里登录），有出口时一定不弹；version 装着的 CLI 版本，不知道就按新版
-function login(tool, dir, bin, win, start = spawn, opts = {}) {
-  if (!bin) throw Error('本机找不到官方 CLI，请在节点设置中选择程序');
-  const quiet = Boolean(opts?.proxy || opts?.noBrowser);
-  const args = loginArgs(tool, opts?.version, quiet);
-  const [file, argv] = command(bin, args);
+// 登录进程的环境：去掉别处的登录变量，写进这个号的目录，走这个号的出口。终端登录和网页登录（web-login.js）共用
+function loginEnv(tool, dir, win, { proxy = '', quiet = false } = {}) {
   const env = { ...process.env };
-  for (const k of Object.keys(env)) if (/^(?:VPSC_|ANTHROPIC_|OPENAI_|CODEX_API_KEY$|CLAUDE_CODE_OAUTH_TOKEN$|GEMINI_API_KEY$|GOOGLE_API_KEY$|CLAUDECODE$|CODEX_HOME$|CLAUDE_CONFIG_DIR$)/i.test(k)) delete env[k];
-  if (opts && typeof opts.proxy === 'string' && opts.proxy) {
-    for (const k of Object.keys(env)) if (/^(?:http_proxy|https_proxy|all_proxy)$/i.test(k)) delete env[k];
-    for (const k of ['HTTP_PROXY', 'HTTPS_PROXY', 'ALL_PROXY']) env[k] = env[k.toLowerCase()] = opts.proxy;
+  for (const k of Object.keys(env)) if (/^(?:VPSC_|ANTHROPIC_|OPENAI_|CODEX_API_KEY$|CLAUDE_CODE_OAUTH_TOKEN$|CLAUDE_CODE_OAUTH_REFRESH_TOKEN$|CLAUDE_CODE_USE_(?:BEDROCK|VERTEX|FOUNDRY)$|GEMINI_API_KEY$|GOOGLE_API_KEY$|CLAUDECODE$|CODEX_HOME$|CLAUDE_CONFIG_DIR$)/i.test(k)) delete env[k];
+  if (proxy && typeof proxy === 'string') {
+    for (const k of Object.keys(env)) if (/^(?:http_proxy|https_proxy|all_proxy|no_proxy)$/i.test(k)) delete env[k];
+    for (const k of ['HTTP_PROXY', 'HTTPS_PROXY', 'ALL_PROXY']) env[k] = env[k.toLowerCase()] = proxy;
     env.NO_PROXY = env.no_proxy = 'localhost,127.0.0.1,::1';
   }
   if (quiet) hideBrowser(env, win);
@@ -86,6 +83,15 @@ function login(tool, dir, bin, win, start = spawn, opts = {}) {
   }
   if (homeEnv === 'profile-dir') agyEnv(env, dir, { windows: win });
   else if (homeEnv) env[homeEnv] = dir;
+  return env;
+}
+// opts：proxy 走这个号的出口；noBrowser 不弹默认浏览器（在隔离窗口里登录），有出口时一定不弹；version 装着的 CLI 版本，不知道就按新版
+function login(tool, dir, bin, win, start = spawn, opts = {}) {
+  if (!bin) throw Error('本机找不到官方 CLI，请在节点设置中选择程序');
+  const quiet = Boolean(opts?.proxy || opts?.noBrowser);
+  const args = loginArgs(tool, opts?.version, quiet);
+  const [file, argv] = command(bin, args);
+  const env = loginEnv(tool, dir, win, { proxy: opts?.proxy, quiet });
   let exe = 'x-terminal-emulator', params = ['-e', file, ...argv];
   if (win) {
     // 参数不拼进命令文本。独立窗口有真正的控制台输入，父进程只取得退出码。
@@ -104,4 +110,4 @@ function login(tool, dir, bin, win, start = spawn, opts = {}) {
     child.once('exit', code => code === 0 ? resolve() : reject(Error('官方 CLI 登录未完成')));
   });
 }
-module.exports = { executable, command, login, loginArgs, agyEnv, AGY_NO_UPDATE };
+module.exports = { executable, command, login, loginEnv, loginArgs, agyEnv, AGY_NO_UPDATE };

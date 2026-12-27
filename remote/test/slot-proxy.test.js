@@ -249,7 +249,7 @@ test('launchIsolatedBrowser binds proxy args and enforces Fail-Closed', async (t
     tool: 'claude',
     slot: '2',
     proxyUrl: `http://127.0.0.1:${openPort}`,
-    chromeExe: fakeChrome,
+    chromeExe: fakeChrome, piped: true,
     launch: (exe, args, opts) => {
       launched = { exe, args, opts };
       return fakeBrowserPipes();
@@ -260,7 +260,10 @@ test('launchIsolatedBrowser binds proxy args and enforces Fail-Closed', async (t
   assert.equal(launched.exe, fakeChrome);
   assert.ok(launched.args.some((a) => a.startsWith('--user-data-dir=') && a.includes('claude-2')));
   assert.ok(launched.args.some(a => /^--proxy-server=http:\/\/127\.0\.0\.1:\d+$/.test(a) && !a.endsWith(':' + openPort)));
-  assert.ok(launched.args.includes('--host-resolver-rules=MAP * ~NOTFOUND , EXCLUDE 127.0.0.1, EXCLUDE localhost'));
+  assert.ok(launched.args.includes('--host-resolver-rules=MAP * ~NOTFOUND , EXCLUDE 127.0.0.1, EXCLUDE localhost, EXCLUDE ::1'));
+  assert.ok(launched.args.includes('--disable-background-mode'));
+  assert.ok(launched.args.includes('--disable-sync'));
+  assert.ok(launched.args.includes('--force-webrtc-ip-handling-policy=disable_non_proxied_udp'));
   assert.ok(launched.args.includes('--remote-debugging-pipe'));
   assert.equal(launched.args.at(-1), 'about:blank');
 });
@@ -281,7 +284,7 @@ test('隔离窗口还开着时：出口没变可以再开，出口变了要求�
   fs.writeFileSync(chromeExe, '');
   const [a, b] = [(await freePortServer(t)).port, (await freePortServer(t)).port];
   let n = 0;
-  const open = (proxyUrl) => slotProxy.launchIsolatedBrowser({ dataDir: dir, tool: 'claude', slot: '2', proxyUrl, chromeExe, launch: () => { n++; return fakeBrowserPipes(); } });
+  const open = (proxyUrl) => slotProxy.launchIsolatedBrowser({ dataDir: dir, tool: 'claude', slot: '2', proxyUrl, chromeExe, piped: true, launch: () => { n++; return fakeBrowserPipes(); } });
   const profile = path.join(dir, 'browser-profiles', 'claude-2');
   await open(`http://127.0.0.1:${a}`);
   assert.equal(slotProxy.isolatedBrowserOpen(profile), false);
@@ -618,7 +621,7 @@ test('隔离窗口：带账密的 SOCKS5 经本机转接真连到上游，账密
   const pipeIn = new PassThrough(), pipeOut = new PassThrough();
   const messages = [];
   pipeIn.on('data', b => messages.push(JSON.parse(b.toString().slice(0, -1))));
-  const open = () => slotProxy.launchIsolatedBrowser({ dataDir: dir, tool: 'claude', slot: '2', proxyUrl, chromeExe, launch: (_e, a) => {
+  const open = () => slotProxy.launchIsolatedBrowser({ dataDir: dir, tool: 'claude', slot: '2', proxyUrl, chromeExe, piped: true, launch: (_e, a) => {
     args = a;
     return { stdio: [null, null, null, pipeIn, pipeOut], unref() {} };
   } });
@@ -653,4 +656,102 @@ test('隔离窗口：带账密的 SOCKS5 经本机转接真连到上游，账密
   fs.writeFileSync(record, JSON.stringify({ ...old, proxy: `http://127.0.0.1:${await unusedPort()}` }));
   await assert.rejects(open(), (e) => e.status === 409 && /上次运行时开的/.test(e.message));
   await release(); // Windows：先放开占着的文件，临时目录才删得掉
+});
+
+test('隔离窗口加固：iframe/worker 递归鉴权、时区语言自动对齐、损坏事件不误杀且坏帧仍 Fail-Closed、旧无桥接记录拒复用', async (t) => {
+  const { PassThrough } = require('node:stream');
+  const dir = tmpDir(t), chromeExe = path.join(dir, 'chrome.exe');
+  fs.writeFileSync(chromeExe, '');
+  const { port } = await freePortServer(t);
+  const proxyUrl = `http://user:top-secret-pw@127.0.0.1:${port}`;
+
+  // 1. probeExitIp 保留 timezone 并在 dataDir 中安全缓存地区信息（不落盘代理地址或账密）
+  const probed = await slotProxy.probeExitIp(proxyUrl, {
+    dataDir: dir,
+    fetchJson: async () => ({ ip: '203.0.113.55', country: 'US', city: 'Los Angeles', org: 'AS5650 Frontier', timezone: 'America/Los_Angeles' }),
+  });
+  assert.equal(probed.ok, true);
+  assert.equal(probed.timezone, 'America/Los_Angeles');
+  const geoRaw = fs.readFileSync(path.join(dir, 'exit-geo-cache.json'), 'utf8');
+  assert.equal(geoRaw.includes('top-secret-pw'), false);
+  assert.equal(geoRaw.includes('127.0.0.1'), false);
+
+  // 2. ensureIsolatedBrowserProfile 禁用后台常驻与 Edge 启动增强，并按国家对齐首选语言
+  const { userDataDir: jpDir } = slotProxy.ensureIsolatedBrowserProfile(dir, 'claude', 'jp1', { country: 'JP' });
+  const jpLs = JSON.parse(fs.readFileSync(path.join(jpDir, 'Local State'), 'utf8'));
+  assert.equal(jpLs.background_mode.enabled, false);
+  assert.equal(jpLs.startup_boost.enabled, false);
+  assert.equal(JSON.parse(fs.readFileSync(path.join(jpDir, 'Default', 'Preferences'), 'utf8')).intl.accept_languages, 'ja-JP,ja,en-US,en');
+
+  // 3. launchIsolatedBrowser 自动继承缓存的 US / America/Los_Angeles，同时验证非法 TZ 会被过滤
+  const pipeIn = new PassThrough(), pipeOut = new PassThrough();
+  const sent = [];
+  let killed = 0, launchArgs = null, launchEnv = null;
+  pipeIn.on('data', (chunk) => {
+    for (const part of chunk.toString('utf8').split('\0').filter(Boolean)) sent.push(JSON.parse(part));
+  });
+  const res = await slotProxy.launchIsolatedBrowser({
+    dataDir: dir, tool: 'claude', slot: 'hardened', proxyUrl, chromeExe, piped: true,
+    launch: (_exe, args, opts) => {
+      launchArgs = args; launchEnv = opts.env;
+      return { stdio: [null, null, null, pipeIn, pipeOut], unref() {}, kill() { killed++; } };
+    },
+  });
+  assert.equal(res.timezone, 'America/Los_Angeles');
+  assert.equal(res.country, 'US');
+  assert.equal(launchEnv.TZ, 'America/Los_Angeles');
+  assert.ok(launchArgs.includes('--lang=en-US'));
+  const prefs = JSON.parse(fs.readFileSync(path.join(res.userDataDir, 'Default', 'Preferences'), 'utf8'));
+  assert.equal(prefs.intl.accept_languages, 'en-US,en');
+
+  const server = launchArgs.find((a) => a.startsWith('--proxy-server=')).slice(15);
+  // 顶层 Target.setAutoAttach 覆盖 page/iframe/service_worker/worker
+  assert.deepEqual(sent[0].method, 'Target.setAutoAttach');
+  assert.deepEqual(sent[0].params.filter.map((f) => f.type), ['page', 'iframe', 'service_worker', 'worker']);
+
+  // 模拟 page、iframe（如 Turnstile）、service_worker 依次挂载：各自启用 Fetch + Emulation.setTimezoneOverride，page/iframe 递归 autoAttach
+  for (const [sid, type] of [['s-page', 'page'], ['s-iframe', 'iframe'], ['s-sw', 'service_worker'], ['s-worker', 'worker']]) {
+    pipeOut.write(JSON.stringify({ method: 'Target.attachedToTarget', params: { sessionId: sid, targetInfo: { type } } }) + '\0');
+  }
+  assert.ok(sent.some((m) => m.sessionId === 's-page' && m.method === 'Target.setAutoAttach'));
+  assert.ok(sent.some((m) => m.sessionId === 's-iframe' && m.method === 'Target.setAutoAttach'));
+  assert.ok(sent.some((m) => m.sessionId === 's-iframe' && m.method === 'Fetch.enable'));
+  assert.ok(sent.some((m) => m.sessionId === 's-sw' && m.method === 'Fetch.enable'));
+  assert.ok(sent.some((m) => m.sessionId === 's-worker' && m.method === 'Fetch.enable'));
+  assert.ok(sent.some((m) => m.sessionId === 's-page' && m.method === 'Emulation.setTimezoneOverride' && m.params.timezoneId === 'America/Los_Angeles'));
+  assert.ok(sent.some((m) => m.sessionId === 's-iframe' && m.method === 'Emulation.setTimezoneOverride' && m.params.timezoneId === 'America/Los_Angeles'));
+
+  // 大小写和末尾斜杠不同的代理 origin 也能正确返回凭证（如 iframe 发起的鉴权）
+  pipeOut.write(JSON.stringify({
+    method: 'Fetch.authRequired', sessionId: 's-iframe',
+    params: { requestId: 'r-if', authChallenge: { source: 'Proxy', origin: server.toUpperCase() + '/', scheme: 'Basic', realm: 'vps-console-loopback' } },
+  }) + '\0');
+  const reply = sent.find((m) => m.method === 'Fetch.continueWithAuth' && m.sessionId === 's-iframe');
+  assert.equal(reply.params.authChallengeResponse.response, 'ProvideCredentials');
+  assert.equal(killed, 0);
+
+  // 非法/已关闭会话风格的畸形消息（有效 JSON）不误杀 Chrome，坏 JSON 帧仍然 Fail-Closed 强杀
+  pipeOut.write(JSON.stringify({ method: 'Fetch.authRequired', sessionId: 's-gone', params: null }) + '\0');
+  assert.equal(killed, 0);
+  pipeOut.write('{broken-cdp-frame\0');
+  assert.equal(killed, 1);
+
+  // 4. 非法 timezone 字符串不会写入 env.TZ
+  let badTzEnv = null;
+  const rBadTz = await slotProxy.launchIsolatedBrowser({
+    dataDir: dir, tool: 'claude', slot: 'badtz', proxyUrl: '', chromeExe, timezone: 'bad;rm -rf /',
+    launch: (_exe, _args, opts) => { badTzEnv = opts.env; return fakeBrowserPipes(); },
+  });
+  assert.equal(rBadTz.timezone, undefined);
+  assert.equal(badTzEnv.TZ, process.env.TZ);
+
+  // 5. 已打开的窗口若记录里缺少 via（历史直连旧窗口），在桥接模式下拒绝静默复用
+  const release = holdProfile(res.userDataDir);
+  t.after(release);
+  fs.writeFileSync(path.join(res.userDataDir, 'loop-exit.json'), JSON.stringify({ proxy: server }));
+  await assert.rejects(
+    () => slotProxy.launchIsolatedBrowser({ dataDir: dir, tool: 'claude', slot: 'hardened', proxyUrl, chromeExe, piped: true, launch: () => fakeBrowserPipes() }),
+    (e) => e.status === 409 && /不一样的|不一样/.test(e.message)
+  );
+  await release();
 });

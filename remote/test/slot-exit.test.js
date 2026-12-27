@@ -202,7 +202,7 @@ test('官方登录：绑了出口的号配套开隔离窗口；旧窗口没关�
   // 真的那个函数：走绑定的出口，Codex 直接开填设备码的页面
   const chromeExe = path.join(h.root, 'chrome.exe'), runs = [];
   fs.writeFileSync(chromeExe, '');
-  const opts = { chromeExe, launch: (_e, a) => {
+  const opts = { chromeExe, piped: true, launch: (_e, a) => {
     const { PassThrough } = require('node:stream');
     const input = new PassThrough(), output = new PassThrough(), run = { args: a };
     runs.push(run);
@@ -245,10 +245,24 @@ test('官方登录：绑了出口就不让 CLI 开默认浏览器（PATH 去掉�
     // 没绑出口、但选了在隔离窗口里登录：同样不弹默认浏览器，也不凭空带上代理
     const iso = await run('claude', true, '', { noBrowser: true });
     assert.equal(iso.env.PATH, 'C:\\WindowsTools;D:\\node');
+    assert.equal(iso.env.BROWSER, 'none');
     assert.equal(iso.env.HTTPS_PROXY, process.env.HTTPS_PROXY);
     assert.equal((await run('codex', true, '', { noBrowser: true })).env.VPSC_LOGIN_ARGS, '"login" "--device-auth"');
     const linux = await run('claude', false, 'http://127.0.0.1:1');
     assert.deepEqual([linux.env.BROWSER, linux.env.PATH], ['true', process.env.PATH]);
+    // 清理可能干扰官方 OAuth 登录的云端/刷新令牌环境变量与大小写混合 No_Proxy
+    process.env.CLAUDE_CODE_USE_BEDROCK = '1';
+    process.env.CLAUDE_CODE_USE_VERTEX = '1';
+    process.env.CLAUDE_CODE_USE_FOUNDRY = '1';
+    process.env.CLAUDE_CODE_OAUTH_REFRESH_TOKEN = 'stale-refresh';
+    process.env.No_Proxy = '*.anthropic.com';
+    const cleaned = await run('claude', true, 'http://127.0.0.1:1');
+    assert.equal(cleaned.env.CLAUDE_CODE_USE_BEDROCK, undefined);
+    assert.equal(cleaned.env.CLAUDE_CODE_USE_VERTEX, undefined);
+    assert.equal(cleaned.env.CLAUDE_CODE_USE_FOUNDRY, undefined);
+    assert.equal(cleaned.env.CLAUDE_CODE_OAUTH_REFRESH_TOKEN, undefined);
+    assert.equal(cleaned.env.No_Proxy, undefined);
+    assert.equal(cleaned.env.NO_PROXY, 'localhost,127.0.0.1,::1');
   } finally {
     for (const k of Object.keys(process.env)) if (!(k in keep)) delete process.env[k];
     Object.assign(process.env, keep);
@@ -356,4 +370,36 @@ test('反重力套餐名：问反重力自己，走该号出口；额度不等�
   assert.equal(runs.length, 2, '说不清走哪个出口就不起进程');
   assert.match(logs.at(-1), /已拦截启动/);
   assert.equal(direct.mock.callCount(), 0);
+});
+
+test('官方登录并发防重：预检或开隔离窗期间第二次点击立即返 409，失败后正确释放锁允许重试', async (t) => {
+  const port = await listener(t);
+  const h = setup(t, { claude: { slotProxies: { 2: 'http://127.0.0.1:' + port } } });
+  let markEntered, rejectWindow, consoleStarts = 0;
+  const enteredWindow = new Promise((r) => { markEntered = r; });
+  let mode = 'hang';
+  const ai = require('../ai.js')({
+    HOME: h.home, CONF_DIR: h.conf, NAME_RE, listSlotNames: () => ['default', '2'], slotPaths: s => ({ dir: path.join(h.home, '.claude-' + s) }), loop: true,
+    openLoginWindow: () => new Promise((resolve, reject) => {
+      if (mode === 'hang') { rejectWindow = reject; markEntered(); }
+      else resolve();
+    }),
+    loginConsole: async () => { consoleStarts++; },
+  });
+  const call = () => ai.handle('/ai/login', 'POST', null, async () => ({ tool: 'claude', slot: '2' }));
+  // 第一次点击挂在 openLoginWindow 上
+  const first = call();
+  await enteredWindow;
+  // 此时第二次点击应被 409 拦截，避免同时拉起两套 OAuth 终端触发 State mismatch
+  const second = await call();
+  assert.equal(second[0], 409);
+  assert.match(second[1].error, /登录窗口已打开/);
+  // 第一次开窗因 409 失败后，应释放锁允许后续重试
+  rejectWindow(Object.assign(Error('旧窗口未关闭'), { status: 409 }));
+  assert.equal((await first)[0], 409);
+  assert.equal(consoleStarts, 0);
+  mode = 'ok';
+  assert.deepEqual(await call(), [200, { ok: true }]);
+  await new Promise((r) => setImmediate(r));
+  assert.equal(consoleStarts, 1);
 });

@@ -773,30 +773,71 @@ test('任务服务这次没读到：冷却状态留着上次的并说明；登�
   h.replies['/flow/status'] = Promise.reject(Error('断开')); await h.load();
   assert.equal(h.A.cool.has('codex:default'), true); assert.equal(h.A.ex.length, 1);
   assert.match(h.pane.innerHTML, /这次没读到冷却状态/);
-  const wait = deferred(); h.ctx.localLogin = () => wait.promise;
-  const p = h.login('codex', 'default');
+  const wait = deferred(); h.ctx.localLogin = () => wait.promise; h.ctx.ask = async () => true;
+  const p = h.login('codex', 'default'); await tick(); // 先过确认框
   assert.match(h.pane.innerHTML, /data-k="codex:default" aria-disabled="true">登录中…/);
   await h.login('codex', 'default'); assert.match(h.notices.at(-1)[0], /已经打开/);
   wait.resolve(); await p; await tick();
   assert.doesNotMatch(h.pane.innerHTML, /登录中…/);
 });
 
-test('隔离窗口登录：没绑出口时先开隔离窗口再开不弹浏览器的官方登录，取消就都不开；普通登录不变', async () => {
+test('订阅号默认在隔离浏览器里自动登完，取消就不开；可以改用平时的浏览器；按量的照旧', async () => {
   const calls = [];
   let yes = true;
-  const h = page({ ask: async (title, o) => { calls.push(['问', title, o.text]); return yes; },
-    nodeApi: async b => { calls.push(['窗口', b.executor, b.slot, b.url]); return {}; },
+  const h = page({ ask: async (title, o) => { calls.push(['问', title, o.text]); return yes; }, nodeApi: async () => ({}),
     localLogin: async (slot, extra) => { calls.push(['登录', slot, extra]); } });
-  const click = k => h.ACT['browser-login']({ dataset: { k } });
-  await click('agy:default');
-  assert.match(calls[0][1], /没绑专属出口/); assert.match(calls[0][2], /复制终端里显示的整条网址/);
-  assert.equal(JSON.stringify(calls.slice(1)), JSON.stringify([['窗口', 'agy', 'default', undefined], ['登录', 'default', { noBrowser: true }]]));
-  calls.length = 0; await click('codex:default');
-  assert.equal(calls[1][3], 'https://auth.openai.com/codex/device');
+  const click = k => h.ACT.login({ dataset: { k } });
+  for (const tool of ['claude', 'codex', 'agy']) {
+    calls.length = 0; await click(tool + ':default');
+    assert.match(calls[0][1], /没绑专属出口/); assert.match(calls[0][2], /不用复制网址/);
+    assert.equal(JSON.stringify(calls.slice(1)), JSON.stringify([['登录', 'default', { auto: true }]]));
+  }
   calls.length = 0; yes = false; await click('agy:default');
   assert.equal(calls.length, 1);
-  calls.length = 0; await h.login('agy', 'default');
+  yes = true; calls.length = 0; await h.ACT['system-login']({ dataset: { k: 'agy:default' } });
   assert.equal(JSON.stringify(calls), JSON.stringify([['登录', 'default', undefined]]));
+  calls.length = 0; await h.login('opencode', 'default');
+  assert.equal(JSON.stringify(calls), JSON.stringify([['登录', 'default', undefined]]));
+});
+
+test('绑代理接着登录：出口核验通过才登；加号时一起填代理，没通过就只建号；代理地址不留草稿', async () => {
+  const calls = [];
+  let probe = { ok: true, ip: '1.2.3.4', country: 'US' }, answers = [];
+  const labels = {};
+  const h = page({ vps: async (url, o) => { if (o?.method === 'POST') calls.push(['建号', o.body.name]); return {}; },
+    ask: async (title, o) => { if (o.fields?.some(f => f.name === 'proxy')) assert.equal(o.draft, false); return answers.shift(); },
+    nodeApi: async b => {
+      if (b?.action === 'slot-proxy-save') { calls.push(['绑定', b.slot, b.proxy]); labels[b.slot] = '9.9.9.9:1'; return { config: { executors: { codex: { slotProxiesLabels: labels } } }, label: '9.9.9.9:1' }; }
+      if (b?.action === 'slot-proxy-probe') { calls.push(['核验', b.slots[0]]); return { results: { [b.slots[0]]: probe } }; }
+      return {};
+    },
+    localLogin: async (slot, extra) => { calls.push(['登录', slot, extra]); } });
+  h.A.lists.codex = { accounts: [{ slot: 'work', loggedIn: false }] };
+  answers = [{ proxy: 'socks5://u:p@9.9.9.9:1' }, true];
+  await h.ACT['slot-proxy']({ dataset: { k: 'codex:work' } });
+  assert.equal(JSON.stringify(calls), JSON.stringify([['绑定', 'work', 'socks5://u:p@9.9.9.9:1'], ['核验', 'work'], ['登录', 'work', { auto: true }]]));
+
+  calls.length = 0; answers = [{ name: 'two', proxy: '9.9.9.9:1:u:p' }];
+  await h.ACT.add({ dataset: { tool: 'codex' } });
+  assert.equal(JSON.stringify(calls), JSON.stringify([['建号', 'two'], ['绑定', 'two', '9.9.9.9:1:u:p'], ['核验', 'two'], ['登录', 'two', { auto: true }]]));
+
+  for (probe of [{ ok: false, error: '连不上' }, { ok: true, ip: '1.1.1.1', regionWarn: '地区受限' }, { ok: true, ip: '2001:db8::1', isIPv6: true }, { ok: true, ip: '1.1.1.1', loginWarn: '打不开登录网站' }]) {
+    calls.length = 0; answers = [{ name: 'bad', proxy: '9.9.9.9:1' }];
+    await h.ACT.add({ dataset: { tool: 'codex' } });
+    assert.equal(calls.some(c => c[0] === '登录'), false);
+    assert.match(h.notices.at(-1)[0], /没有开始登录/);
+  }
+
+  // 登录成功后，之前记的「登录网站不通」自动重测；标签本来正常的不多测
+  h.A.ipProbe['codex:work'] = { ok: true, ip: '1.1.1.1', loginWarn: '打不开登录网站' };
+  probe = { ok: true, ip: '1.1.1.1' };
+  for (const want of [[['登录', 'work', { auto: true }], ['核验', 'work']], [['登录', 'work', { auto: true }]]]) {
+    calls.length = 0; answers = [true];
+    await h.ACT.login({ dataset: { k: 'codex:work' } });
+    await new Promise(r => setImmediate(r));
+    assert.equal(JSON.stringify(calls), JSON.stringify(want));
+    assert.equal(h.A.ipProbe['codex:work'].loginWarn, undefined);
+  }
 });
 
 test('用量图点选：点一根看那一小时和占比，左右键换小时，没选过先停在最多的；整列都能点', () => {

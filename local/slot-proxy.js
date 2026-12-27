@@ -23,6 +23,8 @@ const DEFAULT_LOGIN_URLS = Object.freeze({
   agy: 'https://accounts.google.com',
 });
 const DEVICE_LOGIN_URLS = Object.freeze({ codex: 'https://auth.openai.com/codex/device' }); // 设备码登录填代码的页面
+// 登录时一定要能到的网站。只查出口 IP 不够：国内直连海外代理时，IP 查得到，去这几家的隧道却会被掐掉（12-27 实测）
+const LOGIN_HOSTS = Object.freeze({ claude: ['claude.com', 'claude.ai'], codex: ['auth.openai.com'], agy: ['accounts.google.com'] });
 const { capsOf } = require('../remote/executor-caps.js');
 const proto = require('../remote/node-proto.js');
 // 多账号防同设备遥测关联（由 executor-caps.js 声明隐私环境变量与配置文件名，避免执行者名称特判）
@@ -291,6 +293,24 @@ function connectThroughProxy(proxyUrl, targetHost, targetPort, timeoutMs = 10000
   return Promise.reject(new Error('不支持的代理协议：' + u.protocol));
 }
 
+/** 经这个代理能不能到登录网站：建隧道并完成加密握手，不发请求。失败的再试一次，免得偶发抖动误报。通了返回空串，不通返回给人看的话 */
+async function loginBlocked(proxyUrl, tool, { timeoutMs = 10000, dial = connectThroughProxy } = {}) {
+  const reach = (host) => new Promise((resolve) => {
+    let sock = null, over = false;
+    const end = (ok) => { if (over) return; over = true; clearTimeout(timer); sock?.destroy(); resolve(ok); };
+    const timer = setTimeout(() => end(false), timeoutMs);
+    dial(proxyUrl, host, 443, timeoutMs).then((s) => {
+      if (over) return s.destroy();
+      sock = s; s.on('error', () => end(false)); s.once('close', () => end(false));
+      tls.connect({ socket: s, servername: host }, () => end(true)).on('error', () => end(false));
+    }, () => end(false));
+  });
+  const bad = (await Promise.all((LOGIN_HOSTS[tool] || []).map(async (host) => await reach(host) || await reach(host) ? '' : host))).filter(Boolean);
+  if (!bad.length) return '';
+  return `代理是通的，但打不开登录网站 ${bad.join('、')}。` + (proxyPortInfo(proxyUrl)?.isLoopback ? '请在代理软件里检查这个端口的线路。'
+    : '多半是从这台电脑直连代理的线路被拦了：请在 Clash 等代理软件里给它加前置中转，再改绑本机端口（例如 http://127.0.0.1:7898），出口 IP 不变。');
+}
+
 function httpsGetJsonThroughProxy(proxyUrl, urlStr, timeoutMs = 10000) {
   return new Promise((resolve, reject) => {
     let target;
@@ -353,7 +373,7 @@ function httpsGetJsonThroughProxy(proxyUrl, urlStr, timeoutMs = 10000) {
   });
 }
 
-async function probeExitIp(proxyUrl, { timeoutMs = 10000, fetchJson = httpsGetJsonThroughProxy } = {}) {
+async function probeExitIp(proxyUrl, { timeoutMs = 10000, fetchJson = httpsGetJsonThroughProxy, dataDir = '' } = {}) {
   const info = proxyPortInfo(proxyUrl);
   if (!info) return { ok: false, label: '', error: '代理地址格式无效' };
   const tcp = await testProxyTcp(proxyUrl, Math.min(timeoutMs, info.isLoopback ? 800 : 3000));
@@ -366,9 +386,11 @@ async function probeExitIp(proxyUrl, { timeoutMs = 10000, fetchJson = httpsGetJs
     const ip = String(j?.ip || '').trim();
     if (!net.isIP(ip)) throw new Error('未返回有效出口 IP');
     const country = String(j?.country || '').toUpperCase();
+    const timezone = String(j?.timezone || '').trim();
     const regionWarn = RESTRICTED_COUNTRIES.has(country) ? `地区 ${country} 可能受 AI 服务限制` : '';
     const isIPv6 = net.isIP(ip) === 6;
     const ipv6Warn = isIPv6 ? '远端出口返回了 IPv6，建议启用本地 IPv4-Only 守卫以锁定白名单 IPv4' : '';
+    recordExitGeo(proxyUrl, { country, timezone }, dataDir);
     return {
       ok: true,
       ip,
@@ -376,6 +398,7 @@ async function probeExitIp(proxyUrl, { timeoutMs = 10000, fetchJson = httpsGetJs
       region: String(j?.region || ''),
       city: String(j?.city || ''),
       org: String(j?.org || ''),
+      timezone,
       latencyMs: Date.now() - started,
       observedAt: new Date().toISOString(),
       label: info.label,
@@ -398,6 +421,7 @@ async function probeExitIp(proxyUrl, { timeoutMs = 10000, fetchJson = httpsGetJs
         region: '',
         city: '',
         org: '',
+        timezone: '',
         latencyMs: Date.now() - started,
         observedAt: new Date().toISOString(),
         label: info.label,
@@ -709,12 +733,66 @@ function retireSlot(dataDir, tool, slot, { loop = false } = {}) {
   };
 }
 
-function ensureIsolatedBrowserProfile(dataDir, tool, slot) {
+const COUNTRY_LANGUAGES = Object.freeze({
+  US: 'en-US,en', GB: 'en-GB,en', CA: 'en-CA,en', AU: 'en-AU,en', NZ: 'en-NZ,en', IE: 'en-IE,en', SG: 'en-SG,en',
+  JP: 'ja-JP,ja,en-US,en', KR: 'ko-KR,ko,en-US,en', DE: 'de-DE,de,en-US,en', FR: 'fr-FR,fr,en-US,en',
+  NL: 'nl-NL,nl,en-US,en', TW: 'zh-TW,zh,en-US,en',
+});
+const IANA_TZ_RE = /^[A-Za-z0-9_+-]+(?:\/[A-Za-z0-9_+-]+){1,2}$/;
+const exitGeoMemory = new Map();
+
+function exitGeoHash(proxyUrl) {
+  const key = proxyKey(proxyUrl);
+  return key ? crypto.createHash('sha256').update(key).digest('hex').slice(0, 24) : '';
+}
+
+function recordExitGeo(proxyUrl, { country = '', timezone = '' } = {}, dataDir = '') {
+  const hash = exitGeoHash(proxyUrl);
+  if (!hash) return;
+  const cleanCountry = /^[A-Z]{2}$/.test(String(country || '').trim().toUpperCase()) ? String(country).trim().toUpperCase() : '';
+  const cleanTz = typeof timezone === 'string' && IANA_TZ_RE.test(timezone.trim()) ? timezone.trim() : '';
+  if (!cleanCountry && !cleanTz) return;
+  const entry = { country: cleanCountry, timezone: cleanTz, updatedAt: Date.now() };
+  exitGeoMemory.set(hash, entry);
+  if (dataDir) {
+    try {
+      const file = path.join(dataDir, 'exit-geo-cache.json');
+      const prev = readJson(file, {});
+      const next = prev && typeof prev === 'object' && !Array.isArray(prev) ? { ...prev, [hash]: entry } : { [hash]: entry };
+      writeJson(file, next);
+    } catch { /* 地区缓存写入失败不阻断探测 */ }
+  }
+}
+
+function cachedExitGeo(dataDir, proxyUrl) {
+  const hash = exitGeoHash(proxyUrl);
+  if (!hash) return { country: '', timezone: '' };
+  const mem = exitGeoMemory.get(hash);
+  if (mem) return { country: mem.country || '', timezone: mem.timezone || '' };
+  if (!dataDir) return { country: '', timezone: '' };
+  try {
+    const saved = readJson(path.join(dataDir, 'exit-geo-cache.json'), null)?.[hash];
+    if (saved && typeof saved === 'object') {
+      const country = /^[A-Z]{2}$/.test(String(saved.country || '')) ? saved.country : '';
+      const timezone = typeof saved.timezone === 'string' && IANA_TZ_RE.test(saved.timezone) ? saved.timezone : '';
+      if (country || timezone) exitGeoMemory.set(hash, { country, timezone, updatedAt: Number(saved.updatedAt) || 0 });
+      return { country, timezone };
+    }
+  } catch { /* 缓存读不到按空处理 */ }
+  return { country: '', timezone: '' };
+}
+
+function languageForCountry(country) {
+  const code = String(country || '').trim().toUpperCase();
+  return code ? (COUNTRY_LANGUAGES[code] || 'en-US,en') : '';
+}
+
+function ensureIsolatedBrowserProfile(dataDir, tool, slot, { country = '' } = {}) {
   const userDataDir = isolatedProfileDir(dataDir, tool, slot);
   const defaultDir = path.join(userDataDir, 'Default');
   fs.mkdirSync(defaultDir, { recursive: true, mode: 0o700 });
 
-  // 1. Local State：启用 Cloudflare 安全 DoH（防系统默认/中国运营商 DNS 泄露；经代理出网，出口 IP 与 DNS 均为海外）
+  // 1. Local State：启用 Cloudflare 安全 DoH 并关闭后台常驻（防止关窗后托盘进程锁死 lockfile）
   const localStateFile = path.join(userDataDir, 'Local State');
   const localState = readBrowserJsonStrict(localStateFile, '隔离 Chrome Local State');
   const prefFile = path.join(defaultDir, 'Preferences');
@@ -722,11 +800,20 @@ function ensureIsolatedBrowserProfile(dataDir, tool, slot) {
   const nextLocalState = {
     ...localState,
     dns_over_https: { mode: 'secure', templates: DEFAULT_DOH_TEMPLATE },
+    background_mode: {
+      ...(localState.background_mode && typeof localState.background_mode === 'object' ? localState.background_mode : {}),
+      enabled: false,
+    },
+    startup_boost: {
+      ...(localState.startup_boost && typeof localState.startup_boost === 'object' ? localState.startup_boost : {}),
+      enabled: false,
+    },
   };
   if (!writeJson(localStateFile, nextLocalState)) throw Error('无法写入隔离浏览器 Local State');
 
-  // 2. Default/Preferences：禁用非代理 WebRTC UDP、关闭 DNS 预取/网络预测，并将首选语言对齐海外出口
+  // 2. Default/Preferences：禁用非代理 WebRTC UDP、关闭 DNS 预取/网络预测，并按出口国家对齐首选语言
   const basePrefs = prefs;
+  const alignedLang = languageForCountry(country);
   const nextPrefs = {
     ...basePrefs,
     webrtc: {
@@ -744,7 +831,7 @@ function ensureIsolatedBrowserProfile(dataDir, tool, slot) {
     },
     intl: {
       ...(basePrefs.intl && typeof basePrefs.intl === 'object' ? basePrefs.intl : {}),
-      accept_languages: basePrefs.intl?.accept_languages || 'en-US,en,zh-CN',
+      accept_languages: alignedLang || basePrefs.intl?.accept_languages || 'en-US,en,zh-CN',
     },
   };
   if (!writeJson(prefFile, nextPrefs)) throw Error('无法写入隔离浏览器 Preferences');
@@ -764,6 +851,9 @@ function findChromeExecutable(customPath, { platform = process.platform, env = p
       path.join(pf86, 'Google', 'Chrome', 'Application', 'chrome.exe'),
       path.join(localApp, 'Google', 'Chrome', 'Application', 'chrome.exe'),
       path.join(pf, 'BraveSoftware', 'Brave-Browser', 'Application', 'brave.exe'),
+      // 都没装就用系统自带的 Edge：同一套内核和启动参数
+      path.join(pf86, 'Microsoft', 'Edge', 'Application', 'msedge.exe'),
+      path.join(pf, 'Microsoft', 'Edge', 'Application', 'msedge.exe'),
     );
   } else if (platform === 'darwin') {
     candidates.push(
@@ -779,7 +869,7 @@ function findChromeExecutable(customPath, { platform = process.platform, env = p
   return candidates.find((p) => fs.statSync(p, { throwIfNoEntry: false })?.isFile()) || '';
 }
 
-async function launchIsolatedBrowser({ dataDir, tool, slot = 'default', proxyUrl = '', url = '', chromeExe = '', launch = spawn, checkProxy = assertProxyReady }) {
+async function launchIsolatedBrowser({ dataDir, tool, slot = 'default', proxyUrl = '', url = '', chromeExe = '', timezone = '', country = '', launch = spawn, checkProxy = assertProxyReady, piped = process.platform !== 'win32' }) {
   const safeTool = safeSegment(tool, '工具');
   const safeSlot = safeSegment(slot || 'default', '账号');
   const targetUrl = url || DEFAULT_LOGIN_URLS[safeTool] || 'https://claude.ai';
@@ -796,41 +886,57 @@ async function launchIsolatedBrowser({ dataDir, tool, slot = 'default', proxyUrl
     await checkProxy(proxyUrl, { slot: safeSlot });
   }
   const chrome = findChromeExecutable(chromeExe);
-  if (!chrome) throw Error('未检测到 Chrome 浏览器，请先安装 Google Chrome 后再使用隔离窗口登录');
+  if (!chrome) throw Object.assign(Error('未检测到 Chrome 浏览器，请先安装 Google Chrome 后再使用隔离窗口登录'), { code: 'NO_BROWSER' });
   // 窗口还开着时再起一次，Chrome 只会在原窗口里开新标签，新的出口参数不生效：出口没变就让它开，变了必须先关窗
   const userDataDir = isolatedProfileDir(dataDir, safeTool, safeSlot), exitFile = path.join(userDataDir, 'loop-exit.json');
   // 所有已绑定的代理经本机转接。记录里只写转接地址、脱敏标签和指纹。
   const bridge = require('./exit-bridge.js');
-  const server = proxyUrl ? await bridge.browserUrl(proxyUrl) : '';
+  // Windows 上按进程放行，浏览器不接调试通道（接了 Google 会拒绝登录）；别的系统仍由通道代填转接密码。
+  const server = proxyUrl ? await (piped ? bridge.browserUrl(proxyUrl) : bridge.windowUrl(proxyUrl)) : '';
   const via = server !== proxyUrl ? crypto.createHash('sha256').update(proxyUrl).digest('hex').slice(0, 16) : '';
   const alreadyOpen = isolatedBrowserOpen(userDataDir);
+  const cachedGeo = proxyUrl ? cachedExitGeo(dataDir, proxyUrl) : { country: '', timezone: '' };
+  const effectiveCountry = String(country || cachedGeo.country || '').trim().toUpperCase();
+  const rawTz = String(timezone || cachedGeo.timezone || '').trim();
+  const cleanTz = IANA_TZ_RE.test(rawTz) ? rawTz : '';
+  const primaryLang = languageForCountry(effectiveCountry).split(',')[0] || '';
   if (alreadyOpen) {
     const last = readJson(exitFile, null);
-    if (via && last?.via === via) {
-      if (last.proxy !== server || !(await testProxyTcp(server)).ok) throw Object.assign(Error(`账号 ${safeSlot} 的隔离窗口是回环上次运行时开的，已经连不上网。请先把那个窗口全部关掉再点。`), { status: 409 });
-    } else
-    if (last?.proxy !== proxyUrl) {
-      throw Object.assign(Error(`账号 ${safeSlot} 的隔离窗口还开着，走的是${typeof last?.proxy !== 'string' ? '以前的出口' : last.proxy ? '旧出口 ' + (last.label || proxyLabel(last.proxy)) : '本机网络'}，跟现在绑定的不一样。请先把那个窗口全部关掉再点。`), { status: 409 });
+    const mismatchMsg = () => `账号 ${safeSlot} 的隔离窗口还开着，走的是${typeof last?.proxy !== 'string' ? '以前的出口' : last.proxy ? '旧出口 ' + (last.label || proxyLabel(last.proxy)) : '本机网络'}，跟现在绑定的不一样。请先把那个窗口全部关掉再点。`;
+    if (via) {
+      if (last?.via !== via) throw Object.assign(Error(mismatchMsg()), { status: 409 });
+      if (last.proxy !== server || !(await testProxyTcp(server)).ok) {
+        throw Object.assign(Error(`账号 ${safeSlot} 的隔离窗口是回环上次运行时开的，已经连不上网。请先把那个窗口全部关掉再点。`), { status: 409 });
+      }
+    } else if (last?.proxy !== proxyUrl) {
+      throw Object.assign(Error(mismatchMsg()), { status: 409 });
     }
   } else {
-    ensureIsolatedBrowserProfile(dataDir, safeTool, safeSlot);
+    ensureIsolatedBrowserProfile(dataDir, safeTool, safeSlot, { country: effectiveCountry });
     if (!writeJson(exitFile, { proxy: server, ...(via && { via, label: pInfo.label }) })) throw Error('无法写入隔离浏览器的出口记录');
   }
-  const authenticate = via && !alreadyOpen;
+  const authenticate = piped && via && !alreadyOpen;
   const args = [
     `--user-data-dir=${userDataDir}`,
     ...(proxyUrl ? [
       `--proxy-server=${server}`,
       '--proxy-bypass-list=localhost;127.0.0.1;::1',
-      ...(pInfo?.isLoopback || via ? ['--host-resolver-rules=MAP * ~NOTFOUND , EXCLUDE 127.0.0.1, EXCLUDE localhost'] : []),
+      ...(pInfo?.isLoopback || via ? ['--host-resolver-rules=MAP * ~NOTFOUND , EXCLUDE 127.0.0.1, EXCLUDE localhost, EXCLUDE ::1'] : []),
+      '--force-webrtc-ip-handling-policy=disable_non_proxied_udp',
     ] : []),
+    ...(primaryLang ? [`--lang=${primaryLang}`] : []),
     '--no-first-run',
     '--no-default-browser-check',
+    '--disable-background-mode',
+    '--disable-features=msEdgeStartupBoost',
+    '--disable-sync',
     ...(authenticate ? ['--remote-debugging-pipe', 'about:blank'] : [targetUrl]),
   ];
   const env = Object.fromEntries(Object.entries(process.env).filter(([k]) => !/^(?:(?:https?|all|no)_proxy|DEFENDER_UPSTREAM_PROXY)$/i.test(k)));
+  if (cleanTz) env.TZ = cleanTz;
   const child = launch(chrome, args, { detached: true, stdio: authenticate ? ['ignore', 'ignore', 'ignore', 'pipe', 'pipe'] : 'ignore', env }); // guard:ok 启动独立 Chrome 图形窗口
-  if (authenticate) bridge.attachBrowser(child, proxyUrl, targetUrl);
+  if (authenticate) bridge.attachBrowser(child, proxyUrl, targetUrl, { timezone: cleanTz });
+  else if (via && !alreadyOpen) bridge.attachWindow(child, proxyUrl);
   child?.unref?.();
   return {
     ok: true,
@@ -839,6 +945,8 @@ async function launchIsolatedBrowser({ dataDir, tool, slot = 'default', proxyUrl
     userDataDir,
     proxyLabel: pInfo ? pInfo.label : '',
     url: targetUrl,
+    ...(cleanTz && { timezone: cleanTz }),
+    ...(effectiveCountry && { country: effectiveCountry }),
   };
 }
 
@@ -1328,6 +1436,7 @@ module.exports = {
   assertNoSettingsProxy,
   connectThroughProxy,
   probeExitIp,
+  loginBlocked,
   detectExitIpConflicts,
   scoreAccountTier,
   inspectSlotTier,
@@ -1337,6 +1446,7 @@ module.exports = {
   proxyKey,
   RETIRED_DIR,
   isolatedBrowserOpen,
+  isolatedProfileDir,
   pastedProxy,
   resolvePastedProxy,
   retireSlot,

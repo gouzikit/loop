@@ -153,6 +153,7 @@
       if (p.ok && p.regionWarn) {
         return `<span class="lp-pill warn" title="${esc(`${p.regionWarn}${p.org ? ' · ' + p.org : ''}`)}">⚠ ${esc(p.country)} · ${esc(p.ip)}</span>`;
       }
+      if (p.ok && p.loginWarn) return `<span class="lp-pill warn" title="${esc(p.loginWarn)}">⚠ 登录网站不通</span>`;
       if (p.ok) {
         const tip = [p.label ? '代理 ' + p.label : '', p.country, p.city, p.org, p.latencyMs ? p.latencyMs + 'ms' : ''].filter(Boolean).join(' · ');
         return `<span class="lp-pill pos" title="${esc(tip)}">${esc(p.country ? `${p.country} · ${p.ip}` : p.ip)}</span>`;
@@ -171,7 +172,7 @@
     const k = tool + ':' + a.slot, cool = A.cool.get(k), out = [];
     if (a.loggedIn) out.push(['relogin', '重新登录']);
     if (ownKeys()) {
-      out.push(['browser-login', '隔离窗口登录', '在这个号专用的 Chrome 里重新登录，不用平时的浏览器，防网页串号']);
+      if (SUBS.some((p) => p.tool === tool) && !slotProxyLabel(tool, a.slot) && !defaultProxyLabel(tool)) out.push(['system-login', '用平时的浏览器登录', '隔离浏览器登不上时的备用办法，走这台电脑自己的网络']);
       out.push(['slot-proxy', slotProxyLabel(tool, a.slot) ? '修改专属代理…' : '绑定专属代理…', '为该账号指定独立出口，端口离线时自动拦截（Fail-Closed）']);
       out.push(['probe-ip', '核验出口 IP', '经该账号专属代理实测出口 IP 与地区']);
     }
@@ -586,25 +587,24 @@
 
   // ---- 动作 ----
   const acc = (k) => { const i = k.indexOf(':'); const tool = k.slice(0, i), slot = k.slice(i + 1); return { tool, slot, a: (A.lists[tool]?.accounts || []).find((x) => x.slot === slot) || { slot } }; };
-  // isolated：没绑出口的号也在隔离窗口里登录（绑了出口的本来就是）
-  async function login(tool, slot, isolated) {
+  // 订阅号默认在隔离窗口里一次登完：授权页由回环打开、走这个号的出口，授权后自动完成（remote/web-login.js）。
+  // system：没绑出口的号改用平时的浏览器；绑了出口的一律走隔离窗口。asked：前一步已经问过，不再确认
+  async function login(tool, slot, { system = false, asked = false } = {}) {
     const key = tool + ':' + slot;
     if (A.logins.has(key)) return toast('登录窗口已经打开了，先在那边登完', 'warn');
     const exit = SUBS.some((p) => p.tool === tool) && (slotProxyLabel(tool, slot) || defaultProxyLabel(tool));
-    if ((exit || isolated) && !await ask(`登录 ${slot}（${exit ? '出口 ' + exit : '没绑专属出口'}）`, {
-      text: '会打开两个窗口：官方登录终端，和这个号专用的隔离浏览器。网页那一步只在隔离浏览器里做' + (exit ? '，平时的浏览器不走这个号的出口。\n' : '。\n')
-        + (tool === 'codex' ? '1. 在隔离浏览器里登录这个号\n2. 把终端里显示的一次性代码填进去\nTeam / 企业工作区要管理员先开「设备码授权」。'
-          : '1. 隔离浏览器会先打开官网：就算已经登录着，也还没完成\n2. 复制终端里显示的整条网址，贴到隔离浏览器里打开，登录并授权\n3. 网页给出代码后，贴回终端按回车'), ok: '开始登录' })) return;
+    const auto = Boolean(exit || !system && ownKeys() && SUBS.some((p) => p.tool === tool));
+    if (auto && !asked && !await ask(`登录 ${slot}（${exit ? '出口 ' + exit : '没绑专属出口'}）`, {
+      text: `会打开这个号专用的隔离浏览器${exit ? '，全程走它自己的出口' : ''}。在里面登录并点「授权」，看到成功提示就完成了，不用复制网址，也不用贴代码。\n关掉那个浏览器窗口就是取消。`, ok: '开始登录' })) return;
     if (A.logins.has(key)) return;
     A.logins.add(key); paint();
     AI.localTool = tool;
-    toast('正在打开官方登录窗口。登录结束后会重新检测，请留意这里的登录状态。');
+    toast(auto ? '正在打开隔离浏览器，几秒后会出现登录页。' : '正在打开官方登录窗口。登录结束后会重新检测，请留意这里的登录状态。');
     try {
-      if (isolated && !exit) {
-        const r = await nodeApi({ action: 'slot-browser-login', executor: tool, slot, ...(tool === 'codex' && { url: 'https://auth.openai.com/codex/device' }) });
-        if (r?.settingsWarning) toast(r.settingsWarning, 'warn');
-        await localLogin(slot, { noBrowser: true });
-      } else await localLogin(slot);
+      await localLogin(slot, auto ? { auto: true } : undefined);
+      if (auto) toast(`${slot} 登录成功`, 'ok');
+      // 能登上就说明网站打得开：之前记的「登录网站不通」过期了，重新核验
+      if (auto && A.ipProbe[key]?.loginWarn) probeSlots(tool, [slot]).catch(() => { /* 只是刷新标签 */ });
     }
     catch (e) { toast(err(e), 'err'); }
     finally {
@@ -613,22 +613,46 @@
       if (S.page === 'claude' && !A.at) load(true);
     }
   }
+  const PROXY_HINT = '例如 socks5://账号:密码@IP:端口，或 IP:端口:账号:密码';
   async function addAccount(tool) {
     const choices = SUBS.filter(p => installed(p.tool) !== false && !A.lists[p.tool]?.failed && !A.lists[p.tool]?.notice);
     if (!tool && !choices.length) return toast('请先按下方说明装好一家 AI，再点「重新检测」。');
     const fields = [];
     if (!tool) fields.push({ name: 'tool', label: '哪一家', type: 'select', value: choices.find(p => p.tool === 'codex')?.tool || choices[0].tool, options: choices.map((p) => [p.tool, p.name]) });
     fields.push({ name: 'name', label: '账号名（字母、数字、- 或 _）', placeholder: '例如 work', required: true });
+    if (ownKeys()) fields.push({ name: 'proxy', label: '专属代理（选填，这个号的登录和使用都走它）', placeholder: PROXY_HINT });
     const v = await ask(tool ? `给 ${SUBS.find((p) => p.tool === tool).name} 加一个账号` : '添加账号', {
+      draft: false, // 代理地址里可能带账密，不留草稿
       text: tool === 'agy' && A.lists.agy?.fileProfiles && typeof agyFileHelp === 'string' ? agyFileHelp + agyRenewHelp
-        : '建好后打开官方登录窗口，你在那里登录；回环不经手密码。按量 key（DeepSeek 等）在 OpenCode 里登录。', fields, ok: '创建并登录' });
+        : '建好后打开这个号专用的浏览器，你在那里登录；回环不经手密码。按量 key（DeepSeek 等）在 OpenCode 里登录。', fields, ok: '创建并登录' });
     if (!v || !v.name) return;
     const t = tool || v.tool;
     if (installed(t) === false) return toast('请先按下方说明安装，装好后点「重新检测」。', 'err');
     try { await vps(t === 'claude' ? '/accounts' : '/ai/accounts', { method: 'POST', body: { tool: t, name: v.name } }); }
     catch (e) { return toast(err(e), 'err'); }
-    await login(t, v.name);
+    const proxy = (v.proxy || '').trim();
+    if (proxy) {
+      let ok = false;
+      try { await bindProxy(t, v.name, proxy); ok = exitReady(t, v.name); }
+      catch (e) { toast(err(e), 'err'); }
+      // 出口没核验过就不登录：不能让新号第一次登录就走错网络
+      if (!ok) { dispatchEvent(new Event('lp:acct')); load(true); return toast(`账号 ${v.name} 建好了，但专属代理没通过核验，没有开始登录。改好代理后再点「登录」。`, 'err'); }
+    }
+    await login(t, v.name, { asked: true });
   }
+  // 存下绑定并核验出口
+  async function bindProxy(tool, slot, proxy) {
+    const r = await nodeApi({ action: 'slot-proxy-save', executor: tool, slot, proxy });
+    A.nodeCfg = r?.config || A.nodeCfg;
+    delete A.ipProbe[tool + ':' + slot];
+    paint();
+    if (r?.settingsWarning) toast(r.settingsWarning, 'warn');
+    if (!proxy) return toast(`已清除 ${slot} 的专属代理绑定`, 'ok');
+    toast(`已绑定 ${slot} → ${r?.label || '专属代理'}，正在核验出口 IP…`, 'ok');
+    await probeSlots(tool, [slot]);
+  }
+  // 核验通过，而且没有地区受限、没有和别的号共用 IP、没有漂到 IPv6（账号要固定在一个 IPv4 出口上）
+  const exitReady = (tool, slot) => { const p = A.ipProbe[tool + ':' + slot]; return Boolean(p?.ok && !p.loginWarn && !p.regionWarn && !p.isIPv6 && !p.duplicateWith?.length); };
   async function slotProxyEdit(tool, slot) {
     const cur = slotProxyLabel(tool, slot), def = defaultProxyLabel(tool);
     const info = cur ? `当前已绑定专属出口：${cur}（留空保存可取消绑定）。` : (def ? `当前未单独绑定，沿用默认出口 ${def}。` : '当前未绑定专属出口，走系统默认网络。');
@@ -637,24 +661,17 @@
     const v = await ask(`设置 ${tool} / ${slot} 的专属代理`, {
       draft: false, // 地址里可能带账密，不留草稿
       text: `${info}${cur ? '\n下面不显示账密。直连代理带账密的，要改就整条重填；不改就原样保存，绑定不动。' : ''}\n绑定后，该账号的派单、Code 对话、额度查询、官方终端登录和隔离浏览器窗口都会强制走此出口；若该端口离线会自动拦截启动以防泄漏 IP（Fail-Closed）。`,
-      fields: [{ name: 'proxy', label: '专属代理地址（HTTP / HTTPS / SOCKS5）', value: shown, placeholder: '例如 socks5://账号:密码@IP:端口，或 IP:端口:账号:密码（留空清除）' }],
+      fields: [{ name: 'proxy', label: '专属代理地址（HTTP / HTTPS / SOCKS5）', value: shown, placeholder: PROXY_HINT + '（留空清除）' }],
       ok: '保存并核验',
     });
     if (!v) return;
     const raw = (v.proxy || '').trim();
     if (cur && raw === shown) { toast(`${slot} 的绑定没改，正在核验出口 IP…`, 'ok'); return probeSlots(tool, [slot]); }
     if (!cur && !raw) return;
-    const r = await nodeApi({ action: 'slot-proxy-save', executor: tool, slot, proxy: raw });
-    A.nodeCfg = r?.config || A.nodeCfg;
-    delete A.ipProbe[tool + ':' + slot];
-    paint();
-    if (r?.settingsWarning) toast(r.settingsWarning, 'warn');
-    if (raw) {
-      toast(`已绑定 ${slot} → ${r.label || raw}，正在核验出口 IP…`, 'ok');
-      await probeSlots(tool, [slot]);
-    } else {
-      toast(`已清除 ${slot} 的专属代理绑定`, 'ok');
-    }
+    await bindProxy(tool, slot, raw);
+    // 绑好又核验通过、还没登录的号，接着就登
+    const a = (A.lists[tool]?.accounts || []).find((x) => x.slot === slot);
+    if (raw && a && !a.loggedIn && exitReady(tool, slot)) await login(tool, slot);
   }
   async function probeSlots(tool, slots) {
     const all = A.lists[tool]?.accounts || [];
@@ -687,11 +704,12 @@
         toast(`发现多号共用 IP：${msg}，请检查端口映射避免串号`, 'err');
       } else if (one) {
         const s = one, x = r?.results?.[s];
-        if (x?.ok) toast(`${s} 出口正常：${x.country ? x.country + ' · ' : ''}${x.ip}${x.org ? '（' + x.org + '）' : ''}${x.regionWarn ? ' · ' + x.regionWarn : ''}`, x.regionWarn ? 'warn' : 'ok');
+        if (x?.ok && x.loginWarn) toast(`${s}：${x.loginWarn}`, 'err');
+        else if (x?.ok) toast(`${s} 出口正常：${x.country ? x.country + ' · ' : ''}${x.ip}${x.org ? '（' + x.org + '）' : ''}${x.regionWarn ? ' · ' + x.regionWarn : ''}`, x.regionWarn ? 'warn' : 'ok');
         else toast(`${s}：${x?.error || '出口探测失败'}`, 'warn');
       } else {
         const vals = Object.values(r?.results || {});
-        const okN = vals.filter((x) => x.ok).length;
+        const okN = vals.filter((x) => x.ok && !x.loginWarn).length;
         const warnN = vals.filter((x) => x.ok && x.regionWarn).length;
         if (okN === list.length && !warnN) toast(`${okN}/${list.length} 个账号出口均独立在线，无 IP 冲突`, 'ok');
         else toast(`体检完成：${okN}/${list.length} 个出口在线${warnN ? `（${warnN} 个地区受限）` : ''}，请查看各账号标签`, 'warn');
@@ -851,7 +869,7 @@
     'payg-login': () => login('opencode', 'default'),
     menu: (b) => { A.menu = A.menu === b.dataset.k ? '' : b.dataset.k; paint(); document.querySelector('#page-claude .lpa-pop button')?.focus(); },
     relogin: (b) => { const { tool, slot } = acc(b.dataset.k); return login(tool, slot); },
-    'browser-login': (b) => { const { tool, slot } = acc(b.dataset.k); return login(tool, slot, true); },
+    'system-login': (b) => { const { tool, slot } = acc(b.dataset.k); return login(tool, slot, { system: true }); },
     'slot-proxy': (b) => { const { tool, slot } = acc(b.dataset.k); return slotProxyEdit(tool, slot); },
     'probe-ip': (b) => { const { tool, slot } = acc(b.dataset.k); return probeSlots(tool, [slot]); },
     'probe-all': (b) => probeSlots(b.dataset.tool),
