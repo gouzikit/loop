@@ -20,14 +20,19 @@ function bound(confDir, tool, slot) {
     try { cfg = nc.read(confDir); }
     catch (e) { throw blocked(`读不到账号的出口设置（${e.message}），已拦截启动以防走错出口`); }
   }
+  nc.assertExitConfig(cfg);
   const addr = nc.executorProxy(cfg, tool, slot || 'default');
-  if (addr && !nc.validProxyUrl(addr)) throw blocked('出口代理格式无效，已拦截启动');
+  if (addr && !nc.validSlotProxy(addr)) throw blocked('出口代理格式无效，已拦截启动');
   return { own: nc.hasSlotProxy(cfg, tool, slot || 'default'), addr, cfg };
 }
 
 function enforceRequiredExit(binding, slot) {
-  if (binding?.cfg?.requireSlotProxy === true && !binding.own) {
+  if (binding.cfg?.requireSlotProxy === true && !binding.own) {
     throw blocked(`账号 ${slot || 'default'} 没配专属代理，已拦截启动以防降级直连`);
+  }
+  if (binding.addr || binding.cfg?.requireSlotProxy === true) {
+    const security = egressStatus({ proxy: binding.addr });
+    if (security.status === 'BLOCK') throw blocked(security.reason);
   }
   return binding;
 }
@@ -57,12 +62,10 @@ async function ready(confDir, tool, slot, { home = '', cwd = '' } = {}) {
   }
   const sp = require('../local/slot-proxy.js');
   try {
-    if (b.own) {
-      const { capsOf } = require('./executor-caps.js');
-      if (capsOf(tool).settingsPrivacyFile) sp.assertNoSettingsProxy(tool, slot, b.own,
-        { cwd, configDir: home && require('./node-proto.js').accountHome(home, tool, slot || 'default') });
-      await sp.assertProxyReady(b.own, { slot: slot || 'default' });
-    }
+    const { capsOf } = require('./executor-caps.js');
+    if (capsOf(tool).settingsPrivacyFile) sp.assertNoSettingsProxy(tool, slot, b.addr,
+      { cwd, configDir: home && require('./node-proto.js').accountHome(home, tool, slot || 'default') });
+    await sp.assertProxyReady(b.addr, { slot: slot || 'default' });
     const url = await require('../local/exit-bridge.js').cliUrl(b.addr);
     const security = egressStatus({ proxy: b.addr });
     audit(security);

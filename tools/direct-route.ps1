@@ -1,7 +1,7 @@
 # ============================================================================
 # direct-route.ps1 - let traffic to the VPS bypass the local VPN (split route)
 #
-# Problem: the local VPN (WireGuard) routes big foreign prefixes (e.g. 16.0.0.0/5)
+# Problem: the local VPN (WireGuard) routes big foreign prefixes (e.g. 203.0.113.10/5)
 # into its tunnel, so SSH to the VPS takes a detour (higher RTT, packet loss).
 # Fix: add a /32 host route for the VPS IP via the physical gateway.
 # A /32 always wins over the VPN's /5, regardless of metric.

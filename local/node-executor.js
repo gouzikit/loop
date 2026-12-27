@@ -293,17 +293,19 @@ async function probeModels(id, bin, dir, home = os.homedir(), profiles = process
     return summarizeModels(id, parseModels(id, r.stdout.toString()));
   } catch { return empty; }
 }
-async function probeFreeModel(bin, dir, modelId, token, { standalone = false, home = os.homedir(), host = platform, launch = run } = {}) {
+async function probeFreeModel(bin, dir, modelId, token, { standalone = false, home = os.homedir(), host = platform, launch = run, config = require('./node-config.js').read(dir) } = {}) {
   const { probeArgs } = require('../remote/free-health.js');
-  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'vpsc-fh-'));
+  const exit = await openExit(config, 'opencode', 'default');
+  let tmpDir;
   try {
+    tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'vpsc-fh-'));
     fs.writeFileSync(path.join(tmpDir, 'probe.txt'), token + '\n', { mode: 0o600 }); // guard:ok 免费模型体检临时题目
     const r = await launch(bin, probeArgs(modelId, standalone), {
-      cwd: tmpDir, env: executorEnv('opencode', dir, undefined, home, host), timeout: 120000, limit: 1 << 20,
+      cwd: tmpDir, env: exit.env(executorEnv('opencode', dir, undefined, home, host)), timeout: 120000, limit: 1 << 20,
     });
     return { out: r.stdout.toString(), err: r.stderr.toString() };
   } finally {
-    fs.rmSync(tmpDir, { recursive: true, force: true });
+    try { await exit.close(); } finally { if (tmpDir) fs.rmSync(tmpDir, { recursive: true, force: true }); }
   }
 }
 // 最近一步摘要（act 事件）：步骤按 exec-act.js 从执行者事件里取，2 秒最多发一次；另每 30 秒报一次「进程还在」，

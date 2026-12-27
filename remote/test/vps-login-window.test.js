@@ -123,8 +123,22 @@ test('执行机上的转接真跑一遍：经带账密的上游转出去，不�
   require('../platform/index.js').privateWrite(path.join(dir, 'node.json'), JSON.stringify({ name: 'exec-a', enabled: true, isolation: 'off', concurrency: 0, projects: [],
     executors: { ...Object.fromEntries(nodeConfig.ids.map((id) => [id, { bin: '' }])), claude: { bin: process.execPath, slotProxies: { 2: 'http://ua:p1@127.0.0.1:' + upstream.address().port } } } }));
   const repo = path.join(__dirname, '..', '..').split(path.sep).join('/');
-  const js = cp.execFileSync('bash', ['-c', 'printf %s ' + remote.LOGIN_BRIDGE.replace('runuser -u worker -- /opt/node22/bin/node -e ', '')], { encoding: 'utf8', windowsHide: true })
-    .split('/opt/vps-console/').join(repo + '/').split('/home/worker/.vpsc-node').join(dir.split(path.sep).join('/'));
+  const root = fs.realpathSync(dir).split(path.sep).join('/');
+  const logical = root + '/login-0123456789abcdef.sock';
+  const pipe = '\\\\.\\pipe\\vpsc-login-' + process.pid;
+  let js = cp.execFileSync('bash', ['-c', 'printf %s ' + remote.LOGIN_BRIDGE.replace('runuser -u worker -- /opt/node22/bin/node -e ', '')], { encoding: 'utf8', windowsHide: true })
+    .split('/opt/vps-console/').join(repo + '/').split('/home/worker/.vpsc-node').join(root);
+  if (process.platform === 'win32') {
+    // Windows 没有 Unix socket 权限位。模拟 POSIX 元数据，路径校验与认证转接仍跑原脚本。
+    js = `const testFs=require('fs'),stat=testFs.lstatSync,real=testFs.realpathSync,root=${JSON.stringify(root)},file=${JSON.stringify(logical)};
+let mode=0;const uid=require('os').userInfo().uid;
+testFs.realpathSync=(p,...a)=>p===root?root:real(p,...a);
+testFs.lstatSync=(p,...a)=>p===root?{uid,mode:0o700,isDirectory:()=>true}:p===file?{uid,isSocket:()=>true}:stat(p,...a);
+const chmod=testFs.chmodSync,statFile=testFs.statSync;
+testFs.chmodSync=(p,n)=>p===file?mode=n:chmod(p,n);
+testFs.statSync=(p,...a)=>p===file?{mode}:statFile(p,...a);
+` + js.replace('.listen({path:sock})', '.listen({path:' + JSON.stringify(pipe) + '})');
+  }
   const token = require('node:crypto').randomBytes(32).toString('hex');
   const start = async (slot, sock, authToken = token) => {
     const p = cp.spawn(process.execPath, ['-e', js], { stdio: 'pipe', windowsHide: true });
@@ -135,17 +149,25 @@ test('执行机上的转接真跑一遍：经带账密的上游转出去，不�
     for (let i = 0; i < 400 && !/VPSC_BRIDGE/.test(p.text) && p.exitCode === null; i++) await new Promise((r) => setTimeout(r, 25));
     return p;
   };
-  const name = 'vpsc-login-' + process.pid;
-  const sock = process.platform === 'win32' ? '\\\\.\\pipe\\' + name : path.join(dir, 'l.sock');
+  const sock = process.platform === 'win32' ? pipe : logical;
   const invalid = await start('2', sock, '');
   await invalid.gone;
   assert.match(invalid.text, /VPSC_BRIDGE_ERR 缺少有效的会话凭据/);
-  const none = await start('9', sock + 'x');
+  const none = await start('9', logical);
   await none.gone;
   assert.match(none.text, /VPSC_BRIDGE_ERR 这个号没配专属出口/);
-  const p = await start('2', sock);
+  const invalidPath = await start('2', path.join(dir, '..', 'login-0123456789abcdef.sock'));
+  await invalidPath.gone;
+  assert.match(invalidPath.text, /临时转接路径不安全/);
+  const occupied = logical.replace('0123456789abcdef', 'fedcba9876543210');
+  fs.writeFileSync(occupied, 'untouched');
+  const conflict = await start('2', occupied);
+  await conflict.gone;
+  assert.match(conflict.text, /临时转接路径不安全/);
+  assert.equal(fs.readFileSync(occupied, 'utf8'), 'untouched');
+  const p = await start('2', logical);
   assert.match(p.text, /VPSC_BRIDGE_UP/);
-  if (process.platform !== 'win32') assert.equal(fs.statSync(sock).mode & 0o077, 0, '别的用户连不上');
+  if (process.platform !== 'win32') assert.equal(fs.statSync(sock).mode & 0o777, 0o600);
   assert.equal(fs.existsSync(sock + '.auth'), false);
   const ask = async (target, credential = token) => {
     const auth = credential ? 'Proxy-Authorization: Basic ' + Buffer.from('bridge:' + credential).toString('base64') + '\r\n' : '';
@@ -165,4 +187,27 @@ test('执行机上的转接真跑一遍：经带账密的上游转出去，不�
   p.stdin.end();
   await p.gone;
   if (process.platform !== 'win32') assert.equal(fs.existsSync(sock), false);
+});
+
+test('断线重连要重查出口，失配立即收线且不能再自动重连', async t => {
+  const s = setup(t);
+  await s.w.open('exec-a', 'claude', '2', IP);
+  s.opened[0].p.emit('close', 255);
+  s.ip = '203.0.113.10';
+  s.w._t.tick();
+  await assert.rejects(s.launched[0].dial(), /尚未核对/);
+  await tick();
+  assert.equal(s.opened[1].p.killed, true);
+  assert.equal(s.w._t.lines.size, 0);
+  s.w._t.tick();
+  await tick();
+  assert.equal(s.opened.length, 2);
+});
+
+test('执行机已移除但本机浏览器资料无法归档时明确告警', t => {
+  const s = setup(t);
+  const root = path.join(s.dir, 'vps', 'browsers');
+  fs.mkdirSync(path.join(root, 'exec-a'), { recursive: true });
+  fs.writeFileSync(path.join(root, '.removed'), 'fixture');
+  assert.match(s.w.forget('exec-a'), /归档失败/);
 });

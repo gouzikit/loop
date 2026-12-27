@@ -60,13 +60,13 @@ test('查询合并、结果记 5 分钟；连接表总是查连接之后的那�
   broken = false; trees = 0;
   assert.equal(await peers.allow(sock(1)), true);
   assert.equal(await peers.allow(sock(2)), true);
-  assert.equal(trees, 1);
+  assert.equal(trees, 2, '缓存命中也要重新核对进程启动时间');
   clock += 5 * 60e3 + 1;
   assert.equal(await peers.allow(sock(3)), true);
-  assert.equal(trees, 2, '过期重新核对');
+  assert.equal(trees, 3, '过期重新核对');
 });
 
-test('隔离窗口不接调试通道，直接打开登录页；转接只放行这个浏览器，出口换了各走各的', async (t) => {
+test('隔离窗口不接调试通道，授权网址走一次性短链；转接只放行这个浏览器，出口换了各走各的', async (t) => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'browser-peer-'));
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
   const chromeExe = path.join(dir, 'chrome.exe');
@@ -83,10 +83,33 @@ test('隔离窗口不接调试通道，直接打开登录页；转接只放行�
   });
   assert.equal(await connect(server), 403, '窗口还没开，谁都不放');
   let run;
-  const r = await slotProxy.launchIsolatedBrowser({ dataDir: dir, tool: 'claude', slot: '2', proxyUrl, chromeExe, piped: false, timezone: 'America/New_York', url: 'https://claude.com/oauth?x=1',
+  const names = ['VPSC_CONTROL', 'Anthropic_X', 'OPENAI_API_KEY', 'CLAUDE_CODE_OAUTH_REFRESH_TOKEN', 'CLAUDE_CODE_USE_VERTEX', 'No_Proxy'];
+  for (const name of names) {
+    const prior = process.env[name];
+    t.after(() => { if (prior === undefined) delete process.env[name]; else process.env[name] = prior; });
+    process.env[name] = 'fixture';
+  }
+  const url = 'https://claude.com/oauth?' + new URLSearchParams({ redirect_uri: 'http://localhost:4040/callback', state: 'fixture', code_challenge: 'fixture' });
+  const r = await slotProxy.launchIsolatedBrowser({ dataDir: dir, tool: 'claude', slot: '2', proxyUrl, chromeExe, piped: false, timezone: 'America/New_York', url, oauth: true,
     launch: (_e, args, opts) => { run = { args, opts }; return Object.assign(new EventEmitter(), { pid: 4321, unref() {}, kill() {} }); } });
   assert.ok(!run.args.some((a) => /remote-debugging|enable-automation|AutomationControlled/.test(a)));
-  assert.equal(run.args.at(-1), 'https://claude.com/oauth?x=1');
+  const short = run.args.at(-1);
+  assert.match(short, /^http:\/\/127\.0\.0\.1:\d+\/go\/[a-f0-9]{64}$/);
+  assert.ok(!/state=|code_challenge=|redirect_uri=|claude\.com\/oauth/.test(JSON.stringify([run.args, r])));
+  for (const name of names) assert.ok(!Object.keys(run.opts.env).some(k => k.toLowerCase() === name.toLowerCase()));
+  const request = (method, headers) => new Promise((resolve, reject) => http.request(short, { method, headers }, res => {
+    res.resume();
+    resolve(res);
+  }).on('error', reject).end());
+  assert.equal((await request('POST')).statusCode, 404);
+  assert.equal((await request('GET', { host: 'other.invalid' })).statusCode, 404);
+  const responses = await Promise.all([request('GET'), request('GET')]);
+  assert.deepEqual(responses.map(v => v.statusCode).sort(), [302, 410]);
+  const { headers } = responses.find(v => v.statusCode === 302);
+  assert.ok(headers.location === url);
+  assert.equal(headers['cache-control'], 'no-store');
+  assert.equal(headers['referrer-policy'], 'no-referrer');
+  assert.equal((await request('GET')).statusCode, 410);
   assert.ok(run.args.includes('--proxy-server=' + server));
   assert.equal(run.opts.stdio, 'ignore');
   assert.equal(run.opts.env.TZ, 'America/New_York');
@@ -112,4 +135,29 @@ test('真的查系统：登记过的子进程连得上，没登记的本进程�
   child.stdin.write('go');
   const out = new Promise((r) => { let s = ''; child.stdout.on('data', (d) => { s += d; }); child.once('close', () => r(s.trim())); });
   assert.deepEqual(await Promise.all([out, connect(server)]), [process.platform === 'win32' ? '200' : '403', 403]);
+});
+
+test('复用 PID 不继承权限，根退出清空缓存，重开宽限期后旧根失效', async () => {
+  let clock = 100000;
+  const all = new Map([[10, { at: clock, parent: 1 }], [11, { at: clock + 5, parent: 10 }]]);
+  const child = Object.assign(new EventEmitter(), { pid: 10 });
+  const peers = browserPeers({ now: () => clock, processes: async () => all, connections: owner({ 1: 11, 2: 10, 3: 12 }) });
+  peers.add(child);
+  assert.equal(await peers.allow(sock(1)), true);
+  all.set(11, { at: clock + 6, parent: 1 });
+  assert.equal(await peers.allow(sock(1)), false);
+  all.set(11, { at: clock + 5, parent: 10 });
+  assert.equal(await peers.allow(sock(1)), true);
+  clock += 100;
+  child.emit('exit');
+  all.delete(10);
+  all.set(11, { at: 100005, parent: 1 });
+  assert.equal(await peers.allow(sock(1)), false, '缓存已清空');
+  all.set(12, { at: clock - 1, parent: 10 });
+  assert.equal(await peers.allow(sock(3)), true);
+  all.set(10, { at: clock + 10, parent: 1 });
+  assert.equal(await peers.allow(sock(2)), false, '旧根 PID 在原启动误差内也不得复用');
+  all.delete(10);
+  clock += 15001;
+  assert.equal(await peers.allow(sock(3)), false, '已清理退出根，不能靠旧父链再次获准');
 });

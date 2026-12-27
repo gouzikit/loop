@@ -6,7 +6,7 @@ const tick = () => new Promise(resolve => setImmediate(resolve));
 function page(extra = {}) {
   const h = fixture({ AI: {}, ACTS: {}, fmtTime: String, fmtBytes: String, ...extra });
   h.part('app.js', 'function renderUpdate(', '// ---------------------------------------------------------------- 连接状态');
-  const p = h.load('pages', 'A, P, SET, ACT, wins, finding, row, login, load, loadStats, paint, settings, setPaint, relaySec, relayTick, QRD, relayPair, saveNode, WIZ, probeSlots, slotProxyEdit, ipWizardGen, ipWizardBind, ipWizardReset');
+  const p = h.load('pages', 'A, P, SET, ACT, wins, finding, row, login, load, loadStats, paint, settings, setPaint, relaySec, relayTick, QRD, relayPair, saveNode, WIZ, probeSlots, slotProxyEdit, ipWizardAct, wizGo, wizPaint, wizAssign');
   return { ...h, ...p };
 }
 
@@ -731,26 +731,111 @@ test('修改专属代理：没改就不提交（预填的不含账密，存回�
   assert.equal(calls.filter(b => b.action === 'slot-proxy-save').at(-1).proxy, '');
 });
 
-test('多号 IP 向导：绑定照预览的工具和账号来，先列出要覆盖的；没确认不写；换工具预览作废', async () => {
-  const calls = [], asks = []; let yes = null;
-  const h = proxyPage(async b => { calls.push(b); return b.action === 'clash-script-generate' ? { script: 's', mappings: [{ localUrl: 'http://127.0.0.1:7898', localPort: 7898 }, { localUrl: 'http://127.0.0.1:7899', localPort: 7899 }] } : { results: {}, duplicates: [] }; },
-    { ask: async (...a) => { asks.push(a); return yes; } });
-  const el = {}; const d = { querySelector: s => (el[s] ||= { value: '', hidden: false, innerHTML: '' }), close() {} };
-  d.querySelector('#lp-ipwiz-tool').value = 'claude'; d.querySelector('#lp-ipwiz-port').value = '7898';
-  await h.ipWizardGen(d);
-  assert.equal(el['[data-wiz="bind"]'].hidden, false);
-  d.querySelector('#lp-ipwiz-tool').value = 'codex'; // 换了但没重新生成：仍照预览的 claude
-  await h.ipWizardBind(d);
-  assert.match(asks[0][0], /绑到 claude/);
-  assert.match(asks[0][1].text, /2：203\.0\.113\.9:8000 → 127\.0\.0\.1:7899（覆盖原来的绑定）/);
-  assert.match(asks[0][1].text, /默认出口改成 127\.0\.0\.1:7898/);
-  assert.equal(calls.some(b => b.action === 'slot-proxy-save-batch'), false);
-  yes = {}; await h.ipWizardBind(d);
-  const saved = calls.find(b => b.action === 'slot-proxy-save-batch');
-  assert.equal(saved.executor, 'claude');
-  assert.deepEqual(JSON.parse(JSON.stringify(saved.slotProxies)), { default: 'http://127.0.0.1:7898', 2: 'http://127.0.0.1:7899' });
-  h.ipWizardReset(d);
-  assert.equal(h.WIZ.mappings.length, 0); assert.equal(el['[data-wiz="bind"]'].hidden, true);
+// 向导弹层的替身：只记画出来的内容和输入框的值
+function wizard(nodeApi, extra = {}) {
+  const h = proxyPage(nodeApi, extra), els = {};
+  const d = { innerHTML: '', open: true, close() { this.closed = true; }, querySelector: s => s === '#lp-ipwiz-in' ? /id="lp-ipwiz-in"/.test(d.innerHTML) ? (els[s] ||= { value: '' }) : null : (els[s] ||= { value: '', focus() {} }) };
+  const find = h.ctx.document.getElementById.bind(h.ctx.document);
+  h.ctx.document.getElementById = id => id === 'lp-ipwiz' ? d : find(id);
+  h.A.checks ||= {}; h.A.nodeCfg.executors.claude.whitelistProxyLabel = '127.0.0.1:7904';
+  return { ...h, d, els };
+}
+
+test('多号独立 IP 向导：先选路线，执行机排在前面并接到现有流程；没开执行机功能就说明', async () => {
+  const went = [];
+  const h = wizard(async () => ({}));
+  h.ctx.window.lpVps = { available: () => true, add: () => went.push('add'), exits: n => went.push(n) };
+  h.WIZ.hosts = [{ name: 'la' }, { name: '装一半', pending: true }]; h.wizGo('choose');
+  assert.ok(h.d.innerHTML.indexOf('海外执行机') < h.d.innerHTML.indexOf('本机专用前置'));
+  assert.match(h.d.innerHTML, /给 la 配账号出口/); assert.doesNotMatch(h.d.innerHTML, /装一半/);
+  assert.match(h.d.innerHTML, /明文传的，会经过你的机场节点/);
+  await h.ipWizardAct('host', { dataset: { name: 'la' } }); await h.ipWizardAct('host-add');
+  assert.deepEqual(went, ['la', 'add']); assert.equal(h.d.closed, true);
+  h.ctx.window.lpVps = undefined; h.wizPaint();
+  assert.match(h.d.innerHTML, /没开执行机功能/); assert.doesNotMatch(h.d.innerHTML, /data-wiz="host/);
+});
+
+test('本机路线第 1 步：写之前说清改什么；确认后只带看过的那份指纹去写；起来了自动进下一步', async () => {
+  const calls = []; let st = { port: 0, nextPort: 17897, users: [], group: '回环AI前置', script: { found: true, file: 'C:/x/Script.js', hash: 'h1', installed: false, custom: true }, check: { up: false } };
+  const h = wizard(async b => { calls.push(b); if (b.action === 'exit-install') { st = { ...st, port: 17897, script: { ...st.script, hash: 'h2', installed: true, current: true }, check: { up: false } }; return { backup: 'C:/x/Script.js.bak-1', port: 17897 }; } return st; });
+  h.ctx.setTimeout = () => 0;
+  await h.ipWizardAct('local');
+  assert.match(h.d.innerHTML, /备份不成就不写/); assert.match(h.d.innerHTML, /127\.0\.0\.1:17897/); assert.match(h.d.innerHTML, /你自己写的脚本原样保留/);
+  assert.equal(calls.some(c => c.action === 'exit-install'), false, '没点就不写');
+  await h.ipWizardAct('install');
+  const sent = calls.find(c => c.action === 'exit-install'); assert.equal(sent.hash, 'h1'); assert.equal(sent.port, 17897);
+  assert.match(h.d.innerHTML, /重新激活订阅/); assert.match(h.d.innerHTML, /Script\.js\.bak-1/); assert.equal(h.WIZ.view, 'front');
+  st = { ...st, check: { up: true, ok: false, error: '换个节点' } }; await h.ipWizardAct('check');
+  assert.equal(h.WIZ.view, 'front'); assert.match(h.d.innerHTML, /换个节点/);
+  st = { ...st, check: { up: true, ok: true } }; await h.ipWizardAct('check');
+  assert.equal(h.WIZ.view, 'bind');
+  st = { ...st, users: ['claude / a'] }; await h.ipWizardAct('front');
+  assert.equal(h.WIZ.view, 'front'); assert.match(h.d.innerHTML, /前置正常.*1 个号在用/); assert.match(h.d.innerHTML, /去绑定代理/);
+  await h.ipWizardAct('more'); assert.equal(h.WIZ.view, 'bind');
+});
+
+test('移除前置：先问一次；还有号在用就写明原因；移除后提醒重新激活订阅', async () => {
+  const calls = []; let yes = false, busy = true;
+  const st = { port: 17897, nextPort: 17897, users: ['claude / a'], script: { found: true, file: 'C:/x/Script.js', hash: 'h2', installed: true, current: true }, check: { up: true, ok: true } };
+  const h = wizard(async b => { calls.push(b); if (b.action !== 'exit-remove') return st; if (busy) throw Error('还有 1 个号经前置走（claude / a）'); return { backup: 'C:/x/Script.js.bak-2' }; }, { ask: async () => yes });
+  h.ctx.setTimeout = () => 0;
+  const removes = () => calls.filter(c => c.action === 'exit-remove');
+  await h.ipWizardAct('local'); await h.ipWizardAct('front');
+  await h.ipWizardAct('remove'); assert.equal(removes().length, 0, '没确认就不动');
+  yes = true; await h.ipWizardAct('remove');
+  assert.equal(removes()[0].hash, 'h2'); assert.equal(h.WIZ.view, 'front'); assert.match(h.d.innerHTML, /还有 1 个号经前置走/);
+  busy = false; await h.ipWizardAct('remove');
+  assert.equal(h.WIZ.view, 'choose'); assert.match(h.d.innerHTML, /重新激活一次订阅/); assert.match(h.d.innerHTML, /Script\.js\.bak-2/);
+});
+
+test('没找到 Clash Verge：能填路径，也能改用手动复制', async () => {
+  const calls = [];
+  const h = wizard(async b => { calls.push(b); return b.action === 'exit-install' ? { text: '// 前置那一段', port: 17897 } : { port: 0, nextPort: 17897, script: { found: false, error: '' }, check: {} }; });
+  h.ctx.setTimeout = () => 0;
+  await h.ipWizardAct('local'); assert.match(h.d.innerHTML, /没找到 Clash Verge/);
+  h.els['#lp-ipwiz-file'] = { value: '"D:/v/profiles/Script.js"' }; await h.ipWizardAct('find');
+  assert.equal(calls.at(-1).file, 'D:/v/profiles/Script.js');
+  await h.ipWizardAct('manual'); assert.equal(calls.find(c => c.action === 'exit-install').manual, true);
+  assert.match(h.d.innerHTML, /前置那一段/);
+});
+
+test('本机路线第 2、3 步：默认只分给没绑的号，换掉旧绑定要确认；绑好就核验，全过才给登录；账密不进页面', async () => {
+  const calls = [], asks = []; let yes = null, warn = '打不开登录网站';
+  const h = wizard(async b => { calls.push(b);
+    if (b.action === 'exit-plan') return { lines: [{ line: 1, label: '1.1.1.1:80', type: 'http', secure: false }, { line: 2, label: '2.2.2.2:443', type: 'https', secure: true }] };
+    if (b.action === 'exit-bind') return { bound: [...b.slots].filter(Boolean), config: h.A.nodeCfg };
+    if (b.action === 'slot-proxy-probe') return { results: { 2: { ok: true, ip: '1.1.1.1' }, 5: { ok: true, ip: '2.2.2.2', loginWarn: warn }, new: { ok: true, ip: '3.3.3.3' } }, duplicates: [] };
+    return {}; }, { ask: async (...a) => { asks.push(a); return yes; }, vps: async (u, o) => { calls.push({ 建号: o?.body?.name }); return {}; } });
+  h.A.lists.claude.accounts = [{ slot: 'default', loggedIn: true }, { slot: '2', loggedIn: false }, { slot: 'wl', loggedIn: true }, { slot: 'free', loggedIn: false }];
+  h.A.nodeCfg.executors.claude.slotProxiesLabels.wl = '127.0.0.1:7904';
+  assert.equal([...h.wizAssign('claude', 3)].join(), 'free,3,4', '已绑的不默认换掉，不够的建议新建');
+  h.wizGo('bind'); h.d.querySelector('#lp-ipwiz-in').value = 'http://u:SECRET@1.1.1.1:80';
+  await h.ipWizardAct('plan');
+  assert.match(h.d.innerHTML, /其中 1 条不是 https:\/\//); assert.doesNotMatch(h.d.innerHTML, /SECRET/); assert.doesNotMatch(h.d.innerHTML, /value="wl"/, '专线的号不给选');
+  assert.equal(h.els['#lp-ipwiz-in'].value, 'http://u:SECRET@1.1.1.1:80', '重画后输入还在');
+  h.WIZ.slots = ['2', '5'];
+  await h.ipWizardAct('bind'); assert.match(asks[0][1].text, /2：现在是 203\.0\.113\.9:8000/);
+  assert.equal(calls.some(c => c.action === 'exit-bind'), false, '没确认不写');
+  yes = {}; await h.ipWizardAct('bind');
+  assert.equal([...calls.find(c => c.action === 'exit-bind').slots].join(), '2,5');
+  assert.deepEqual(calls.filter(c => c.建号).map(c => c.建号), ['5'], '新号才建');
+  assert.equal(h.WIZ.view, 'result'); assert.equal(h.WIZ.text, '', '绑好就清掉粘贴的账密');
+  assert.match(h.d.innerHTML, /data-wiz="login" data-slot="2"/); assert.doesNotMatch(h.d.innerHTML, /data-slot="5"/, '没过的不给登录');
+  assert.match(h.d.innerHTML, /打不开登录网站/);
+  warn = ''; await h.ipWizardAct('probe'); assert.match(h.d.innerHTML, /data-slot="5"/); assert.match(h.d.innerHTML, /全部通过/);
+});
+
+test('单个号绑代理：装了前置就能选走不走；只切走法不用重填账密', async () => {
+  const calls = []; let answer, opts;
+  const h = proxyPage(async b => { calls.push(b); return { results: {}, duplicates: [] }; }, { ask: async (_t, o) => { opts = o; return answer; } });
+  h.A.nodeCfg.frontPort = 17897;
+  answer = { proxy: 'http://203.0.113.9:8000', front: true }; await h.slotProxyEdit('claude', '2');
+  assert.equal(opts.fields[1].value, false, '现在是直连');
+  assert.equal(JSON.stringify(calls[0]), JSON.stringify({ action: 'slot-proxy-save', executor: 'claude', slot: '2', proxy: '', keep: true, direct: false }));
+  calls.length = 0; answer = { proxy: 'http://u:p@8.8.8.8:1', front: false }; await h.slotProxyEdit('claude', '2');
+  assert.equal(calls[0].direct, true); assert.equal(calls[0].proxy, 'http://u:p@8.8.8.8:1');
+  calls.length = 0; answer = { proxy: 'http://127.0.0.1:7898', front: false }; await h.slotProxyEdit('claude', 'default');
+  assert.equal(calls.some(c => c.action === 'slot-proxy-save'), false, '本机端口没有走不走前置之分');
 });
 
 test('带「用户:密码@」的网址算密钥：不进草稿，旧版存下的也清掉', () => {

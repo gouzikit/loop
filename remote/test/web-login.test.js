@@ -147,7 +147,7 @@ test('登录网站检查：隧道不通、握手断开都算打不开，偶发�
   const far = 'http://u:SECRET@203.0.113.9:1', near = 'http://127.0.0.1:7898';
   const timeout = async () => { throw Error('代理 CONNECT 超时'); };
   const a = await loginBlocked(far, 'claude', { dial: timeout });
-  assert.match(a, /claude\.com、claude\.ai.*前置中转/); assert.doesNotMatch(a, /SECRET|203\.0/);
+  assert.match(a, /claude\.com、claude\.ai.*多号独立 IP.*执行机（推荐）/); assert.doesNotMatch(a, /SECRET|203\.0/);
   assert.match(await loginBlocked(near, 'codex', { dial: raw }), /auth\.openai\.com.*检查这个端口/);
   const real = tls.connect;
   let n = 0;

@@ -235,14 +235,17 @@ export function resolveCanonical(targetPath, cwd, homeDir = os.homedir()) {
     try {
       const real = fs.realpathSync(cur);
       return tail.length ? path.join(real, ...tail.reverse()) : real;
-    } catch {
+    } catch (err) {
+      if (err.code !== 'ENOENT') throw err;
+      // A dangling link is an existing entry, never a safe missing leaf.
+      if (fs.lstatSync(cur, { throwIfNoEntry: false })?.isSymbolicLink()) throw err;
       const parent = path.dirname(cur);
-      if (parent === cur) return abs;
+      if (parent === cur) throw err;
       tail.push(path.basename(cur));
       cur = parent;
     }
   }
-  return abs;
+  throw Error('Too many unresolved path components');
 }
 
 export function isInsideDir(targetPath, rootDir) {
@@ -270,8 +273,8 @@ function isOtherAccountDir(canonicalPath, activeConfigDir, homeDir) {
   const homeNorm = toPosixNorm(resolveCanonical(homeDir, homeDir, homeDir));
   const activeNorm = toPosixNorm(activeConfigDir);
 
-  // Block any ~/.codex*
-  if (norm === `${homeNorm}/.codex` || norm.startsWith(`${homeNorm}/.codex/`)) return true;
+  // Account-private roots stay private even under a wider read-only allowlist.
+  if (norm.startsWith(homeNorm + '/') && /^(?:\.codex(?:-[^/]*)?|\.agy-homes)(?:\/|$)/i.test(norm.slice(homeNorm.length + 1))) return true;
 
   // Check ~/.claude* under homeDir
   if (norm.startsWith(`${homeNorm}/.claude`)) {
@@ -479,8 +482,8 @@ function inspectShellCommand(command, ctx, homeDir) {
     }
   }
 
-  // Block references to other .claude-N or .codex dirs in shell command
-  const slotDirMatches = normCmd.match(/\.claude(?:-[a-zA-Z0-9_-]+)?|\.codex\b/gi) || [];
+  // Enforce account boundaries even when the shell expands the home directory.
+  const slotDirMatches = normCmd.match(/\.claude(?:-[a-zA-Z0-9_-]+)?|\.codex(?:-[a-zA-Z0-9_-]+)?\b|\.agy-homes\b/gi) || [];
   const activeBase = path.basename(ctx.configDir).toLowerCase();
   for (const m of slotDirMatches) {
     const ml = m.toLowerCase();
@@ -673,7 +676,12 @@ function patternError(toolName, input, ctx, homeDir) {
  * Evaluate a Claude Code PreToolUse hook event against the workspace sandbox policy.
  * Returns { allow: boolean, reason?: string }.
  */
-export function evaluateToolCall(event, policy, { env = process.env, homeDir = os.homedir() } = {}) {
+export function evaluateToolCall(event, policy, options) {
+  try { return checkToolCall(event, policy, options); }
+  catch { return { allow: false, reason: 'Cannot verify workspace paths or access policy (Fail-Closed)' }; }
+}
+
+function checkToolCall(event, policy, { env = process.env, homeDir = os.homedir() } = {}) {
   if (!event || typeof event !== 'object') {
     return { allow: false, reason: 'Invalid PreToolUse event payload (Fail-Closed)' };
   }

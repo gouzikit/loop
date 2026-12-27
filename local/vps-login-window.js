@@ -30,7 +30,10 @@ function loginWindow({ dir, openBridge, launch = slotProxy.launchIsolatedBrowser
   function hangUp(line) {
     const p = line.proc;
     line.proc = null;
-    if (p) { try { p.stdin.end(); p.kill(); } catch { /* 已退出 */ } }
+    if (p) {
+      try { p.stdin.end(); } catch { /* 已断开 */ }
+      try { p.kill(); } catch { /* 已退出 */ }
+    }
   }
   function connect(line) {
     return new Promise((resolve, reject) => {
@@ -68,18 +71,36 @@ function loginWindow({ dir, openBridge, launch = slotProxy.launchIsolatedBrowser
     lines.delete(key); hangUp(line);
     if (!lines.size) { clearInterval(timer); timer = null; }
   }
+  async function verify(key, line) {
+    const proc = line.proc;
+    const proxyUrl = 'http://bridge:' + line.authToken + '@127.0.0.1:' + line.port;
+    try {
+      const seen = await probe(proxyUrl, { timeoutMs: 15000 });
+      if (!proc || proc !== line.proc || lines.get(key) !== line) throw Error('核对出口时连接已断开');
+      if (!seen.ok || !seen.ip) throw Error('经执行机查不到出口：' + redactText(seen.error).slice(0, 200));
+      if (seen.ip !== line.ip) {
+        drop(key);
+        throw Error('窗口和执行机的出口对不上，已停止登录');
+      }
+      line.verified = proc;
+      return { proxyUrl, seen };
+    } catch (e) { hangUp(line); throw e; }
+  }
   function tick() {
     for (const [key, line] of lines) {
       if (line.job) continue;
       if (!isOpen(line.profile)) { if (now() - line.at > GRACE_MS) drop(key); continue; }
       if (line.proc) continue;
-      line.job = connect(line).catch((e) => log('vps-login-window', line.name, e.message)).finally(() => { line.job = null; });
+      line.job = connect(line).then(() => verify(key, line)).catch((e) => {
+        hangUp(line);
+        log('vps-login-window', line.name, redactText(e.message));
+      }).finally(() => { line.job = null; });
     }
   }
 
   // ip：执行机刚核对过的出口。同一个出口沿用原来的端口，还开着的窗口接着能用；出口换了就换端口，旧窗口会被要求先关掉
   // page：官方程序给的授权网址（local/login-relay.js）；不给就开这家的登录首页，由人把终端里的网址贴进来
-  async function open(name, tool, slot, ip, page = '') {
+  async function open(name, tool, slot, ip, page = '', signal) {
     const url = page || slotProxy.DEVICE_LOGIN_URLS[tool] || slotProxy.DEFAULT_LOGIN_URLS[tool];
     if (!url) return null; // 这个程序没有登录网页
     if (!ip) throw Error('执行机没报出口 IP，没法核对');
@@ -92,12 +113,14 @@ function loginWindow({ dir, openBridge, launch = slotProxy.launchIsolatedBrowser
       proc: null, profile: '', at: now(), job: null });
     const job = (async () => {
       if (!line.proc) await connect(line);
-      const proxyUrl = 'http://bridge:' + line.authToken + '@127.0.0.1:' + line.port;
-      const seen = await probe(proxyUrl, { timeoutMs: 15000 });
-      if (!seen.ok) throw Error('经执行机查不到出口：' + redactText(seen.error).slice(0, 200));
-      if (seen.ip !== ip) throw Error('窗口和执行机的出口对不上，已停止登录');
+      const { proxyUrl, seen } = await verify(key, line);
       const r = await launch({
-        dataDir: path.join(root, name), tool, slot, proxyUrl, url,
+        dataDir: path.join(root, name), tool, slot, proxyUrl, url, oauth: Boolean(page), signal,
+        // 重连核验期间旧窗口仍指着原端口。只有已核对过的这条 SSH 连接才允许新建隧道。
+        dial: (...args) => {
+          if (!line.proc || line.verified !== line.proc) return Promise.reject(Error('执行机出口尚未核对'));
+          return slotProxy.connectThroughProxy(...args);
+        },
         ...(seen.timezone && { timezone: seen.timezone }),
         ...(seen.country && { country: seen.country }),
       });
@@ -105,7 +128,7 @@ function loginWindow({ dir, openBridge, launch = slotProxy.launchIsolatedBrowser
     })();
     line.job = job.catch(() => {}).finally(() => { line.job = null; });
     try { await job; }
-    catch (e) { if (!line.profile || !isOpen(line.profile)) drop(key); throw e; }
+    catch (e) { if (lines.get(key) === line && (!line.profile || !isOpen(line.profile))) drop(key); throw e; }
     if (!timer) { timer = setInterval(tick, TICK_MS); timer.unref?.(); }
     return { ok: true };
   }
@@ -117,12 +140,16 @@ function loginWindow({ dir, openBridge, launch = slotProxy.launchIsolatedBrowser
   function forget(name) {
     for (const [key, line] of lines) if (line.name === name) drop(key);
     const from = path.join(root, name);
-    if (!fs.existsSync(from)) return;
     try {
+      if (!fs.lstatSync(from, { throwIfNoEntry: false })) return;
       const bin = path.join(root, slotProxy.RETIRED_DIR);
       fs.mkdirSync(bin, { recursive: true, mode: 0o700 });
       fs.renameSync(from, path.join(bin, name + '-' + now()));
-    } catch (e) { log('vps-login-window', '隔离窗口资料没挪走', e.message); }
+    } catch {
+      const warning = '执行机已移除，但隔离浏览器资料归档失败。请关闭旧窗口并检查资料目录，暂勿添加同名执行机';
+      log('vps-login-window', warning);
+      return warning;
+    }
   }
   function stop() { for (const key of [...lines.keys()]) drop(key); }
   return { open, opened, forget, stop, _t: { lines, tick } };

@@ -41,7 +41,7 @@ const JOIN = 'rm -f /home/worker/.vpsc-node/node.token; runuser -u worker -- /op
 const GUARD_INSTALL = '/usr/local/sbin/flow-guard-install && echo VPSC_GUARD_OK';
 // 节点上线后装 Claude、Codex（装机脚本放好的更新器，见 tools/worker/install.sh）。官方包从 npm 下载，不碰账号；没装成的定时器接着装
 const CLI_INSTALL = '/usr/local/sbin/flow-cli-update install && echo VPSC_CLI_OK';
-const WIPE = ['.vpsc-node', '.codex', '.codex-*', '.claude', '.claude-*', '.claude.json', '.gemini', '.config/opencode', '.local/share/opencode']
+const WIPE = ['.vpsc-node', '.codex', '.codex-*', '.claude', '.claude-*', '.claude.json', '.agy-homes', '.gemini', '.config/opencode', '.local/share/opencode']
   .map((p) => '/home/worker/' + p).join(' ');
 // 移除前先看撤掉管理钥匙后人还能不能登上去（只读，不改任何东西）。装机时可能关了密码登录，直接撤会把人锁在外面。
 // 回答 keys：root 或 sudo 用户有别的钥匙；password：去掉装机写的那三行后密码能登；none：都不行。
@@ -117,11 +117,41 @@ done({ip:r.ip||'',country:r.country||'',city:r.city||'',org:r.org||''});});`);
 // 登录用的临时转接（local/vps-login-window.js）：在 worker 自己的 0700 目录里开一个 socket，只有 SSH 上的 root 连得到，转给这个号的专属出口；
 // 代理账密不离开执行机，连接一断（标准输入结束）就退出并删掉 socket
 const LOGIN_BRIDGE = asWorker(`const c=require('/opt/vps-console/local/node-config.js'),x=require('/opt/vps-console/remote/sandbox.js'),p=require('/opt/vps-console/local/slot-proxy.js');
-process.umask(0o077);const say=s=>process.stdout.write(s+'\\n');let buf='',sock='';
-const bye=()=>{try{if(sock)require('fs').unlinkSync(sock);}catch{}process.exit();};for(const s of ['SIGHUP','SIGTERM'])process.on(s,bye);process.stdin.on('end',bye).on('error',bye);
-process.stdin.on('data',d=>{if(sock)return;buf+=d;const i=buf.indexOf('\\n');if(i<0)return;const b=JSON.parse(buf.slice(0,i));buf='';
-if(typeof b.authToken!=='string'||!/^[0-9a-f]{64}$/.test(b.authToken)){say('VPSC_BRIDGE_ERR 缺少有效的会话凭据');return bye();}sock=b.sock;
-const url=c.hasSlotProxy(c.read('/home/worker/.vpsc-node'),b.executor,b.slot);if(!url){say('VPSC_BRIDGE_ERR 这个号没配专属出口');return bye();}
-x.outboundProxy(x.upstreamTarget,t=>p.connectThroughProxy(url,t.host,t.port,15000),{requireAuth:true,authToken:b.authToken,writeAuthFile:false}).listen({path:sock}).then(()=>say('VPSC_BRIDGE_UP'),e=>{say('VPSC_BRIDGE_ERR 转接没开起来：'+(e.code||'未知错误'));bye();});});`);
+const fs=require('fs'),dir='/home/worker/.vpsc-node';
+process.umask(0o077);const say=s=>process.stdout.write(s+'\\n');let buf='',sock='',owned=null;
+function bye(){
+  try {
+    const st=owned && fs.lstatSync(sock);
+    if(st && st.isSocket() && st.dev===owned.dev && st.ino===owned.ino) fs.unlinkSync(sock);
+  } catch {}
+  process.exit();
+}
+for(const s of ['SIGHUP','SIGTERM'])process.on(s,bye);
+process.stdin.on('end',bye).on('error',bye);
+process.stdin.on('data',async d=>{
+  if(sock)return;
+  buf+=d;
+  if(buf.length>8192)return bye();
+  const i=buf.indexOf('\\n');if(i<0)return;
+  try {
+    const b=JSON.parse(buf.slice(0,i));buf='';
+    if(typeof b.authToken!=='string'||!/^[0-9a-f]{64}$/.test(b.authToken)){say('VPSC_BRIDGE_ERR 缺少有效的会话凭据');return bye();}
+    const root=fs.lstatSync(dir);
+    if(typeof b.sock!=='string'||!b.sock.startsWith(dir+'/')||!/^login-[a-f0-9]{16}[.]sock$/.test(b.sock.slice(dir.length+1))||
+       !root.isDirectory()||fs.realpathSync(dir)!==dir||root.uid!==require('os').userInfo().uid||(root.mode&0o077)||fs.existsSync(b.sock)){
+      say('VPSC_BRIDGE_ERR 临时转接路径不安全');return bye();
+    }
+    const url=c.hasSlotProxy(c.read(dir),b.executor,b.slot);
+    if(!url){say('VPSC_BRIDGE_ERR 这个号没配专属出口');return bye();}
+    sock=b.sock;
+    await x.outboundProxy(x.upstreamTarget,t=>p.connectThroughProxy(url,t.host,t.port,15000),
+      {requireAuth:true,authToken:b.authToken,writeAuthFile:false}).listen({path:sock});
+    owned=fs.lstatSync(sock);
+    if(!owned.isSocket()||owned.uid!==root.uid)throw Error();
+    fs.chmodSync(sock, 0o600);
+    if((fs.statSync(sock).mode&0o777)!==0o600)throw Error();
+    say('VPSC_BRIDGE_UP');
+  } catch {say('VPSC_BRIDGE_ERR 转接没开起来');bye();}
+});`);
 
 module.exports = { sshBin, BOOT, UNPACK, ROPE, JOIN, WIPE, doorScript, removeScript, q, EXITS_READ, EXITS_PROBE, EXITS_SAVE, LOGIN_CHECK, LOGIN_BRIDGE, CLI_INSTALL, GUARD_INSTALL };

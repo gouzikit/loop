@@ -8,7 +8,68 @@ const webLogin = require('../remote/web-login.js');
 const { redactText } = require('../remote/security-egress.js');
 
 const MARK = 'VPSC_WEB ', LINE_MAX = 4 * 1024 * 1024, BODY_MAX = 1024 * 1024;
-const okPath = (p) => typeof p === 'string' && p.length <= 16384 && /^\/[\x21-\x7e]*$/.test(p);
+const okPath = (p, back) => typeof p === 'string' && p.length <= 16384 &&
+  /^\/(?!\/)[\x21-\x7e]*$/.test(p) && !/[\\#]/.test(p) && p.split('?', 1)[0] === back.pathname;
+function safeLocation(tool, back, value) {
+  if (typeof value !== 'string' || !/^[\x21-\x7e]{1,4096}$/.test(value) || /[\\#]/.test(value) || value.startsWith('//')) return;
+  try {
+    const url = new URL(value, back);
+    if (value.startsWith('/') && url.origin === back.origin) return value;
+    if (/^https:\/\//i.test(value) && webLogin.officialUrl(tool, url) &&
+        ![...url.searchParams.keys()].some(k => /^(?:code|state|code_challenge|.*token)$/i.test(k))) return url.href;
+  } catch { /* 无效的跳转地址 */ }
+}
+// 只读取官方 CLI 的精确回调。目标来自经过校验的 redirect_uri，不取请求里的主机或端口。
+function readCallback(back, path) {
+  return new Promise(resolve => {
+    const fail = () => resolve({ status: 502 });
+    const req = http.get({ host: '127.0.0.1', port: back.port, path, agent: false,
+      headers: { host: back.host, accept: 'text/html,*/*' }, timeout: 60e3 }, res => {
+      const parts = [];
+      let size = 0;
+      res.on('data', d => {
+        size += d.length;
+        if (size > BODY_MAX) res.destroy(Error('响应过大')); else parts.push(d);
+      });
+      res.on('error', fail);
+      res.on('end', () => resolve({ status: res.statusCode, location: res.headers.location, body: Buffer.concat(parts) }));
+    });
+    req.on('timeout', () => req.destroy(Error('超时'))).on('error', fail);
+  });
+}
+
+// 不回显 CLI 的 HTML、脚本和错误原文，地址栏和当前历史项不保留授权参数。
+function completion(res, status) {
+  res.writeHead(status >= 400 ? status : 200, { 'content-type': 'text/html; charset=utf-8',
+    'content-security-policy': "default-src 'none'; script-src 'unsafe-inline'; base-uri 'none'; frame-ancestors 'none'" });
+  res.end('<!doctype html><meta charset="utf-8"><script>history.replaceState(null,"",location.pathname)</script>' +
+    (status >= 400 ? '登录未完成，请回到回环重试。' : '授权已提交，请回到回环查看登录结果。'));
+}
+
+// Windows 本机登录：浏览器只把明文 HTTP 交给这里。只处理本次回调，绝不提供任意转发。
+function localCallback(tool, value) {
+  const auth = new URL(webLogin.authUrl(tool, value));
+  const back = new URL(auth.searchParams.get('redirect_uri'));
+  const state = auth.searchParams.get('state');
+  let used = false;
+  return async (req, res) => {
+    const path = req.url.slice(back.origin.length);
+    if (used || req.method !== 'GET' || req.headers.host !== back.host || !req.url.startsWith(back.origin + '/') ||
+        !okPath(path, back)) return res.writeHead(403).end();
+    const params = new URL(req.url).searchParams;
+    if ((state !== null && (params.getAll('state').length !== 1 || params.get('state') !== state)) ||
+        (!params.has('code') && !params.has('error'))) return completion(res, 403);
+    used = true;
+    const { status, location } = await readCallback(back, path);
+    if (status >= 300 && status < 400) {
+      const next = safeLocation(tool, back, location);
+      if (!next) return completion(res, 502);
+      if (next.startsWith('https://')) return res.writeHead(303, { location: next }).end();
+    }
+    completion(res, status);
+  };
+}
+
 const clean = (s) => redactText(String(s || '')).replace(/https?:\/\/\S+/g, '[网址]').slice(0, 200);
 
 // 按行拆，只认带记号的；别的（出口提示、官方程序的话）交给 other
@@ -33,17 +94,11 @@ async function serve({ tool, bin, version, cwd, env, attach = () => {}, killTree
   const visits = new Set();
   output.on('error', () => { gone = true; });
   const say = (o) => { if (!gone) output.write(MARK + JSON.stringify(o) + '\n'); };
-  const visit = (m) => new Promise((resolve) => {
-    const answer = (status, headers = {}, body = '') => { say({ id: m.id, status, type: headers['content-type'], location: headers.location, body: body.toString('base64') }); resolve(); };
-    if (!back || !okPath(m.path)) return answer(400);
-    const req = http.get({ host: back.hostname, port: back.port, path: m.path, headers: { host: back.host, accept: 'text/html,*/*' }, timeout: 60e3 }, (res) => {
-      const parts = []; let size = 0;
-      res.on('data', (d) => { size += d.length; if (size > BODY_MAX) res.destroy(Error('太大')); else parts.push(d); });
-      res.on('error', () => answer(502));
-      res.on('end', () => answer(res.statusCode, res.headers, Buffer.concat(parts)));
-    });
-    req.on('timeout', () => req.destroy(Error('超时'))).on('error', () => answer(502));
-  });
+  const visit = async (m) => {
+    if (!back || !okPath(m.path, back)) return say({ id: m.id, status: 403 });
+    const { status, location, body } = await readCallback(back, m.path);
+    say({ id: m.id, status, location: safeLocation(tool, back, location), body: body?.toString('base64') });
+  };
   lines(input, (m) => {
     if (!Number.isSafeInteger(m.id)) return;
     const job = visit(m); visits.add(job); job.then(() => visits.delete(job));
@@ -55,7 +110,7 @@ async function serve({ tool, bin, version, cwd, env, attach = () => {}, killTree
   try {
     await login({ tool, bin, version, cwd, env, killTree, timing: { ...timing, poll: Math.min(timing.poll, 500), closed: 0 },
       attach: (c) => { child = c; attach(c); }, windowOpen: () => !gone,
-      openUrl: async (url) => { back = new URL(new URL(url).searchParams.get('redirect_uri')); say({ url }); } });
+      openUrl: async (url) => { back = new URL(new URL(webLogin.authUrl(tool, url)).searchParams.get('redirect_uri')); say({ url }); } });
     say({ done: true });
   } catch (e) {
     say({ error: clean(e.message), ...(e.unsupported && { unsupported: true }) });
@@ -74,14 +129,20 @@ async function serve({ tool, bin, version, cwd, env, attach = () => {}, killTree
  */
 function relay({ tool, start, openWindow, windowOpen = () => true, onStage = () => {}, timing = webLogin.TIMING }) {
   return new Promise((resolve, reject) => {
-    let over = false, server = null, watch = null, closedAt = 0, seen = false, last = '', seq = 0, got = false;
-    const waiting = new Map();
+    let over = false, watch = null, closedAt = 0, seen = false, last = '', seq = 0, got = false;
+    const waiting = new Map(), servers = new Set(), session = new AbortController();
     const proc = start();
-    const shut = () => { server?.close(); server?.closeAllConnections?.(); };
+    const shut = () => {
+      waiting.clear();
+      for (const listener of servers) { listener.close(); listener.closeAllConnections(); }
+      servers.clear();
+    };
     // told：执行机说有结果了。它会等成功页（或报错页）回完再自己退出，这边跟着它收；别的情况是这边不等了，叫它停
     function finish(error, told = false) {
       if (over) return;
       over = true; clearTimeout(slow); clearTimeout(total); clearInterval(watch);
+      session.abort();
+      if (error) shut();
       if (!told) { try { proc.stdin.end(); } catch { /* 已断 */ } }
       setTimeout(() => { try { proc.kill(); } catch { /* 已退出 */ } }, timing.linger + timing.exit + 5000).unref();
       error ? reject(error) : resolve();
@@ -90,38 +151,58 @@ function relay({ tool, start, openWindow, windowOpen = () => true, onStage = () 
     const total = setTimeout(() => finish(Error('15 分钟没有登录完成，已停止。请再点一次登录')), timing.total + 60e3);
     const send = (o) => { if (proc.stdin.writable) proc.stdin.write(MARK + JSON.stringify(o) + '\n'); };
 
-    function serveBack(back) {
-      const hosts = new Set(['localhost:' + back.port, '127.0.0.1:' + back.port]);
-      server = http.createServer((req, res) => {
+    async function serveBack(back) {
+      const host = back.host;
+      const handle = (req, res) => {
+        res.setHeader('Cache-Control', 'no-store');
+        res.setHeader('Referrer-Policy', 'no-referrer');
+        res.setHeader('Connection', 'close');
         const plain = (status, text) => { res.writeHead(status, { 'content-type': 'text/plain; charset=utf-8', connection: 'close' }); res.end(text); };
         // 只替登录网页跳转这一件事，别的网站借这个口打不进来
-        if (req.method !== 'GET' || !hosts.has(req.headers.host) || !okPath(req.url)) return plain(403, '不接受这个请求');
+        if (over || req.method !== 'GET' || req.headers.host !== host || !okPath(req.url, back)) return plain(403, '不接受这个请求');
         if (waiting.size >= 16) return plain(503, '请求太多');
         const id = ++seq;
         waiting.set(id, (m) => {
           waiting.delete(id);
           const status = Number.isInteger(m.status) && m.status >= 200 && m.status <= 599 ? m.status : 502;
-          if (status === 502) return plain(502, '执行机没有回应。请回到回环看登录结果。');
-          const headers = { 'cache-control': 'no-store', connection: 'close' };
-          if (typeof m.type === 'string' && /^[\x20-\x7e]{1,200}$/.test(m.type)) headers['content-type'] = m.type;
-          if (typeof m.location === 'string' && /^(?:https?:\/\/|\/)[\x21-\x7e]*$/.test(m.location)) headers.location = m.location;
-          res.writeHead(status, headers); res.end(Buffer.from(String(m.body || ''), 'base64'));
+          const location = safeLocation(tool, back, m.location);
+          const raw = m.body ?? '';
+          if (typeof raw !== 'string' || raw.length > 4 * Math.ceil(BODY_MAX / 3) || Buffer.from(raw, 'base64').length > BODY_MAX ||
+              status === 502 || (status >= 300 && status < 400 && !location) || (m.location != null && !location)) {
+            return completion(res, 502);
+          }
+          // 只把浏览器送到本次允许的官方页面；相对跳转在这里收尾，不给执行机其它路径开口子。
+          if (status >= 300 && status < 400 && location.startsWith('https://')) return res.writeHead(303, { location }).end();
+          return completion(res, status);
         });
+        res.once('close', () => waiting.delete(id));
         send({ id, path: req.url });
+      };
+      const listen = (host) => new Promise((yes, no) => {
+        const server = http.createServer(handle);
+        servers.add(server);
+        server.once('error', (e) => {
+          if (host === '::1' && ['EAFNOSUPPORT', 'EADDRNOTAVAIL'].includes(e.code)) { servers.delete(server); return yes(); }
+          const err = Error(e.code === 'EADDRINUSE' ? '这台电脑的 ' + back.port + ' 端口正被占用，先结束其他登录再试'
+            : '这台电脑接不了登录跳转：' + (e.code || '未知错误'));
+          no(err); finish(err);
+        });
+        server.listen({ port: Number(back.port), host, ipv6Only: host === '::1' }, () => {
+          if (over) server.close();
+          yes();
+        });
       });
-      return new Promise((yes, no) => {
-        server.once('error', (e) => no(Error(e.code === 'EADDRINUSE' ? `这台电脑的 ${back.port} 端口正被占用，多半是另一个登录还没结束。先登完或关掉它，再点一次登录` : '这台电脑接不了登录跳转：' + (e.code || '未知错误'))));
-        server.listen(Number(back.port), '127.0.0.1', yes);
-      });
+      await listen('127.0.0.1');
+      if (!over && back.hostname === 'localhost') await listen('::1');
     }
     async function opened(value) {
-      if (got) return;
+      if (got || over) return;
       got = true; clearTimeout(slow);
       // 执行机说的不能全信：照样只认官方域名、只跳回本机
       const url = webLogin.authUrl(tool, value);
       await serveBack(new URL(new URL(url).searchParams.get('redirect_uri')));
       if (over) return shut();
-      await openWindow(url);
+      await openWindow(url, session.signal);
       if (over) return;
       onStage('waiting');
       watch = setInterval(() => {
@@ -148,4 +229,4 @@ function relay({ tool, start, openWindow, windowOpen = () => true, onStage = () 
   });
 }
 
-module.exports = { serve, relay, MARK };
+module.exports = { serve, relay, localCallback, MARK };

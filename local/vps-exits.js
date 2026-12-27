@@ -190,8 +190,8 @@ function exits({ runOn, openLogin, openWindow = async () => null, windowOpen = (
     try {
       await relay({ tool: executor, start: () => openWebLogin(name, executor, slot), windowOpen: () => windowOpen(name, executor, slot),
         onStage: (stage) => { state.stage = stage; },
-        openWindow: async (url) => {
-          try { await openWindow(name, executor, slot, exit.ip, url); }
+        openWindow: async (url, signal) => {
+          try { await openWindow(name, executor, slot, exit.ip, url, ...(signal ? [signal] : [])); }
           catch (e) { if (e.code === 'NO_BROWSER') e.unsupported = true; throw e; }
         } });
       state.ok = true;

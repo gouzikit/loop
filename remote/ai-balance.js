@@ -37,14 +37,15 @@ async function query(adapter, key, request, signal) {
   }
 }
 
-module.exports = function balances({ deepseekKey, providerKey = provider => provider === 'deepseek' ? deepseekKey?.() : '', request = fetch, now = Date.now, signalFor = ms => AbortSignal.timeout(ms) }) {
+module.exports = function balances({ confDir, deepseekKey, providerKey = provider => provider === 'deepseek' ? deepseekKey?.() : '', request = fetch, now = Date.now, signalFor = ms => AbortSignal.timeout(ms) }) {
   const cache = new Map();
   return async (provider, fresh, key) => {
     if (provider === 'zhipuai') return { message: '余额请到官网查看', consoleUrl: 'https://bigmodel.cn/finance/overview' };
     if (!Object.hasOwn(official, provider)) return null;
     key ??= providerKey(provider);
     if (!key) return { error: 'no_key' };
-    const identity = createHash('sha256').update(key).digest('hex'), at = now();
+    const { addr, cfg } = require('./slot-exit.js').requiredBinding(confDir, 'opencode', 'default');
+    const identity = createHash('sha256').update(JSON.stringify([key, addr])).digest('hex'), at = now();
     const last = cache.get(provider);
     if (last) {
       const same = identity === last.identity;
@@ -56,7 +57,15 @@ module.exports = function balances({ deepseekKey, providerKey = provider => prov
       if (same && !fresh && !last.value.error && at - last.value.at < 600000) return { ...last.value, cached: true };
     }
     const entry = { identity, start: at };
-    entry.pending = query(official[provider], key, request, signalFor(10000)).then(value => {
+    // fetch 不保证读取代理环境。绑定时通过临时转接显式 CONNECT，不能降级到 fetch。
+    const send = !addr ? request : async (url, opts) => {
+      const exit = await require('../local/exit-bridge.js').openExit(cfg, 'opencode', 'default');
+      try {
+        if (!exit.url || opts.signal.aborted) throw Error('出口不可用');
+        return await require('../local/slot-proxy.js').proxyJsonResponse(exit.url, url, 10000, opts.headers.authorization);
+      } finally { await exit.close(); }
+    };
+    entry.pending = query(official[provider], key, send, signalFor(10000)).then(value => {
       entry.value = value.error ? value : { ...value, at: now(), cached: false };
       entry.pending = null;
       return entry.value;

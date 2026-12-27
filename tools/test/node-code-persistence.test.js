@@ -41,7 +41,7 @@ test('逐单 Code 在执行前核对窗口签名，伪造的轮次、批准和�
   const { root, dir, project } = projectDirs();
   const { codeAction } = require('../../remote/window-proof.js');
   const sign = require('../../remote/test/fixtures/window.js').testWindow(dir);
-  const cfg = { name: 'win', projects: [{ id: spec.project, path: project }] };
+  const cfg = { name: 'win', executors: { codex: {} }, projects: [{ id: spec.project, path: project }] };
   const signed = (kind, value, at) => ({ ...value, windowProof: sign(codeAction(kind, cfg.name, value), at).windowProof });
   const results = [];
   let mode = 'window';
@@ -111,7 +111,7 @@ test('无人值守 Code 的探测和正式进程都经 bwrap，临时家目录�
   fs.mkdirSync(path.join(root, '.claude'));
   const secret = 'fake-credential-for-test-only';
   fs.writeFileSync(path.join(root, '.claude', '.credentials.json'), JSON.stringify({ accessToken: secret }));
-  const cfg = { name: 'linux', isolation: 'bwrap', resourceLimits: { cpuSeconds: 600 },
+  const cfg = { name: 'linux', executors: { codex: {} }, isolation: 'bwrap', resourceLimits: { cpuSeconds: 600 },
     projects: [{ id: spec.project, path: project }, { id: 'ref', path: ref }] };
   // 在 Windows 上也检查 Linux 命令构造。只替换系统边界，不要求测试机安装 bwrap 或有监听权限。
   for (const name of ['getuid', 'getgid']) if (!process[name]) {
@@ -331,7 +331,7 @@ test('执行机遇到 Git 拒绝的仓库照常执行，控制面两轮只显示
     assert.equal(status, 200, sent.error);
     id = sent.id;
     const [turn] = cs.nodeBridge.dispatch(node.name).codeTurns;
-    runner.startTurn(turn, node);
+    runner.startTurn(turn, { ...node, executors: { codex: {} } });
     await Promise.all(runner.tasks());
     assert.equal(results.at(-1)?.status, 'completed', results.at(-1)?.errText);
     assert.deepEqual(results.at(-1).snap, { isGit: false });

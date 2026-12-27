@@ -1572,7 +1572,7 @@ async function pairedWindow(t, { app = true } = {}) {
   const home = s.dir, dir = path.join(home, 'control'), root = path.join(home, 'media');
   fs.mkdirSync(dir); fs.mkdirSync(root);
   const projects = [{ id: 'mine', label: '视频', path: root, trusted: true }, { id: 'other', label: '其他', path: path.join(home, 'other') }];
-  require('../platform/index.js').privateWrite(path.join(dir, 'node.json'), JSON.stringify({ projects }));
+  require('../platform/index.js').privateWrite(path.join(dir, 'node.json'), JSON.stringify({ projects, executors: { codex: {} } }));
   const options = { HOME: home, CONF_DIR: dir, localControl: true, edition: 'loop' };
   // local-pc 是逐单批准的节点：电脑上的 Code 请求要带窗口签名，同本机窗口转发时一样。
   const { codeWindow, windowSigner } = require('../../local/window-sign.js');
@@ -1596,7 +1596,7 @@ test('手机 Code 列表和新建都取本机登记与在线节点允许的交�
   const { root, dir, phone, flow } = await pairedWindow(t);
   const project = { id: 'mine', label: '视频', path: root, trusted: true };
   const register = executors => require('../platform/index.js').privateWrite(path.join(dir, 'node.json'),
-    JSON.stringify({ projects: [{ ...project, executors }] }));
+    JSON.stringify({ projects: [{ ...project, executors }], executors: { codex: {} } }));
   register(['codex', 'agy']);
   await flow.nodes.handle('local-pc', '/node/hello', { v: 1, node: 'local-pc', requiresApproval: true,
     concurrency: 2, platform: process.platform, version: 'test', executors: [{ id: 'codex' }], codeSession: true,

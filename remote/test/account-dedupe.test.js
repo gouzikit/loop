@@ -352,3 +352,23 @@ test('登录后清理：工作流单在用时一个都不动；主目录型的�
   await assert.rejects(svc.reap({ tool: 'codex', slot: '../x' }), { status: 400 });
   await assert.rejects(svc.reap({ tool: 'codex', slot: 'nope' }), { status: 409 });
 });
+
+test('只有 direct 标记也要解绑，失败时账号和浏览器资料一并还原', async t => {
+  const nc = require('../../local/node-config.js');
+  const { HOME, CONF_DIR, put, remove } = setup(t);
+  put('.codex/auth.json', codex('one'));
+  put('.codex-b/auth.json', codex('two'));
+  const cfg = nc.defaults(CONF_DIR);
+  cfg.executors.codex.slotModes = { b: 'direct', c: 'direct' };
+  nc.save(CONF_DIR, { ...cfg, name: 'local-pc' });
+  const profile = path.join(CONF_DIR, 'browser-profiles', 'codex-b');
+  fs.mkdirSync(profile, { recursive: true });
+  const broken = t.mock.method(nc, 'update', () => { throw Error('fixture'); });
+  const [status, result] = await remove('codex:b');
+  assert.equal(status, 409);
+  assert.match(result.error, /解绑失败/);
+  assert.ok(fs.existsSync(path.join(HOME, '.codex-b/auth.json')) && fs.existsSync(profile));
+  broken.mock.restore();
+  assert.deepEqual(await remove('codex:b'), [200, { ok: true, slot: 'b' }]);
+  assert.deepEqual(nc.read(CONF_DIR).executors.codex.slotModes, { c: 'direct' });
+});

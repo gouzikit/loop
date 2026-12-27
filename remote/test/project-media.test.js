@@ -20,7 +20,7 @@ async function setup(t) {
   t.after(() => fs.rmSync(temp, { recursive: true, force: true, maxRetries: 3 }));
   const root = path.join(temp, '素材'), other = root + '-old', state = path.join(temp, 'state');
   for (const d of [root, other, state]) fs.mkdirSync(d);
-  const register = projects => platform.privateWrite(path.join(state, 'node.json'), JSON.stringify({ projects }));
+  const register = projects => platform.privateWrite(path.join(state, 'node.json'), JSON.stringify({ projects, executors: { codex: {} } }));
   register([{ id: 'movie', path: root }]);
   const file = require.resolve('../../local/server.js'), real = require('node:module').createRequire(file);
   let server, ready;

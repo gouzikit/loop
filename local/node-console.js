@@ -8,6 +8,7 @@ const proto = require('../remote/node-proto.js');
 const { readJson, writeJson } = require('../remote/jsonfile.js');
 const settings = require('./node-config.js');
 const slotProxy = require('./slot-proxy.js');
+const proxyFront = require('./proxy-front.js');
 const { probe, executorEnv } = require('./node-executor.js');
 const { pidOf, holder } = require('./node-agent.js');
 const { PS_EXE } = require('./win-ps.js');
@@ -397,7 +398,7 @@ function controller(dir, getPort, signedPost, direct, { schedule = platform.wind
             effectiveCfg = settings.update(dir, current => {
               const ex = current.executors[b.executor] || { bin: '' };
               const nextEx = { ...ex, slotProxies: plan.nextSlotProxies };
-              if (plan.nextSlotProxies.default) nextEx.proxy = plan.nextSlotProxies.default;
+              if (plan.nextSlotProxies.default) nextEx.proxy = proxyFront.bare(plan.nextSlotProxies.default); // 默认出口不带前置
               return { executors: { ...current.executors, [b.executor]: nextEx } };
             }, direct?.loop);
             ensure();
@@ -425,7 +426,8 @@ function controller(dir, getPort, signedPost, direct, { schedule = platform.wind
         }
         const r = await slotProxy.probeExitIp(addr, { dataDir: dir });
         const loginWarn = r.ok ? await slotProxy.loginBlocked(addr, b.executor) : '';
-        results[slot] = { ...r, explicit: Boolean(explicit), ...(loginWarn && { loginWarn }) };
+        const via = explicit ? proxyFront.frontOf(explicit) : 0;
+        results[slot] = { ...r, explicit: Boolean(explicit), ...(loginWarn && { loginWarn }), ...(via && { via }) };
       }));
       const duplicates = slotProxy.detectExitIpConflicts(results);
       const { egressStatus, appendSecurityAudit, securityAuditStats } = require('../remote/security-egress.js');
@@ -441,6 +443,16 @@ function controller(dir, getPort, signedPost, direct, { schedule = platform.wind
         catch { /* 不把审计写入错误当作探测证据 */ }
       }
       return { executor: b.executor, results, duplicates, audit: securityAuditStats(dir), ...(tierSync && { tierSync }), checkedAt: Date.now() };
+    }
+    // 「多号独立 IP」向导的本机这条路，都在 exit-wizard.js
+    if (/^exit-(?:status|plan|install|remove|bind)$/.test(b.action)) {
+      if (!direct?.loop) throw Error('这个向导只在本机版可用');
+      const wizard = require('./exit-wizard.js').wizard({ dir, loop: direct.loop, ...(direct.clashScript && { file: direct.clashScript }) });
+      const op = b.action.slice(5), r = await wizard[op](b);
+      if (op === 'status' || op === 'plan') return r;
+      const hardened = op === 'bind' ? hardenSlots(b.executor, r.bound) : {};
+      ensure();
+      return { ...r, ...hardened, config: settings.publicConfig(settings.read(dir)) };
     }
     if (b.action === 'slot-browser-login') {
       if (!settings.ids.includes(b.executor)) throw Error('执行者无效');
@@ -475,6 +487,9 @@ function controller(dir, getPort, signedPost, direct, { schedule = platform.wind
       } else if (['enable','save'].includes(b.action)) {
         const next = settings.update(dir, current => {
           const executors = Object.fromEntries(settings.ids.map(id => [id, { ...current.executors[id], ...b.config.executors?.[id] }]));
+          for (const id of settings.ids) for (const [slot, url] of Object.entries(b.config.executors?.[id]?.slotProxies || {})) {
+            if (url && url !== settings.hasSlotProxy(current, id, slot) && !settings.validProxyUrl(url)) throw Error('按账号代理地址无效');
+          }
           if (fs.existsSync(secret) && b.config.name !== undefined && b.config.name !== current.name) throw Error('更名之前请先停用节点');
           // 「允许开跑不再问」只走 trust（本机窗口点允许 / 设置里撤销）；保存设置时按 编号 + 文件夹 原样留着，换了文件夹就不再算
           const projects = Array.isArray(b.config.projects) ? b.config.projects.map(p => {
@@ -482,7 +497,8 @@ function controller(dir, getPort, signedPost, direct, { schedule = platform.wind
             const { trusted, ...rest } = p || {};
             return old?.trusted ? { ...rest, trusted: true } : rest;
           }) : b.config.projects;
-          return { ...b.config, ...(projects && { projects }), executors, enabled: current.enabled };
+          return { ...b.config, ...(projects && { projects }), executors, enabled: current.enabled,
+            ...(b.config.frontPort !== undefined && { frontPort: current.frontPort }) }; // 前置端口只由向导改
         }, direct?.loop);
         if (b.action === 'enable') {
           if (!fs.existsSync(secret)) {
@@ -526,7 +542,13 @@ function controller(dir, getPort, signedPost, direct, { schedule = platform.wind
         const slot = String(b.slot || 'default');
         if (!proto.safeSlot(slot)) throw Error('账号名无效');
         const pasted = typeof b.proxy === 'string' ? b.proxy.trim() : '';
-        const proxy = pasted ? await slotProxy.resolvePastedProxy(pasted) : '';
+        // 装了 AI 专用前置就默认经它连；用户选了直连、或者填的是本机端口，就不经
+        const via = b.direct !== true && cfg.frontPort || 0;
+        // keep：地址不动，只改走不走前置（页面拿不到账密，没法原样填回来）
+        let proxy = b.keep === true ? proxyFront.bare(settings.hasSlotProxy(cfg, b.executor, slot)) : pasted ? await slotProxy.resolvePastedProxy(pasted, { via }) : '';
+        if (b.keep === true && !proxy) throw Error('这个号没绑专属代理');
+        if (proxy && !settings.validProxyUrl(proxy)) throw Error('代理地址格式无效'); // 自己带中转设置的不收
+        if (proxy && via && !proxyFront.isLocal(new URL(proxy).hostname)) proxy = proxyFront.withFront(proxy, via);
         settings.update(dir, current => {
           const curEx = current.executors[b.executor] || { bin: '' };
           const nextSlots = { ...(curEx.slotProxies || {}) };
@@ -586,6 +608,7 @@ function controller(dir, getPort, signedPost, direct, { schedule = platform.wind
           ? b.whitelistProxy.trim()
           : (curEx.whitelistProxy || '');
         if (!whitelistProxy || !settings.validProxyUrl(whitelistProxy)) throw Error('请先配置有效的白名单代理地址（如 http://127.0.0.1:7904）');
+        if (Array.isArray(b.ispPool) && b.ispPool.some(u => !settings.validProxyUrl(u))) throw Error('备选代理地址格式无效');
         const slots = Array.isArray(b.slots) ? b.slots.map(s => String(s || 'default')) : [];
         const plan = slotProxy.planTierWhitelistAllocation({
           executor: b.executor,
@@ -602,7 +625,7 @@ function controller(dir, getPort, signedPost, direct, { schedule = platform.wind
           settings.update(dir, current => {
             const ex = current.executors[b.executor] || { bin: '' };
             const nextEx = { ...ex, whitelistProxy, slotProxies: plan.nextSlotProxies };
-            if (plan.nextSlotProxies.default) nextEx.proxy = plan.nextSlotProxies.default;
+            if (plan.nextSlotProxies.default) nextEx.proxy = proxyFront.bare(plan.nextSlotProxies.default); // 默认出口不带前置
             return { executors: { ...current.executors, [b.executor]: nextEx } };
           }, direct?.loop);
           Object.assign(hardened, hardenSlots(b.executor, Object.keys(plan.nextSlotProxies)));

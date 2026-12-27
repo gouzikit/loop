@@ -1106,7 +1106,11 @@ function agent({ announce, dir, token, publicKey, post = transport(token), inspe
         freeHealthChecking = true;
         // 十几个模型每个最多两分钟，放在后台跑，领单和心跳照常；最多等一秒，快的这一轮就能报上去
         const checking = (async () => { try {
-          const probeFn = freeProbe || ((id, tok) => probeFreeModel(ocBin, dir, id, tok, { standalone: hostPlatform === 'win32', home: owner }));
+          const probeFn = freeProbe || ((id, tok) => {
+            readConfig(); // 一轮可持续数分钟，逐次确认出口和可执行程序仍然有效。
+            if (closing || !cfg.enabled || cfg.executors?.opencode?.bin !== ocBin) throw Error('节点设置已变更，停止探测');
+            return probeFreeModel(ocBin, dir, id, tok, { config: cfg, standalone: hostPlatform === 'win32', home: owner });
+          });
           const out = await freeHealthMod.runFreeHealth({ list: ocFree, probe: probeFn, now, last });
           if (out && out.results.length) {
             const report = { at: out.at, results: out.results };

@@ -403,3 +403,54 @@ test('官方登录并发防重：预检或开隔离窗期间第二次点击立�
   await new Promise((r) => setImmediate(r));
   assert.equal(consoleStarts, 1);
 });
+
+test('缺失配置和异常结构严格区分，非法出口在所有入口抛出 503', async t => {
+  const h = setup(t);
+  const bad = e => e.status === 503;
+  for (const cfg of [{}, { executors: [] }, { executors: { claude: null } },
+    ...[true, [], null, 'wrong', { default: false }, { default: '' }].map(slotProxies => ({ executors: { claude: { slotProxies } } }))]) {
+    fs.writeFileSync(path.join(h.conf, 'node.json'), JSON.stringify(cfg));
+    assert.throws(() => nc.read(h.conf), /拒绝覆盖/);
+    assert.throws(() => nc.boxUpstream(cfg, 'claude', 'default'), bad);
+    assert.throws(() => slotExit.childEnv({}, h.conf, 'claude', 'default'), bad);
+    await assert.rejects(slotExit.ready(h.conf, 'claude', 'default'), bad);
+    await assert.rejects(slotExit.open(h.conf, 'claude', 'default'), bad);
+  }
+});
+
+test('账号配置读取失败、BOM 后损坏的 NO_PROXY 均拦截，ENOENT 允许', async t => {
+  const h = setup(t, { claude: { slotProxies: { 2: 'http://127.0.0.1:' + await listener(t) } } });
+  const file = path.join(h.home, '.claude-2', 'settings.json');
+  const go = () => slotExit.ready(h.conf, 'claude', '2', { home: h.home });
+  await go();
+  fs.writeFileSync(file, '\ufeff{"env":{"No_pROxy":"*",}}');
+  await assert.rejects(go(), e => e.status === 503 && /no_proxy/i.test(e.message));
+  const read = fs.readFileSync;
+  for (const code of ['EACCES', 'EISDIR', 'EIO']) {
+    const m = t.mock.method(fs, 'readFileSync', (name, ...rest) => {
+      if (name === file) throw Object.assign(Error('fixture'), { code });
+      return read(name, ...rest);
+    });
+    await assert.rejects(go(), e => e.status === 503 && /无法读取/.test(e.message));
+    m.mock.restore();
+  }
+});
+
+test('免费模型探测强制专属出口，公共代理走临时转接，退出即关闭', async t => {
+  const { probeFreeModel } = require('../../local/node-executor.js');
+  const h = setup(t, { opencode: { proxy: 'http://127.0.0.1:9' } });
+  let calls = 0, port;
+  const probe = config => probeFreeModel(process.execPath, h.conf, 'opencode/fixture-free', 'probe', {
+    home: h.home, config, launch: async (_file, _args, opts) => {
+      calls++;
+      assert.ok(authBridge.test(opts.env.HTTPS_PROXY));
+      port = new URL(opts.env.HTTPS_PROXY).port;
+      return { stdout: '', stderr: '' };
+    } });
+  const cfg = nc.read(h.conf);
+  await assert.rejects(probe({ ...cfg, requireSlotProxy: true }), /专属代理/);
+  assert.equal(calls, 0);
+  await probe(cfg);
+  assert.equal(calls, 1);
+  assert.equal((await slotProxy.testProxyTcp('http://127.0.0.1:' + port)).ok, false);
+});

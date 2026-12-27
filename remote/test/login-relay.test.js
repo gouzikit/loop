@@ -60,12 +60,15 @@ test('授权后跳回本机，经执行机换好登录，成功页也带回浏�
   const s = await setup(t);
   let page;
   await s.run(async () => { page = (async () => {
-    assert.deepEqual(await get(callback(s, 'other')), { status: 400, location: undefined, body: 'State mismatch' });
-    const r = await get(callback(s));
-    assert.deepEqual([r.status, r.location], [302, '/success']);
-    return get(`http://localhost:${s.port}/success`);
+    const failed = await get(callback(s, 'other'));
+    assert.equal(failed.status, 400);
+    assert.match(failed.body, /history\.replaceState/);
+    return get(callback(s));
   })(); page.catch(() => {}); });
-  assert.deepEqual((await page).body, '<h1>登录成功</h1>');
+  const result = await page;
+  assert.equal(result.status, 200);
+  assert.match(result.body, /history\.replaceState/);
+  assert.doesNotMatch(result.body, /SECRET|code=|state=/);
   assert.match(s.page, /^https:\/\/claude\.com\//);
   assert.deepEqual(s.stages, ['waiting']);
   await s.gone;
@@ -78,6 +81,8 @@ test('回调口只替登录跳转：别的网站借名、POST、怪路径都不�
     const at = `http://localhost:${s.port}/callback?code=SECRET`;
     assert.equal((await get(at, { host: 'evil.test' })).status, 403);
     assert.equal((await get(at, {}, 'POST')).status, 403);
+    assert.equal((await get(at.replace('/callback', '/success'))).status, 403);
+    assert.equal((await get(at.replace('/callback', '/callback/'))).status, 403);
     assert.equal((await get(`http://localhost:${s.port}/${'a'.repeat(17000)}`).catch(() => ({ status: 431 }))).status >= 403, true);
     get(callback(s)).catch(() => {});
   });
@@ -155,4 +160,84 @@ test('登录按钮：能网页登的不开终端，进度可查，同一个号�
   assert.deepEqual(log.splice(0), ['exec-a claude 2 203.0.113.9', '终端'], '人要求用终端就不走后台');
   await ex.login('exec-a', 'opencode', 'default');
   assert.ok(log.includes('终端'), '没有网页登录的程序照旧开终端');
+});
+
+test('只转发登记的路径，阻断越界 Location 和超大回复，取消立即释放端口', async () => {
+  const port = await freePort();
+  const link = Object.assign(new EventEmitter(), { stdin: new PassThrough(), stdout: new PassThrough(), stderr: new PassThrough(), kill() {} });
+  const say = o => link.stdout.write(MARK + JSON.stringify(o) + '\n');
+  const back = 'http://127.0.0.1:' + port + '/cb';
+  const large = Buffer.alloc(1024 * 1024 + 1).toString('base64');
+  const replies = [{ location: '//other.invalid' }, { location: '/\\other.invalid' }, { location: 'https://claude.com.other.invalid/' },
+    { location: 'https://auth.openai.com/' }, { body: large, status: 200 }, { location: 'https://claude.com/done' }, { status: 200, body: Buffer.from('<script>unsafe()</script>').toString('base64') }];
+  let calls = 0, release;
+  const pending = new Promise(r => { release = r; });
+  link.stdin.on('data', d => {
+    const { id } = JSON.parse(d.toString().slice(MARK.length));
+    calls++;
+    if (replies.length) say({ id, status: 302, ...replies.shift() });
+    else release();
+  });
+  let opened;
+  const ready = new Promise(r => { opened = r; });
+  const job = relay({ tool: 'claude', start: () => link, timing: TIMING, openWindow: opened });
+  say({ url: 'https://claude.com/login?redirect_uri=' + encodeURIComponent(back) });
+  await ready;
+  assert.equal((await get(back + '/wrong')).status, 403);
+  assert.equal(calls, 0);
+  for (let i = 0; i < 5; i++) assert.equal((await get(back)).status, 502);
+  assert.equal((await get(back)).location, 'https://claude.com/done');
+  assert.doesNotMatch((await get(back)).body, /unsafe\(\)/);
+  const blocked = get(back).catch(() => null);
+  await pending;
+  say({ error: 'cancelled' });
+  await assert.rejects(job, /cancelled/);
+  const fresh = net.createServer();
+  await new Promise((yes, no) => fresh.once('error', no).listen(port, '127.0.0.1', yes));
+  fresh.close();
+  await blocked;
+  link.emit('close');
+});
+
+test('Windows 本机网页登录保留原回调地址和 HTTPS 出口，HTTP 只送到本次 CLI 一次', async t => {
+  const slotProxy = require('../../local/slot-proxy.js');
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'web-callback-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const session = new AbortController();
+  t.after(() => session.abort());
+  let received = 0, args;
+  const cli = http.createServer((req, res) => { received++; res.end('private fixture'); });
+  await new Promise(resolve => cli.listen(0, '127.0.0.1', resolve));
+  t.after(() => cli.close());
+  const back = 'http://localhost:' + cli.address().port + '/cb';
+  const url = 'https://auth.openai.com/authorize?' + new URLSearchParams({ redirect_uri: back, state: 'fixture', code_challenge: 'fixture' });
+  await slotProxy.launchIsolatedBrowser({ dataDir: dir, tool: 'codex', chromeExe: process.execPath,
+    oauth: true, localCallback: true, piped: false, signal: session.signal, url,
+    proxyUrl: 'http://127.0.0.1:9', checkProxy: async () => {}, launch: (_bin, argv) => { args = argv; return new EventEmitter(); } });
+  assert.ok(!args.some(a => /redirect_uri=|state=|code_challenge=|remote-debugging/.test(a)));
+  const short = new URL(args.at(-1));
+  assert.ok(args.some(a => a.startsWith('--proxy-server=http=' + short.origin + ';https=http://127.0.0.1:')));
+  assert.ok(args.includes('--proxy-bypass-list=<-loopback>'));
+  const visit = target => new Promise((resolve, reject) => http.get({ hostname: '127.0.0.1', port: short.port,
+    path: target, headers: { host: new URL(target).host } }, res => {
+    let body = '';
+    res.on('data', chunk => { body += chunk; });
+    res.on('end', () => resolve({ status: res.statusCode, body, headers: res.headers }));
+  }).on('error', reject));
+  const go = await visit(short.href);
+  assert.ok(go.status === 302 && go.headers.location === url);
+  assert.equal((await visit(short.href)).status, 410);
+  for (const bad of ['http://other.invalid/', back + '/other', back + '?state=wrong&code=fixture']) {
+    assert.equal((await visit(bad)).status, 403);
+  }
+  assert.equal(received, 0);
+  const callback = back + '?' + new URLSearchParams({ code: 'fixture', state: 'fixture' });
+  const page = await visit(callback);
+  assert.equal(page.status, 200);
+  assert.match(page.body, /history\.replaceState/);
+  assert.doesNotMatch(page.body, /fixture|code=|state=/);
+  assert.equal((await visit(callback)).status, 403);
+  session.abort();
+  assert.equal((await visit(callback)).status, 410);
+  assert.equal(received, 1);
 });

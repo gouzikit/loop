@@ -73,6 +73,11 @@ function validProxyUrl(proxy) {
       u.port !== '0' && (!u.pathname || u.pathname === '/') && !u.search && !u.hash;
   } catch { return false; }
 }
+// 账号绑定的地址还可以带固定的前置（#via=127.0.0.1:端口，见 proxy-front.js）。只有回环自己会加；粘贴和批量导入仍按上面那条查，带了就拒绝
+function validSlotProxy(proxy) {
+  const { bare, frontOf } = require('./proxy-front.js');
+  try { return validProxyUrl(bare(proxy)) && (bare(proxy) === proxy || frontOf(proxy) > 0); } catch { return false; }
+}
 function hasSlotProxy(config, id, slot) {
   const ex = config?.executors?.[id];
   if (!ex || !ex.slotProxies || typeof ex.slotProxies !== 'object') return '';
@@ -92,11 +97,12 @@ function explicitDirect(config, id, slot) {
 // Linux 沙箱（bwrap）出网的上游代理。节点设了 requireSlotProxy 时只认该号自己的专属代理：没配就拦截启动，
 // 不回落执行者公共代理，更不回落机房直连（一号一住宅 IP）。没设时与本人身份运行一致：专属代理 > 执行者代理 > 直连。
 function boxUpstream(config, id, slot) {
+  if (config !== undefined) assertExitConfig(config);
   const addr = executorProxy(config, id, slot);
-  if (addr && !validProxyUrl(addr)) throw Error('出口代理格式无效，已拦截启动');
+  if (addr && !validSlotProxy(addr)) throw Error('出口代理格式无效，已拦截启动');
   if (config?.requireSlotProxy !== true) return addr;
   const own = hasSlotProxy(config, id, slot);
-  if (!own) throw Error(`账号 ${slot || 'default'} 没配专属代理；本节点要求一号一住宅 IP，已拦截启动`);
+  if (!own) throw Object.assign(Error(`账号 ${slot || 'default'} 没配专属代理；本节点要求一号一住宅 IP，已拦截启动`), { status: 503, slotExit: true });
   return own;
 }
 function proxySummary(proxyUrl) {
@@ -136,6 +142,7 @@ function proxyGuard(proxy) {
   for (const [k, v] of Object.entries(proxy)) {
     if (!v || k.toLowerCase() === 'no_proxy') continue;
     needles.add(v);
+    if (v.includes('#')) needles.add(v.replace(/#.*$/, '')); // 带固定前置的：专属代理自己的地址也要查
     try {
       const u = new URL(v);
       if (u.username) {
@@ -163,13 +170,14 @@ function publicConfig(config) {
     const slotEntries = slotProxies && typeof slotProxies === 'object' ? Object.entries(slotProxies) : [];
     const slotCount = slotEntries.length;
     const slotProxiesLabels = slotCount > 0 ? Object.fromEntries(slotEntries.map(([k, v]) => [k, proxySummary(v)])) : undefined;
+    const slotFronts = Object.fromEntries(slotEntries.map(([k, v]) => { try { return [k, require('./proxy-front.js').frontOf(v)]; } catch { return [k, 0]; } }).filter(([, port]) => port));
     const proxyLabel = proxy ? proxySummary(proxy) : '';
     const whitelistProxyLabel = whitelistProxy ? proxySummary(whitelistProxy) : '';
     return [id, {
       bin,
       ...(proxy && { proxyConfigured: true, ...(proxyLabel && { proxyLabel }) }),
       ...(whitelistProxy && { whitelistProxyConfigured: true, ...(whitelistProxyLabel && { whitelistProxyLabel }) }),
-      ...(slotCount > 0 && { slotProxiesConfigured: slotCount, slotProxiesLabels }),
+      ...(slotCount > 0 && { slotProxiesConfigured: slotCount, slotProxiesLabels, ...(Object.keys(slotFronts).length && { slotFronts }) }),
       ...(slotModes && { slotModes }),
     }];
   })) };
@@ -290,18 +298,22 @@ function validate(value, dir, profiles, keepPaths = false) {
       for (const [slotKey, slotUrl] of Object.entries(rawSlots)) {
         if (!proto.safeSlot(slotKey)) throw Error('按账号代理的账号名无效');
         if (slotUrl === undefined || slotUrl === '') continue;
-        if (!validProxyUrl(slotUrl)) throw Error('按账号代理地址无效');
+        if (!validSlotProxy(slotUrl)) throw Error('按账号代理地址无效');
         cleaned[slotKey] = slotUrl;
       }
       if (Object.keys(cleaned).length) slotProxies = cleaned;
     }
     const modes = value.executors[id].slotModes;
-    if (modes !== undefined && (id !== 'codex' || !modes || typeof modes !== 'object' || Array.isArray(modes) ||
-        Object.entries(modes).some(([slot, mode]) => !proto.safeSlot(slot) || mode !== 'direct'))) {
-      throw Error('按账号出口模式配置无效');
-    }
+    if (!validModes(id, modes)) throw Error('按账号出口模式配置无效');
     executors[id] = { bin, ...(proxy && { proxy }), ...(whitelistProxy && { whitelistProxy }), ...(slotProxies && { slotProxies }),
       ...(modes && { slotModes: { ...modes } }) };
+  }
+  // 前置只认回环装的那一个端口，而且它不能同时是谁的出口：不然一个号会借道另一个号的专线。所有保存都过这里
+  const { frontOf, takenPorts, canFront } = require('./proxy-front.js'), frontPort = value.frontPort || 0;
+  if (value.frontPort !== undefined && (!canFront(frontPort) || takenPorts({ executors }).has(frontPort))) throw Error(`本机端口 ${Number(frontPort) || ''} 不能当 AI 专用前置：它是 Clash 的日常端口，或已经是某个号的出口`);
+  for (const id of ids) for (const url of Object.values(executors[id].slotProxies || {})) {
+    const via = frontOf(url);
+    if (via && via !== frontPort) throw Error('有账号的中转端口不是回环装的 AI 专用前置，已拦截');
   }
   const seen = new Set();
   if (!Array.isArray(value.projects)) throw Error('项目列表格式无效');
@@ -328,7 +340,30 @@ function validate(value, dir, profiles, keepPaths = false) {
     ...(isolation === 'bwrap' && value.resourceLimits && { resourceLimits: platform.resourceLimits(value.resourceLimits) }),
     ...(value.preventIdleSleep === false && { preventIdleSleep: false }),
     ...(value.requireSlotProxy === true && { requireSlotProxy: true }),
+    ...(frontPort && { frontPort }),
     isolation, name: value.name, concurrency: value.concurrency, executors, projects };
+}
+// 「这个号允许用本机网络」只有 Codex 有；保存和读取用同一套检查
+function validModes(id, modes) {
+  if (modes === undefined) return true;
+  const { safeSlot } = require('../remote/node-proto.js');
+  return id === 'codex' && !!modes && typeof modes === 'object' && !Array.isArray(modes) &&
+    Object.entries(modes).every(([slot, mode]) => safeSlot(slot) && mode === 'direct');
+}
+// 读取阶段就校验出口结构，不能把损坏的绑定解释成“没有绑定”。
+function assertExitConfig(cfg) {
+  const object = v => v && typeof v === 'object' && !Array.isArray(v);
+  const bad = () => { throw Object.assign(Error('节点出口配置格式无效，已拦截启动'), { status: 503, slotExit: true }); };
+  if (!object(cfg) || !object(cfg.executors) || !ids.some(id => Object.hasOwn(cfg.executors, id)) ||
+      (cfg.requireSlotProxy !== undefined && typeof cfg.requireSlotProxy !== 'boolean')) bad();
+  const { safeSlot } = require('../remote/node-proto.js'), { frontOf } = require('./proxy-front.js');
+  const slotProxy = v => validSlotProxy(v) && (!frontOf(v) || frontOf(v) === cfg.frontPort); // 中转只认回环装的那一个端口
+  for (const [id, ex] of Object.entries(cfg.executors)) {
+    if (!object(ex) || (ex.proxy !== undefined && ex.proxy !== '' && !validProxyUrl(ex.proxy))) bad();
+    if (ex.slotProxies !== undefined && (!object(ex.slotProxies) ||
+        Object.entries(ex.slotProxies).some(([k, v]) => !safeSlot(k) || !slotProxy(v)))) bad();
+    if (!validModes(id, ex.slotModes)) bad();
+  }
 }
 function read(dir) {
   const file = path.join(dir, 'node.json');
@@ -338,8 +373,7 @@ function read(dir) {
   let cfg;
   try {
     const parsed = JSON.parse(raw.replace(/^\uFEFF/, ''));
-    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed) ||
-        (parsed.requireSlotProxy !== undefined && typeof parsed.requireSlotProxy !== 'boolean')) throw Error();
+    assertExitConfig(parsed);
     cfg = { isolation: 'off', ...parsed };
   } catch {
     // 同一份损坏内容只备份一次，避免自动轮询反复写盘。
@@ -406,4 +440,4 @@ function trustedStart(cfg, project) {
   const root = project?.parent ? cfg.projects.find(p => p.id === project.parent) : project;
   return root?.trusted === true;
 }
-module.exports = { trustedStart, autoCap, capOf, MAX_RUN, nameOK, minimumDisk, searchDirs, extraBins, validProxyUrl, hasSlotProxy, executorProxy, explicitDirect, boxUpstream, executorProxyUrls, proxySummary, proxyEnv, proxyGuard, publicConfig, proxyName, helloProject, ids, defaults, validate, read, revision, save, update, cleanEnv, gitBinary, useOwnGit, projectRoot, projectInfo, folderRoot };
+module.exports = { assertExitConfig, trustedStart, autoCap, capOf, MAX_RUN, nameOK, minimumDisk, searchDirs, extraBins, validProxyUrl, validSlotProxy, hasSlotProxy, executorProxy, explicitDirect, boxUpstream, executorProxyUrls, proxySummary, proxyEnv, proxyGuard, publicConfig, proxyName, helloProject, ids, defaults, validate, read, revision, save, update, cleanEnv, gitBinary, useOwnGit, projectRoot, projectInfo, folderRoot };

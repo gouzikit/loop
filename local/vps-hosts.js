@@ -147,7 +147,8 @@ function hosts(dir, { getPort, signedPost, nodeInfo = () => null, spawn = requir
       p.stdin.end(input);
     });
   }
-  const ssh = (name, command, opts) => run(sshBin('ssh', plat), ['-F', sshConfig, '-T', alias(name), command], opts);
+  const noForward = ['-o', 'ForwardAgent=no', '-o', 'ForwardX11=no'];
+  const ssh = (name, command, opts) => run(sshBin('ssh', plat), ['-F', sshConfig, '-T', ...noForward, alias(name), command], opts);
   const lastLine = (r) => (r.err || r.out).trim().split(/\r?\n/).filter((l) => !/^Warning: Permanently added/.test(l)).pop() || '退出码 ' + r.code;
 
   async function probe({ host, port = 22 }) {
@@ -158,7 +159,7 @@ function hosts(dir, { getPort, signedPost, nodeInfo = () => null, spawn = requir
     const tmp = path.join(root, 'probe-' + crypto.randomUUID() + '.known_hosts');
     let hostKey = '';
     try {
-      await run(sshBin('ssh', plat), ['-F', 'none', '-T', '-p', String(port), '-o', 'StrictHostKeyChecking=accept-new', '-o', 'UserKnownHostsFile="' + fwd(tmp) + '"', // 路径里可能有空格（用户名），值要带引号
+      await run(sshBin('ssh', plat), ['-F', 'none', '-T', ...noForward, '-p', String(port), '-o', 'StrictHostKeyChecking=accept-new', '-o', 'UserKnownHostsFile="' + fwd(tmp) + '"', // 路径里可能有空格（用户名），值要带引号
         '-o', 'GlobalKnownHostsFile=none', '-o', 'HashKnownHosts=no', '-o', 'UpdateHostKeys=no', '-o', 'BatchMode=yes', '-o', 'PreferredAuthentications=none',
         '-o', 'ConnectTimeout=10', '-o', 'HostKeyAlgorithms=ssh-ed25519,ecdsa-sha2-nistp256,rsa-sha2-512,rsa-sha2-256', '-l', 'vpsc-probe', host, 'true'], { timeout: 20000 });
       hostKey = fs.existsSync(tmp) ? pickHostKey(fs.readFileSync(tmp, 'utf8')) : '';
@@ -221,7 +222,7 @@ function hosts(dir, { getPort, signedPost, nodeInfo = () => null, spawn = requir
         ? { args: ['-o', 'BatchMode=no', '-o', 'PubkeyAuthentication=no', '-o', 'PreferredAuthentications=password,keyboard-interactive', '-o', 'NumberOfPasswordPrompts=1'],
           env: sshEnv({ SSH_ASKPASS: askpassHelper(), SSH_ASKPASS_REQUIRE: 'force', DISPLAY: 'vpsc', VPSC_ASKPASS_SECRET: secret }) }
         : { args: ['-i', o.identity, '-o', 'IdentitiesOnly=yes'], env: sshEnv() };
-      const boot = await run(sshBin('ssh', plat), ['-F', sshConfig, '-T', ...login.args, '-l', o.user, alias(o.name), 'sh -c ' + q(BOOT) + ' _ ' + q(adminPub)],
+      const boot = await run(sshBin('ssh', plat), ['-F', sshConfig, '-T', ...noForward, ...login.args, '-l', o.user, alias(o.name), 'sh -c ' + q(BOOT) + ' _ ' + q(adminPub)],
         { env: login.env, input: o.user === 'root' ? '' : secret + '\n', timeout: 90000 });
       if (!/VPSC_BOOT_OK/.test(boot.out)) {
         const why = /VPSC_ERR (.*)/.exec(boot.out)?.[1];
@@ -344,7 +345,7 @@ function hosts(dir, { getPort, signedPost, nodeInfo = () => null, spawn = requir
   function startTunnel(h) {
     const t = tunnels.get(h.name) || { state: 'connecting', err: '', backoff: 2000, proc: null, retry: null, stopped: false };
     tunnels.set(h.name, t);
-    const p = spawn(sshBin('ssh', plat), ['-F', sshConfig, '-N', '-T', '-R', `127.0.0.1:${NODE_PORT}:127.0.0.1:${getPort()}`, alias(h.name, true)],
+    const p = spawn(sshBin('ssh', plat), ['-F', sshConfig, '-N', '-T', ...noForward, '-R', `127.0.0.1:${NODE_PORT}:127.0.0.1:${getPort()}`, alias(h.name, true)],
       { stdio: ['ignore', 'ignore', 'pipe'], windowsHide: true, env: sshEnv() });
     t.proc = p; t.state = 'connecting';
     let err = '';
@@ -368,8 +369,10 @@ function hosts(dir, { getPort, signedPost, nodeInfo = () => null, spawn = requir
   function openBridge(name, port, sock) {
     const h = load().find((x) => x.name === name);
     if (!h || h.pending) throw Error('没有这台执行机，或还没装完');
+    if (!Number.isInteger(port) || port < 1 || port > 65535 || typeof sock !== 'string' ||
+        !/^\/home\/worker\/\.vpsc-node\/login-[a-f0-9]{16}\.sock$/.test(sock)) throw Error('临时转接路径或端口无效');
     writeSsh();
-    const p = spawn(sshBin('ssh', plat), ['-F', sshConfig, '-T', '-o', 'ClearAllForwardings=no', '-o', 'ExitOnForwardFailure=yes',
+    const p = spawn(sshBin('ssh', plat), ['-F', sshConfig, '-T', ...noForward, '-o', 'ClearAllForwardings=no', '-o', 'ExitOnForwardFailure=yes',
       '-L', `127.0.0.1:${port}:${sock}`, alias(name), remote.LOGIN_BRIDGE], { stdio: ['pipe', 'pipe', 'pipe'], windowsHide: true, env: sshEnv() });
     const b = { name, proc: p };
     bridges.add(b); p.once('close', () => bridges.delete(b));

@@ -146,15 +146,22 @@ function service({ HOME, CONF_DIR, NAME_RE, names, homeOf, slotPaths, current, b
     do { dest = path.join(trash, tool + '-' + slot + '-' + at++); } while (fs.lstatSync(dest, { throwIfNoEntry: false }));
     // 先收走这个号的隔离浏览器资料（窗口开着会在这里拦下），账号目录没挪成就放回去
     const local = retire(tool, slot);
+    let archived = false;
     try {
       fs.renameSync(dir, dest);
-      try { fs.chmodSync(dest, 0o700); } catch (err) { fs.renameSync(dest, dir); throw err; }
-    } catch (err) { local.undo(); throw err; }
+      archived = true;
+      fs.chmodSync(dest, 0o700);
+      local.unbind();
+    } catch {
+      let restored = true;
+      try { if (archived) fs.renameSync(dest, dir); } catch { restored = false; }
+      try { local.undo(); } catch { restored = false; }
+      if (!restored) throw fail(500, '移除失败，账号或浏览器资料未能还原。请检查回收目录，暂勿添加同名账号');
+      throw fail(409, '账号归档或出口解绑失败，已还原资料，账号没有移除');
+    }
     log('移除 ' + id + (keeper ? '（与 ' + keeper + ' 重复）' : ''));
-    let warning = '';
-    try { local.unbind(); } catch { warning = '账号已移除，但它的专属出口绑定没删掉；以后再加同名的号会接着用那个出口'; log(warning); }
     clear(tool, slot);
-    return { ok: true, slot, ...(warning && { warning }) };
+    return { ok: true, slot };
   }
 
   async function clean(now = Date.now()) {

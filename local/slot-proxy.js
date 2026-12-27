@@ -2,7 +2,7 @@
 // 多账号独立出口标准化模块（零依赖）：
 //   1. Fail-Closed 代理可达性预检（端口离线时拦截启动，绝不回落本机/全局 IP）
 //   2. 严格经指定 HTTP/HTTPS/SOCKS5 代理探测真实出口 IP，自动识别多号共用 IP 与受限地区
-//   3. 内置独立 Chrome 配置目录登录（自动写死 DoH 关闭 + WebRTC 禁非代理 UDP + 绑定 --proxy-server）
+//   3. 内置独立 Chrome 配置目录登录（开启安全 DoH + WebRTC 禁非代理 UDP + 绑定 --proxy-server）
 //   4. Clash Verge Rev / Mihomo 多端口独立 ISP 扩展脚本（Script.js）标准化生成器
 const fs = require('fs');
 const path = require('path');
@@ -14,6 +14,7 @@ const http = require('http');
 const https = require('https');
 const { spawn } = require('child_process');
 const { readJson, writeJson } = require('../remote/jsonfile.js');
+const front = require('./proxy-front.js'); // 经 AI 专用前置连专属代理：只当第一跳，出口仍是专属代理
 
 const LOOPBACK_HOSTS = new Set(['127.0.0.1', 'localhost', '::1', '[::1]']);
 const RESTRICTED_COUNTRIES = new Set(['CN', 'HK', 'MO', 'RU', 'BY', 'IR', 'KP', 'CU', 'SY']);
@@ -88,6 +89,13 @@ function testProxyTcp(proxyUrl, timeoutMs) {
   if (!info) return Promise.resolve({ ok: false, host: '', port: 0, latencyMs: 0, error: '代理地址格式无效' });
   const limit = timeoutMs ?? (info.isLoopback ? 500 : 2500);
   const started = Date.now();
+  let via = 0;
+  try { via = front.frontOf(proxyUrl.trim()); } catch (e) { return Promise.resolve({ ok: false, host: '', port: 0, latencyMs: 0, error: e.message }); }
+  if (via) {
+    // 固定经前置的：查的就是这条路，不去试直连。冷启动时建隧道慢，多等一会儿
+    const end = (error = '') => ({ ok: !error, host: info.host, port: info.port, latencyMs: Date.now() - started, ...(error && { error }) });
+    return front.connectFront(via, info.host.replace(/^\[|\]$/g, ''), info.port, Math.max(limit, 5000)).then((sock) => { sock.destroy(); return end(); }, (e) => end(e.message));
+  }
   return new Promise((resolve) => {
     let settled = false;
     const sock = net.createConnection({ host: info.host, port: info.port });
@@ -110,6 +118,7 @@ async function assertProxyReady(proxyUrl, { slot = 'default', timeoutMs } = {}) 
   if (!info) throw Error(`账号 ${slot} 专属代理地址无效，已拦截启动以防泄漏 IP`);
   const r = await testProxyTcp(proxyUrl, timeoutMs);
   if (!r.ok) {
+    if (front.bare(proxyUrl) !== proxyUrl) throw Error(`账号 ${slot} 的专属代理 ${info.label} 未就绪，已拦截启动以防泄漏 IP：${r.error}`);
     throw Error(`账号 ${slot} 专属代理 ${info.label} 未就绪（${r.error}），已拦截启动以防泄漏 IP。请先启动 Clash Verge 或检查该端口配置。`);
   }
   return r;
@@ -126,9 +135,16 @@ function assertNoSettingsProxy(executor, slot, own, { configDir = '', cwd = '' }
   const official = /(?:^|[\s,.])(?:\*|anthropic\.com|claude\.(?:ai|com))(?=$|[\s,:])/i;
   for (const file of new Set(files)) {
     let text, env = null;
-    try { text = fs.readFileSync(file, 'utf8').replace(/^\uFEFF/, ''); } catch { continue; }
+    try { text = fs.readFileSync(file, 'utf8').replace(/^\uFEFF/, ''); }
+    catch (e) {
+      if (e.code === 'ENOENT') continue;
+      throw Error('无法读取 ' + file + ' 核对代理设置，已拦截启动');
+    }
     try { env = JSON.parse(text)?.env; }
-    catch { if (/"(?:https?|all)_proxy"/i.test(text)) env = { HTTPS_PROXY: '?' }; } // 格式坏了又写着代理：看不清就按有冲突算
+    catch {
+      const key = /\b(?:https?|all|no)_proxy\b/i.exec(text)?.[0];
+      if (key) throw Error(file + ' 格式损坏且含 ' + key + '，已拦截启动');
+    }
     if (!env || typeof env !== 'object') continue;
     const bad = Object.entries(env).filter(([k, v]) => v && (/^(?:https?|all)_proxy$/i.test(k) ? !same(v)
       : /^no_proxy$/i.test(k) && official.test(String(v)))).map(([k]) => k);
@@ -137,7 +153,8 @@ function assertNoSettingsProxy(executor, slot, own, { configDir = '', cwd = '' }
 }
 
 // ---------------------------------------------------------------- 经代理建立原始 TCP 隧道（支持 HTTP CONNECT 与 SOCKS5）
-function connectViaSocks5(u, targetHost, targetPort, timeoutMs) {
+// base：已经经前置连到专属代理的那条连接；不给就自己连
+function connectViaSocks5(u, targetHost, targetPort, timeoutMs, base = null) {
   return new Promise((resolve, reject) => {
     const proxyHost = u.hostname;
     const proxyPort = Number(u.port) || 1080;
@@ -151,7 +168,7 @@ function connectViaSocks5(u, targetHost, targetPort, timeoutMs) {
     let settled = false;
     let stage = 'greeting';
     let buf = Buffer.alloc(0);
-    const sock = net.createConnection({ host: proxyHost, port: proxyPort });
+    const sock = base || net.createConnection({ host: proxyHost, port: proxyPort });
     const cleanup = () => {
       clearTimeout(timer);
       sock.removeListener('data', onData);
@@ -233,14 +250,15 @@ function connectViaSocks5(u, targetHost, targetPort, timeoutMs) {
     sock.on('data', onData);
     sock.once('error', onErr);
     sock.once('close', onClose);
-    sock.once('connect', () => {
+    const greet = () => {
       const methods = hasAuth ? [0x00, 0x02] : [0x00];
       sock.write(Buffer.from([0x05, methods.length, ...methods]));
-    });
+    };
+    if (base) greet(); else sock.once('connect', greet);
   });
 }
 
-function connectViaHttpProxy(u, targetHost, targetPort, timeoutMs) {
+function connectViaHttpProxy(u, targetHost, targetPort, timeoutMs, base = null) {
   return new Promise((resolve, reject) => {
     const connectHeaders = { Host: `${targetHost}:${targetPort}` };
     if (u.username || u.password) {
@@ -255,6 +273,7 @@ function connectViaHttpProxy(u, targetHost, targetPort, timeoutMs) {
       method: 'CONNECT',
       path: `${targetHost}:${targetPort}`,
       headers: connectHeaders,
+      ...(base && { createConnection: () => u.protocol === 'https:' ? tls.connect({ socket: base, ...(net.isIP(u.hostname.replace(/^\[|\]$/g, '')) ? { host: u.hostname } : { servername: u.hostname }) }) : base }),
     });
     const finish = (err, sock) => {
       if (settled) return;
@@ -284,13 +303,19 @@ function connectViaHttpProxy(u, targetHost, targetPort, timeoutMs) {
 function connectThroughProxy(proxyUrl, targetHost, targetPort, timeoutMs = 10000) {
   let u;
   try { u = new URL(proxyUrl); } catch (e) { return Promise.reject(e); }
-  if (u.protocol === 'http:' || u.protocol === 'https:') {
-    return connectViaHttpProxy(u, targetHost, targetPort, timeoutMs);
-  }
-  if (u.protocol === 'socks5:' || u.protocol === 'socks5h:') {
-    return connectViaSocks5(u, targetHost, targetPort, timeoutMs);
-  }
-  return Promise.reject(new Error('不支持的代理协议：' + u.protocol));
+  const second = u.protocol === 'http:' || u.protocol === 'https:' ? connectViaHttpProxy
+    : u.protocol === 'socks5:' || u.protocol === 'socks5h:' ? connectViaSocks5 : null;
+  if (!second) return Promise.reject(new Error('不支持的代理协议：' + u.protocol));
+  let via = 0;
+  try { via = front.frontOf(u); } catch (e) { return Promise.reject(e); }
+  if (!via) return second(u, targetHost, targetPort, timeoutMs);
+  // 两跳合用一个时限。第二跳不管怎么失败都直接报错：不换端口，不改走机场的出口，也不直连
+  const until = Date.now() + timeoutMs;
+  return front.connectFront(via, u.hostname.replace(/^\[|\]$/g, ''), Number(u.port) || defaultPortForProtocol(u.protocol), timeoutMs)
+    .then((sock) => {
+      sock.on('error', () => { /* 握手里的错由第二跳报；之后由接手的一方处理 */ });
+      return second(u, targetHost, targetPort, Math.max(1, until - Date.now()), sock).catch((e) => { sock.destroy(); throw e; });
+    });
 }
 
 /** 经这个代理能不能到登录网站：建隧道并完成加密握手，不发请求。失败的再试一次，免得偶发抖动误报。通了返回空串，不通返回给人看的话 */
@@ -307,14 +332,27 @@ async function loginBlocked(proxyUrl, tool, { timeoutMs = 10000, dial = connectT
   });
   const bad = (await Promise.all((LOGIN_HOSTS[tool] || []).map(async (host) => await reach(host) || await reach(host) ? '' : host))).filter(Boolean);
   if (!bad.length) return '';
+  const via = front.frontOf(proxyUrl);
+  if (via) {
+    const t = await testProxyTcp(proxyUrl);
+    return t.ok ? `经 ${front.describe(via)}中转后，还是打不开登录网站 ${bad.join('、')}。请在 Clash 里给「回环AI前置」换个节点再核验，出口 IP 不会变。` : t.error + '。';
+  }
   return `代理是通的，但打不开登录网站 ${bad.join('、')}。` + (proxyPortInfo(proxyUrl)?.isLoopback ? '请在代理软件里检查这个端口的线路。'
-    : '多半是从这台电脑直连代理的线路被拦了：请在 Clash 等代理软件里给它加前置中转，再改绑本机端口（例如 http://127.0.0.1:7898），出口 IP 不变。');
+    : '多半是从这台电脑直连代理的线路被拦了。请点右上角「多号独立 IP」，用海外执行机（推荐）或 AI 专用前置给它配一条独立通道。');
 }
 
-function httpsGetJsonThroughProxy(proxyUrl, urlStr, timeoutMs = 10000) {
+async function httpsGetJsonThroughProxy(proxyUrl, urlStr, timeoutMs = 10000) {
+  const response = await proxyJsonResponse(proxyUrl, urlStr, timeoutMs);
+  if (response.status < 200 || response.status >= 300) throw Error('HTTP ' + response.status);
+  try { return await response.json(); } catch { throw Error('返回内容不是有效 JSON'); }
+}
+
+// 请求凭据只写进隧道内的 HTTPS 请求，绝不转发重定向。
+function proxyJsonResponse(proxyUrl, urlStr, timeoutMs, authorization) {
   return new Promise((resolve, reject) => {
     let target;
     try { target = new URL(urlStr); } catch (e) { return reject(e); }
+    if (target.protocol !== 'https:' || target.username || target.password) return reject(Error('目标网址无效'));
     const targetHost = target.hostname;
     const targetPort = Number(target.port) || 443;
     let settled = false;
@@ -348,6 +386,7 @@ function httpsGetJsonThroughProxy(proxyUrl, urlStr, timeoutMs = 10000) {
           Host: targetHost,
           Accept: 'application/json',
           'User-Agent': 'curl/8.7.1',
+          ...(authorization && { authorization }),
           Connection: 'close',
         },
         createConnection: () => tls.connect({ socket, servername: targetHost, ALPNProtocols: ['http/1.1'] }),
@@ -357,19 +396,18 @@ function httpsGetJsonThroughProxy(proxyUrl, urlStr, timeoutMs = 10000) {
         let bytes = 0;
         res.on('data', (c) => {
           bytes += c.length;
-          if (bytes <= 65536) chunks.push(c);
+          if (bytes > 65536) return finish(Error('响应内容过大'));
+          chunks.push(c);
         });
         res.on('end', () => {
           const text = Buffer.concat(chunks).toString('utf8');
-          if (status < 200 || status >= 300) return finish(new Error('HTTP ' + status));
-          try { finish(null, JSON.parse(text)); }
-          catch { finish(new Error('返回内容不是有效 JSON')); }
+          finish(null, { status, json: async () => JSON.parse(text) });
         });
         res.on('error', (e) => finish(e));
       });
       req.on('error', (e) => finish(e));
       req.end();
-    }, (e) => finish(e));
+    }).catch(finish);
   });
 }
 
@@ -723,10 +761,15 @@ function retireSlot(dataDir, tool, slot, { loop = false } = {}) {
     undo() { if (moved) fs.renameSync(moved, dir); },
     unbind() {
       const nc = require('./node-config.js');
-      if (!nc.hasSlotProxy(nc.read(dataDir), tool, slot)) return;
+      const before = nc.read(dataDir).executors[tool];
+      const fields = ['slotProxies', 'slotModes'];
+      if (!fields.some(k => Object.hasOwn(before?.[k] || {}, slot))) return;
       nc.update(dataDir, (current) => {
-        const ex = { ...current.executors[tool] }, { [slot]: _gone, ...rest } = ex.slotProxies || {};
-        if (Object.keys(rest).length) ex.slotProxies = rest; else delete ex.slotProxies;
+        const ex = { ...current.executors[tool] };
+        for (const field of fields) {
+          const { [slot]: removed, ...rest } = ex[field] || {};
+          if (Object.keys(rest).length) ex[field] = rest; else delete ex[field];
+        }
         return { executors: { ...current.executors, [tool]: ex } };
       }, loop);
     },
@@ -869,13 +912,91 @@ function findChromeExecutable(customPath, { platform = process.platform, env = p
   return candidates.find((p) => fs.statSync(p, { throwIfNoEntry: false })?.isFile()) || '';
 }
 
-async function launchIsolatedBrowser({ dataDir, tool, slot = 'default', proxyUrl = '', url = '', chromeExe = '', timezone = '', country = '', launch = spawn, checkProxy = assertProxyReady, piped = process.platform !== 'win32' }) {
+// 同一隔离窗口只能复用原来的 HTTP 入口。空闲时拒绝所有请求，窗口关闭后回收端口。
+const loginFilters = new Map();
+async function loginListener(profile, alreadyOpen) {
+  const current = profile && loginFilters.get(profile);
+  if (profile && alreadyOpen) {
+    if (!current) throw Object.assign(Error('旧窗口没有启用登录回调保护，请先关闭该账号的隔离窗口'), { status: 409 });
+    return current;
+  }
+  current?.close();
+  const entry = {};
+  const server = http.createServer((req, res) => {
+    res.setHeader('Cache-Control', 'no-store');
+    res.setHeader('Referrer-Policy', 'no-referrer');
+    res.setHeader('Connection', 'close');
+    if (!entry.handle) return res.writeHead(410).end();
+    entry.handle(req, res);
+  });
+  await new Promise((resolve, reject) => {
+    server.once('error', reject);
+    server.listen(0, '127.0.0.1', () => { server.removeListener('error', reject); resolve(); });
+  });
+  entry.host = '127.0.0.1:' + server.address().port;
+  entry.close = () => {
+    clearInterval(entry.reap);
+    if (loginFilters.get(profile) === entry) loginFilters.delete(profile);
+    entry.handle = null;
+    server.close();
+    server.closeAllConnections();
+  };
+  server.once('error', entry.close).unref();
+  if (profile) {
+    loginFilters.set(profile, entry);
+    entry.reap = setInterval(() => {
+      if (!entry.handle && !isolatedBrowserOpen(profile)) entry.close();
+    }, 30000).unref();
+  }
+  return entry;
+}
+
+// 一次性短链只在内存中保留 60 秒。浏览器的 HTTP 入口不接收 CONNECT，也不转发外部 HTTP。
+async function loginLink(target, { callback, userDataDir, alreadyOpen, signal }) {
+  const listener = await loginListener(callback ? userDataDir : null, alreadyOpen);
+  const route = '/go/' + crypto.randomBytes(32).toString('hex');
+  const origin = 'http://' + listener.host, url = origin + route;
+  const expires = Date.now() + 60000;
+  const handle = (req, res) => {
+    if (req.method === 'GET' && req.headers.host === listener.host && (req.url === route || req.url === url)) {
+      if (!target || Date.now() >= expires) return res.writeHead(410).end();
+      const location = target;
+      target = '';
+      return res.writeHead(302, { location }).end();
+    }
+    if (callback && !target) return callback(req, res).catch(() => res.destroy());
+    res.writeHead(404).end();
+  };
+  const close = () => {
+    target = '';
+    clearTimeout(expire); clearTimeout(late);
+    signal?.removeEventListener('abort', close);
+    if (listener.handle !== handle) return;
+    listener.handle = null;
+    if (!callback) listener.close();
+  };
+  const expire = setTimeout(() => { if (target || !callback) close(); }, 60000).unref();
+  const late = setTimeout(close, 15 * 60e3).unref();
+  listener.handle = handle;
+  if (signal?.aborted) { close(); throw Error('本次登录已结束'); }
+  signal?.addEventListener('abort', close, { once: true });
+  return { url, filter: callback && origin, close };
+}
+
+async function launchIsolatedBrowser({ dataDir, tool, slot = 'default', proxyUrl = '', url = '', oauth = false, localCallback = false, signal, dial, chromeExe = '', timezone = '', country = '', launch = spawn, checkProxy = assertProxyReady, piped = process.platform !== 'win32' }) {
   const safeTool = safeSegment(tool, '工具');
   const safeSlot = safeSegment(slot || 'default', '账号');
-  const targetUrl = url || DEFAULT_LOGIN_URLS[safeTool] || 'https://claude.ai';
+  let targetUrl = url || DEFAULT_LOGIN_URLS[safeTool] || 'https://claude.ai';
   try {
     const parsedTarget = new URL(targetUrl);
-    if (!['http:', 'https:'].includes(parsedTarget.protocol)) throw Error();
+    if (!['http:', 'https:'].includes(parsedTarget.protocol) || parsedTarget.username || parsedTarget.password) throw Error();
+    const web = require('../remote/web-login.js');
+    if (oauth) targetUrl = web.authUrl(safeTool, targetUrl);
+    if (parsedTarget.search || parsedTarget.hash) {
+      if (!web.officialUrl(safeTool, parsedTarget)) throw Error();
+      targetUrl = parsedTarget.href;
+      oauth = true;
+    }
   } catch {
     throw Error('登录网址无效');
   }
@@ -892,7 +1013,7 @@ async function launchIsolatedBrowser({ dataDir, tool, slot = 'default', proxyUrl
   // 所有已绑定的代理经本机转接。记录里只写转接地址、脱敏标签和指纹。
   const bridge = require('./exit-bridge.js');
   // Windows 上按进程放行，浏览器不接调试通道（接了 Google 会拒绝登录）；别的系统仍由通道代填转接密码。
-  const server = proxyUrl ? await (piped ? bridge.browserUrl(proxyUrl) : bridge.windowUrl(proxyUrl)) : '';
+  const server = proxyUrl ? await (piped ? bridge.browserUrl(proxyUrl, dial) : bridge.windowUrl(proxyUrl, { dial })) : '';
   const via = server !== proxyUrl ? crypto.createHash('sha256').update(proxyUrl).digest('hex').slice(0, 16) : '';
   const alreadyOpen = isolatedBrowserOpen(userDataDir);
   const cachedGeo = proxyUrl ? cachedExitGeo(dataDir, proxyUrl) : { country: '', timezone: '' };
@@ -916,11 +1037,16 @@ async function launchIsolatedBrowser({ dataDir, tool, slot = 'default', proxyUrl
     if (!writeJson(exitFile, { proxy: server, ...(via && { via, label: pInfo.label }) })) throw Error('无法写入隔离浏览器的出口记录');
   }
   const authenticate = piped && via && !alreadyOpen;
+  const callback = localCallback && !piped ? require('./login-relay.js').localCallback(safeTool, targetUrl) : null;
+  if (!alreadyOpen && !callback) loginFilters.get(userDataDir)?.close();
+  const link = oauth && !authenticate ? await loginLink(targetUrl, { callback, userDataDir, alreadyOpen, signal }) : null;
   const args = [
     `--user-data-dir=${userDataDir}`,
+    ...(link?.filter ? [
+      '--proxy-server=http=' + link.filter + (server ? ';https=' + server + ';socks=' + server : ''),
+      '--proxy-bypass-list=<-loopback>',
+    ] : proxyUrl ? [`--proxy-server=${server}`, '--proxy-bypass-list=localhost;127.0.0.1;::1'] : []),
     ...(proxyUrl ? [
-      `--proxy-server=${server}`,
-      '--proxy-bypass-list=localhost;127.0.0.1;::1',
       ...(pInfo?.isLoopback || via ? ['--host-resolver-rules=MAP * ~NOTFOUND , EXCLUDE 127.0.0.1, EXCLUDE localhost, EXCLUDE ::1'] : []),
       '--force-webrtc-ip-handling-policy=disable_non_proxied_udp',
     ] : []),
@@ -930,21 +1056,25 @@ async function launchIsolatedBrowser({ dataDir, tool, slot = 'default', proxyUrl
     '--disable-background-mode',
     '--disable-features=msEdgeStartupBoost',
     '--disable-sync',
-    ...(authenticate ? ['--remote-debugging-pipe', 'about:blank'] : [targetUrl]),
+    ...(authenticate ? ['--remote-debugging-pipe', 'about:blank'] : [link?.url || targetUrl]),
   ];
-  const env = Object.fromEntries(Object.entries(process.env).filter(([k]) => !/^(?:(?:https?|all|no)_proxy|DEFENDER_UPSTREAM_PROXY)$/i.test(k)));
+  const env = Object.fromEntries(Object.entries(process.env).filter(([k]) =>
+    !/^(?:(?:https?|all|no)_proxy$|DEFENDER_UPSTREAM_PROXY$|VPSC_|ANTHROPIC_|OPENAI_|CLAUDE_CODE_|CODEX_|SSH_|GIT_|NODE_OPTIONS$)|(?:TOKEN|PASSWORD|PRIVATE_KEY|SECRET|API_KEY)(?:$|_)/i.test(k)));
   if (cleanTz) env.TZ = cleanTz;
-  const child = launch(chrome, args, { detached: true, stdio: authenticate ? ['ignore', 'ignore', 'ignore', 'pipe', 'pipe'] : 'ignore', env }); // guard:ok 启动独立 Chrome 图形窗口
-  if (authenticate) bridge.attachBrowser(child, proxyUrl, targetUrl, { timezone: cleanTz });
-  else if (via && !alreadyOpen) bridge.attachWindow(child, proxyUrl);
-  child?.unref?.();
+  try {
+    const child = launch(chrome, args, { detached: true, stdio: authenticate ? ['ignore', 'ignore', 'ignore', 'pipe', 'pipe'] : 'ignore', env }); // guard:ok 启动独立 Chrome 图形窗口
+    if (link) child?.once?.('error', link.close);
+    if (authenticate) bridge.attachBrowser(child, proxyUrl, targetUrl, { timezone: cleanTz });
+    else if (via && !alreadyOpen) bridge.attachWindow(child, proxyUrl);
+    child?.unref?.();
+  } catch (e) { link?.close(); throw e; }
   return {
     ok: true,
     tool: safeTool,
     slot: safeSlot,
     userDataDir,
     proxyLabel: pInfo ? pInfo.label : '',
-    url: targetUrl,
+    ...(oauth ? {} : { url: targetUrl }),
     ...(cleanTz && { timezone: cleanTz }),
     ...(effectiveCountry && { country: effectiveCountry }),
   };
@@ -987,10 +1117,12 @@ function pastedProxy(text) {
   return { urls };
 }
 /** 整理粘贴的地址；没写类型的两种都真连一次，哪种通用哪种，都不通就请用户写明 */
-async function resolvePastedProxy(text, { dial = connectThroughProxy, timeoutMs = 8000 } = {}) {
+// via：装了 AI 专用前置的，认类型也从那里走
+async function resolvePastedProxy(text, { dial = connectThroughProxy, timeoutMs = 8000, via = 0 } = {}) {
   const { urls } = pastedProxy(text);
   if (urls.length === 1) return urls[0];
-  const ok = await Promise.all(urls.map((u) => dial(u, 'ipinfo.io', 443, timeoutMs).then((sock) => { sock?.destroy?.(); return true; }, () => false)));
+  const wrap = (u) => via && !front.isLocal(new URL(u).hostname) ? front.withFront(u, via) : u;
+  const ok = await Promise.all(urls.map((u) => dial(wrap(u), 'ipinfo.io', 443, timeoutMs).then((sock) => { sock?.destroy?.(); return true; }, () => false)));
   const hit = urls.find((_, i) => ok[i]);
   if (!hit) throw Error('没写是哪种代理，按 SOCKS5 和 HTTP 都试了，连不上。请核对地址、账号密码和有没有过期；确定没错就在最前面加上 socks5:// 或 http:// 再存');
   return hit;
@@ -1435,6 +1567,7 @@ module.exports = {
   assertProxyReady,
   assertNoSettingsProxy,
   connectThroughProxy,
+  proxyJsonResponse,
   probeExitIp,
   loginBlocked,
   detectExitIpConflicts,

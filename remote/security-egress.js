@@ -12,10 +12,13 @@ function maskProxy(value) {
   try {
     const url = new URL(raw);
     if (!['http:', 'https:', 'socks5:', 'socks5h:'].includes(url.protocol) || !url.hostname || url.port === '0') return '<invalid-proxy>';
-    if ((url.pathname && url.pathname !== '/') || url.search || url.hash) return '<invalid-proxy>';
+    if ((url.pathname && url.pathname !== '/') || url.search) return '<invalid-proxy>';
+    // 账号绑定可以固定经本机 Clash 中转（local/proxy-front.js 的 #via）；别的 # 后缀仍算格式无效
+    const via = /^#via=127\.0\.0\.1:([1-9]\d{0,4})$/.exec(url.hash)?.[1];
+    if (url.hash && !(Number(via) <= 65535)) return '<invalid-proxy>';
     const port = url.port || (url.protocol.startsWith('socks') ? '1080' : url.protocol === 'https:' ? '443' : '80');
     const host = net.isIP(url.hostname.replace(/^\[|\]$/g, '')) ? '<ip>' : url.hostname;
-    return `${url.protocol}//${host}:${port}`;
+    return `${url.protocol}//${host}:${port}${via ? ` via 127.0.0.1:${via}` : ''}`;
   } catch {
     return '<invalid-proxy>';
   }
@@ -26,6 +29,7 @@ function redactText(value) {
     .replace(/((?:https?|socks5h?):\/\/)[^\s/?#]*@/gi, '$1***@')
     .replace(/((?:proxy-)?authorization\s*:\s*)[^\r\n]*/gi, '$1[redacted]')
     .replace(/\b[0-9a-f]{64}\b/gi, '[redacted]')
+    .replace(/(\b(?:code|state|code_challenge|code_verifier|(?:refresh|access|id)_token|authToken)["']?\s*(?:[=:]|%3d)\s*["']?)[^&\s"']+/gi, '$1[redacted]')
     .replace(/\b((?:api[_-]?key|token|secret|password|passwd)\s*[=:]\s*)[^\s&]+/gi, '$1[redacted]');
 }
 

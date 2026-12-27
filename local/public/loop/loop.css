@@ -696,8 +696,14 @@ html[data-loop] .fl-diff i.tc.wd { color: var(--text-2); }
 .lpa-ipwarn .btn { flex: none; }
 .lp-ipwiz { width: min(640px, 92vw); }
 .lp-ipwiz textarea { width: 100%; box-sizing: border-box; margin-top: 6px; padding: 8px 10px; border: 1px solid var(--line-2); border-radius: var(--radius-control); font: var(--fs-mono)/1.5 var(--mono); color: var(--text); resize: vertical; }
-.lp-ipwiz input[type="number"] { width: 120px; height: var(--control-height); padding: 0 8px; border: 1px solid var(--line-2); border-radius: var(--radius-control); color: var(--text); font: var(--fs-mono) var(--mono); }
-.lpa-wiz-row { display: flex; flex-wrap: wrap; gap: 12px; margin-bottom: 10px; }
+.lpa-wiz-card { margin: 0 0 12px; padding: 12px 14px; border: 1px solid var(--line); border-radius: var(--radius-control); font-size: var(--fs-ui); line-height: 1.7; }
+.lpa-wiz-card h3 { margin: 0 0 4px; font-size: var(--fs-ui); }
+.lpa-wiz-card p { margin: 0 0 8px; }
+.lpa-wiz-card .lp-bug-a { flex-wrap: wrap; }
+.lpa-wiz-step { margin: 0 0 10px; font-size: var(--fs-small); color: var(--muted); }
+.lpa-wiz-in { display: block; margin: 0 0 12px; font-size: var(--fs-ui); color: var(--text-2); }
+.lpa-wiz-foot { margin-top: 14px; }
+.lp-ipwiz input[type="text"] { flex: 1; min-width: 0; height: var(--control-height); padding: 0 8px; border: 1px solid var(--line-2); border-radius: var(--radius-control); color: var(--text); font: var(--fs-mono) var(--mono); }
 .lpa-wiz-ul { margin: 4px 0 8px; padding-left: 18px; font-size: var(--fs-small); line-height: 1.7; }
 .lpa-mdl { font-size: var(--fs-small); color: var(--muted); margin-top: 6px; line-height: 1.6; }
 .lpa-pay { font-size: var(--fs-small); color: var(--text-2); }

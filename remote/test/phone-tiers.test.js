@@ -92,7 +92,7 @@ async function loop(t) {
   const home = temp(t), conf = path.join(home, 'control'), root = path.join(home, 'trusted'), other = path.join(home, 'other');
   for (const d of [conf, root, other]) fs.mkdirSync(d);
   // 与真正的回环一样，电脑登记和节点上报均需明确允许，后面分别模拟两边撤回。
-  require('../platform/index.js').privateWrite(path.join(conf, 'node.json'), JSON.stringify({
+  require('../platform/index.js').privateWrite(path.join(conf, 'node.json'), JSON.stringify({ executors: { codex: {} },
     projects: [{ id: 'demo', path: root, trusted: true }, { id: 'other', path: other }],
   }));
   const sessionCalls = [];
@@ -335,7 +335,7 @@ test('看板列表、待办和详情都带同一条风险提示，改动读取�
 test('真实本机媒体读取校验目录，HEAD、单区间、越界和拒绝访问，吊销中的操作不会进入分发', async t => {
   const { f, call, conf, root, other, input } = await loop(t);
   const register = (pathName, trusted) => require('../platform/index.js').privateWrite(path.join(conf, 'node.json'),
-    JSON.stringify({ projects: [{ id: 'demo', path: pathName, trusted }, { id: 'other', path: other }] }));
+    JSON.stringify({ projects: [{ id: 'demo', path: pathName, trusted }, { id: 'other', path: other }], executors: { codex: {} } }));
   register(root, true);
   const bytes = crypto.randomBytes(512000);
   fs.writeFileSync(path.join(root, '片子.mp4'), bytes);
@@ -416,7 +416,7 @@ test('普通单的批准和拒绝只看单子风险，收回直接开跑的权�
     if (args[0] === file && !withdrawn) {
       withdrawn = true;
       require('../platform/index.js').privateWrite(path.join(conf, 'node.json'),
-        JSON.stringify({ projects: [{ id: 'demo', path: root, trusted: false }] }));
+        JSON.stringify({ projects: [{ id: 'demo', path: root, trusted: false }], executors: { codex: {} } }));
     }
     return bytes;
   });
@@ -453,7 +453,7 @@ test('手机不能把只读旧单变成写单，收紧模式可行，等待读�
   await call('/flow/action', { id: second.id, action: 'cancel' });
   assert.equal((await submit({ mode: 'read', resendOf: second.id }))[1].mode, 'read');
   const replace = (dir, trusted) => require('../platform/index.js').privateWrite(path.join(conf, 'node.json'),
-    JSON.stringify({ projects: [{ id: 'demo', path: dir, trusted }] }));
+    JSON.stringify({ projects: [{ id: 'demo', path: dir, trusted }], executors: { codex: {} } }));
   const during = fn => f.handle('/flow/jobs', 'POST', new URLSearchParams(), async () => { await fn(); return input; }, 'phone');
   folderBlocked(await during(() => replace(root, false)));
   replace(root, true);

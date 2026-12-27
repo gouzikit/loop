@@ -83,7 +83,7 @@ async function setup(t, ai = true) {
   const dir = path.join(HOME, 'state'), root = path.join(HOME, '素材');
   fs.mkdirSync(root); fs.mkdirSync(dir);
   const node = 'local-pc', project = { id: 'movie', path: root, copyIgnored: [], verify: [], executors: ['codex'], trusted: true }; // 手机上的操作要求文件夹已在电脑上允许直接开跑
-  const config = { name: node, projects: [project], executors: {} };
+  const config = { name: node, projects: [project], executors: { codex: {} } };
   platform.privateWrite(path.join(dir, 'node.json'), JSON.stringify(config));
   const load = () => makeFlow({ HOME, CONF_DIR: dir, edition: 'loop', localControl: true }, { offlineExecutors: true, noTimers: true });
   let f = load();

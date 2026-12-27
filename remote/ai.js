@@ -98,7 +98,7 @@ function ai({ HOME, CONF_DIR, NAME_RE, listSlotNames, slotPaths, flow, busyChat,
   const { presets, readKey, storeDir } = require('./opencode-auth.js');
   const authStore = storeDir(HOME, loop && process.env.XDG_DATA_HOME);
   const providerKey = provider => readKey(authStore, provider);
-  const balance = features.quotaProbe && require('./ai-balance.js')({ providerKey, request: balanceRequest });
+  const balance = features.quotaProbe && require('./ai-balance.js')({ confDir: CONF_DIR, providerKey, request: balanceRequest });
   const providerCards = loop && features.loopProviders;
   const cli = tool => platform.accountExecutable(tool, HOME, CONF_DIR);
   const accountDedupe = features.accounts && require('./account-dedupe.js');
@@ -641,8 +641,8 @@ function ai({ HOME, CONF_DIR, NAME_RE, listSlotNames, slotPaths, flow, busyChat,
         killTree: platform.processGroup === false ? platform.killTree : undefined,
         attach: child => slotExit.attachChild(child, loginProxy),
         windowOpen: () => slotExit.windowOpen(CONF_DIR, tool, slot),
-        openUrl: async url => {
-          try { if (!await openLoginWindow(CONF_DIR, tool, slot, { url, always: true })) throw Error('隔离窗口没有打开'); }
+        openUrl: async (url, signal) => {
+          try { if (!await openLoginWindow(CONF_DIR, tool, slot, { url, oauth: true, localCallback: true, signal, always: true })) throw Error('隔离窗口没有打开'); }
           catch (e) {
             if (!loginProxy && e.code === 'NO_BROWSER') e.unsupported = true; // 没绑出口的号可以用平时的浏览器
             throw e;

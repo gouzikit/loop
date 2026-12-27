@@ -134,6 +134,7 @@
   }
 
   // ---- 多账号独立出口（展示脱敏 host:port、出口体检结果与冲突警示） ----
+  const slotFront = (tool, slot) => A.nodeCfg?.executors?.[tool]?.slotFronts?.[slot] || 0; // 经 AI 专用前置走的，是哪个端口
   const slotProxyLabel = (tool, slot) => A.nodeCfg?.executors?.[tool]?.slotProxiesLabels?.[slot] || '';
   const defaultProxyLabel = (tool) => A.nodeCfg?.executors?.[tool]?.proxyLabel || '';
   const shortPort = (label) => (/^(?:127\.0\.0\.1|localhost|\[::1\]):(\d+)$/i.test(label) ? ':' + RegExp.$1 : label);
@@ -155,13 +156,13 @@
       }
       if (p.ok && p.loginWarn) return `<span class="lp-pill warn" title="${esc(p.loginWarn)}">⚠ 登录网站不通</span>`;
       if (p.ok) {
-        const tip = [p.label ? '代理 ' + p.label : '', p.country, p.city, p.org, p.latencyMs ? p.latencyMs + 'ms' : ''].filter(Boolean).join(' · ');
+        const tip = [p.label ? '代理 ' + p.label : '', p.via ? '经 AI 专用前置' : '', p.country, p.city, p.org, p.latencyMs ? p.latencyMs + 'ms' : ''].filter(Boolean).join(' · ');
         return `<span class="lp-pill pos" title="${esc(tip)}">${esc(p.country ? `${p.country} · ${p.ip}` : p.ip)}</span>`;
       }
       if (p.unconfigured) return `<span class="lp-pill warn" title="${esc(p.error || '未绑定专属出口')}">未隔离</span>`;
       return `<span class="lp-pill bad" title="${esc(p.error || '专属代理离线')}">出口离线</span>`;
     }
-    if (lbl) return `<span class="lp-pill" title="${esc(`专属出口 ${lbl}（离线时自动拦截防漏 IP）`)}">出口 ${esc(shortPort(lbl))}</span>`;
+    if (lbl) return `<span class="lp-pill" title="${esc(`专属出口 ${lbl}${slotFront(tool, slot) ? '，经 AI 专用前置' : ''}（离线时自动拦截防漏 IP）`)}">出口 ${esc(shortPort(lbl))}</span>`;
     return '';
   }
 
@@ -551,7 +552,7 @@
     const paygN = PAYG.filter(paygReady).length + (keyOf('custom')?.hasKey && installed('opencode') !== false ? 1 : 0);
     const html = `<div class="lpx lpa">
       <div class="lpa-title"><div><h1>AI 账号</h1><div class="lpa-finding" role="status">${finding()}</div></div>
-        ${ownKeys() ? `<button class="btn" data-lpa="ip-wizard" title="一键生成 Clash Verge 多端口独立 ISP 脚本并绑定到各账号">${I.shield}多号独立 IP</button>` : ''}<button class="btn" data-lpa="refresh">${I.refresh}刷新额度</button><button class="btn primary" data-lpa="add">${I.plus}添加账号</button></div>
+        ${ownKeys() ? `<button class="btn" data-lpa="ip-wizard" title="给每个号配一条自己的住宅 IP">${I.shield}多号独立 IP</button>` : ''}<button class="btn" data-lpa="refresh">${I.refresh}刷新额度</button><button class="btn primary" data-lpa="add">${I.plus}添加账号</button></div>
       ${A.stFailed ? '<p class="lpa-note bad" role="status">这次没读到冷却状态，下面显示的是上次的。点「刷新额度」再试。</p>' : ''}${guide ? accountGuide(closed) : ''}
       <div class="lpa-strip"><span>订阅号 <b>${logged}</b> 个已登录</span><span>按量 <b>${paygN}</b>/${PAYG.length + (ownKeys() ? 1 : 0)} 已就绪</span>
         <span class="lpa-r">${picking() ? '订阅号没指定时按额度自动挑；按量的几家只在派给它们时花钱' : '这个版本不自动挑号'}</span></div>
@@ -641,13 +642,13 @@
     await login(t, v.name, { asked: true });
   }
   // 存下绑定并核验出口
-  async function bindProxy(tool, slot, proxy) {
-    const r = await nodeApi({ action: 'slot-proxy-save', executor: tool, slot, proxy });
+  async function bindProxy(tool, slot, proxy, opt = {}) {
+    const r = await nodeApi({ action: 'slot-proxy-save', executor: tool, slot, proxy, ...opt });
     A.nodeCfg = r?.config || A.nodeCfg;
     delete A.ipProbe[tool + ':' + slot];
     paint();
     if (r?.settingsWarning) toast(r.settingsWarning, 'warn');
-    if (!proxy) return toast(`已清除 ${slot} 的专属代理绑定`, 'ok');
+    if (!proxy && !opt.keep) return toast(`已清除 ${slot} 的专属代理绑定`, 'ok');
     toast(`已绑定 ${slot} → ${r?.label || '专属代理'}，正在核验出口 IP…`, 'ok');
     await probeSlots(tool, [slot]);
   }
@@ -656,19 +657,23 @@
   async function slotProxyEdit(tool, slot) {
     const cur = slotProxyLabel(tool, slot), def = defaultProxyLabel(tool);
     const info = cur ? `当前已绑定专属出口：${cur}（留空保存可取消绑定）。` : (def ? `当前未单独绑定，沿用默认出口 ${def}。` : '当前未绑定专属出口，走系统默认网络。');
+    const front = A.nodeCfg?.frontPort || 0, local = /^(?:socks5:\/\/)?(?:127\.|localhost|\[::1\])/i.test(cur);
     // 只拿得到「主机:端口」（账密和 https 不回显），所以预填的不能原样存回去
     const shown = cur ? (/^socks5:\/\//i.test(cur) ? cur : 'http://' + cur) : '';
     const v = await ask(`设置 ${tool} / ${slot} 的专属代理`, {
       draft: false, // 地址里可能带账密，不留草稿
       text: `${info}${cur ? '\n下面不显示账密。直连代理带账密的，要改就整条重填；不改就原样保存，绑定不动。' : ''}\n绑定后，该账号的派单、Code 对话、额度查询、官方终端登录和隔离浏览器窗口都会强制走此出口；若该端口离线会自动拦截启动以防泄漏 IP（Fail-Closed）。`,
-      fields: [{ name: 'proxy', label: '专属代理地址（HTTP / HTTPS / SOCKS5）', value: shown, placeholder: PROXY_HINT + '（留空清除）' }],
+      fields: [{ name: 'proxy', label: '专属代理地址（HTTP / HTTPS / SOCKS5）', value: shown, placeholder: PROXY_HINT + '（留空清除）' },
+        ...(front ? [{ name: 'front', type: 'checkbox', label: '经 AI 专用前置连（填本机端口时不起作用）', value: !cur || local || Boolean(slotFront(tool, slot)) }] : [])],
       ok: '保存并核验',
     });
     if (!v) return;
-    const raw = (v.proxy || '').trim();
+    const raw = (v.proxy || '').trim(), direct = Boolean(front && !v.front);
+    // 只改了走不走前置：账密不用重填
+    if (cur && raw === shown && front && !local && Boolean(v.front) !== Boolean(slotFront(tool, slot))) return bindProxy(tool, slot, '', { keep: true, direct });
     if (cur && raw === shown) { toast(`${slot} 的绑定没改，正在核验出口 IP…`, 'ok'); return probeSlots(tool, [slot]); }
     if (!cur && !raw) return;
-    await bindProxy(tool, slot, raw);
+    await bindProxy(tool, slot, raw, direct ? { direct } : {});
     // 绑好又核验通过、还没登录的号，接着就登
     const a = (A.lists[tool]?.accounts || []).find((x) => x.slot === slot);
     if (raw && a && !a.loggedIn && exitReady(tool, slot)) await login(tool, slot);
@@ -716,117 +721,205 @@
       }
     } finally { A.ipBusy.delete(busyKey); paint(); }
   }
-  // ---- 多号独立 IP 向导（Clash Verge 脚本生成 + 一键绑定端口） ----
-  const WIZ = { tool: 'claude', script: '', mappings: [], slots: [] };
-  function wizSlotsFor(tool, count) {
-    const existing = (A.lists[tool]?.accounts || []).map((a) => a.slot);
-    const out = existing.slice(0, count);
-    let n = 2;
-    while (out.length < count) {
-      if (!out.includes('default')) { out.push('default'); continue; }
-      const cand = String(n++);
-      if (!out.includes(cand)) out.push(cand);
-    }
+  // ---- 多号独立 IP 向导：先选路线（海外执行机 / 本机专用前置），本机这条三步走完（docs/ai-front.md，后端 exit-wizard.js） ----
+  // text 里有代理账密：只在这个变量和输入框里，关窗就清掉，不进草稿
+  const WIZ = { tool: 'claude', view: '', st: null, hosts: null, file: '', manual: '', text: '', lines: null, slots: [], bound: [], busy: '', err: '', note: '', run: 0, timer: 0 };
+  const wizTools = () => SUBS.filter((p) => installed(p.tool) !== false);
+  const wizAccounts = (tool) => {
+    const wl = A.nodeCfg?.executors?.[tool]?.whitelistProxyLabel || '';
+    return (A.lists[tool]?.accounts || []).filter((a) => !wl || slotProxyLabel(tool, a.slot) !== wl); // 白名单专线的号不动
+  };
+  // 默认只分给还没绑的号，不够就建议新建；已经绑过的要用户自己选
+  function wizAssign(tool, count) {
+    const out = wizAccounts(tool).filter((a) => !slotProxyLabel(tool, a.slot)).map((a) => a.slot).slice(0, count);
+    const taken = new Set([...(A.lists[tool]?.accounts || []).map((a) => a.slot), ...out]);
+    for (let n = 2; out.length < count; n++) if (!taken.has(String(n))) { out.push(String(n)); taken.add(String(n)); }
     return out;
   }
-  function ipWizardOpen(tool) {
-    WIZ.tool = SUBS.some((p) => p.tool === tool) ? tool : 'claude';
-    WIZ.script = ''; WIZ.mappings = [];
-    let d = document.getElementById('lp-ipwiz');
-    if (!d) { d = document.createElement('dialog'); d.id = 'lp-ipwiz'; d.className = 'lp-bug lp-ipwiz'; d.setAttribute('aria-labelledby', 'lp-ipwiz-h'); document.body.append(d); }
-    d.innerHTML = // guard:ok 一次性新建独立 IP 向导弹层
-      `<h2 id="lp-ipwiz-h">多号独立 IP 向导（1 账号 = 1 静态住宅 IP）</h2>
-      <p class="lp-bug-p">把你的静态 ISP 代理每行粘贴一条，回环会自动生成标准化 Clash Verge Rev 全局扩展脚本（含自动故障转移前置、长连接防断流、防 QUIC 漏流与多端口监听），并可一键把本地端口绑定到对应账号。<b>原始代理账密不会存入回环配置</b>。</p>
-      <div class="lpa-wiz-row">
-        <label class="lp-bug-f">适用工具<select id="lp-ipwiz-tool">${SUBS.map((p) => `<option value="${p.tool}"${p.tool === WIZ.tool ? ' selected' : ''}>${esc(p.name)}</option>`).join('')}</select></label>
-        <label class="lp-bug-f">起始本地端口<input id="lp-ipwiz-port" type="number" min="1024" max="65000" value="7898"></label>
-      </div>
-      <label class="lp-bug-f">静态 ISP 代理列表（每行一条，支持 http://账密@IP:端口、socks5://账密@IP:端口 或 IP:端口:账号:密码）
-        <textarea id="lp-ipwiz-in" rows="5" placeholder="socks5://用户名:密码@出口地址:1080&#10;http://127.0.0.1:7891"></textarea></label>
-      <div id="lp-ipwiz-out" class="lp-bug-out"></div>
-      <div class="lp-bug-a">
-        <button type="button" class="btn primary sm" data-wiz="gen">生成 Clash 脚本</button>
-        <button type="button" class="btn sm" data-wiz="copy" hidden>复制 Script.js</button>
-        <button type="button" class="btn sm" data-wiz="save" hidden>下载 Script.js</button>
-        <button type="button" class="btn sm" data-wiz="bind" hidden>一键绑定到账号</button>
-        <span class="lp-grow"></span>
-        <button type="button" class="btn sm ghost" data-wiz="close">关闭</button>
-      </div>`;
-    d.showModal();
-    d.querySelector('#lp-ipwiz-in').focus();
+  const wizNew = (tool, slot) => !(A.lists[tool]?.accounts || []).some((a) => a.slot === slot);
+  const wizDlg = () => document.getElementById('lp-ipwiz');
+  const wizBtn = (k, label, cls = '', extra = '') => `<button type="button" class="btn sm ${cls}" data-wiz="${k}"${extra}${WIZ.busy ? ' disabled' : ''}>${label}</button>`;
+  function wizChoose() {
+    const vps = window.lpVps?.available?.();
+    const hosts = (WIZ.hosts || []).filter((h) => !h.pending);
+    return `<p class="lp-bug-p">每个号固定走自己的住宅 IP。先选一条路：</p>
+      <section class="lpa-wiz-card" aria-label="海外执行机"><h3>海外执行机 <span class="lp-pill pos">推荐</span></h3>
+        <p>租一台便宜的海外 VPS，由它直接连你的住宅代理。不用 Clash，不用机场，代理账密也不经过它们。每单在 Linux 沙箱里跑，登录仍在这台电脑的隔离浏览器里完成。</p>
+        <div class="lp-bug-a">${!vps ? '<span class="muted">这个版本没开执行机功能</span>'
+          : hosts.map((h) => wizBtn('host', `给 ${esc(h.name)} 配账号出口`, 'primary', ` data-name="${esc(h.name)}"`)).join('') + wizBtn('host-add', '添加执行机', hosts.length ? '' : 'primary')}</div></section>
+      <section class="lpa-wiz-card" aria-label="本机专用前置"><h3>本机专用前置</h3>
+        <p>不用 VPS，要有 Clash Verge 和机场。回环在 Clash 里加一条只给 AI 用的线路，和日常上网分开，日常切节点不影响它。装一次就行，以后加号、换代理只要粘贴地址。</p>
+        <p class="muted">注意：http:// 和 socks5:// 代理的账号密码是明文传的，会经过你的机场节点。介意就用 https:// 代理，或者选上面的执行机。</p>
+        <div class="lp-bug-a">${wizBtn('local', '在本机配置')}</div></section>`;
   }
-  // 预览作废：按钮收起来，要重新生成
-  function ipWizardReset(d) {
-    WIZ.script = ''; WIZ.mappings = []; WIZ.slots = [];
-    for (const k of ['copy', 'save', 'bind']) d.querySelector('[data-wiz="' + k + '"]').hidden = true;
+  function wizFront() {
+    const st = WIZ.st, s = st?.script || {}, step = '<p class="lpa-wiz-step">第 1 步，共 3 步：装 AI 专用前置</p>';
+    if (!st) return step + '<p class="lp-bug-p" role="status">正在检测 Clash Verge…</p>';
+    const port = st.port || st.nextPort;
+    if (WIZ.manual) return `${step}<p class="lp-bug-p">把下面这段粘到你的 Clash 全局扩展脚本<b>最后面</b>，保存后重新加载，再点「检测端口」。</p>
+      <pre class="lp-bug-pre" tabindex="0">${esc(WIZ.manual)}</pre><div class="lp-bug-a">${wizBtn('copy', '复制')}${wizBtn('check', '检测端口', 'primary')}</div>`;
+    if (st.port && (s.installed || !s.found)) return `${step}
+      <p class="lp-bug-p" role="status">${st.check?.ok ? `前置正常，端口 127.0.0.1:${esc(port)}${st.users?.length ? `，${st.users.length} 个号在用` : ''}。想换节点，就在 Clash 里给「${esc(st.group)}」选。` : st.check?.up ? `<span class="bad">${esc(st.check.error)}</span>` : `前置已经写好，等 Clash 重新加载。请打开 Clash Verge →「订阅」页，点右上角的「重新激活订阅」；找不到就退出 Clash Verge 再打开。端口 127.0.0.1:${port} 起来后会自动进入下一步。`}</p>
+      ${s.installed && !s.current ? '<p class="lp-bug-p warn">前置的内容有更新，点「更新前置」重写一次。</p>' : ''}
+      <div class="lp-bug-a">${st.check?.ok ? wizBtn('more', '去绑定代理', 'primary') : wizBtn('check', '立即检测', 'primary')}${s.installed && !s.current ? wizBtn('install', '更新前置') : ''}${wizBtn('manual', '改用手动复制')}${wizBtn('remove', '移除前置', 'ghost')}</div>`;
+    const pick = `<label class="lp-bug-f">Script.js 的位置<input id="lp-ipwiz-file" type="text" value="${esc(WIZ.file)}" placeholder="Clash Verge 数据目录\\profiles\\Script.js"></label>`;
+    if (!s.found) return `${step}<p class="lp-bug-p${s.error ? ' bad' : ''}">${s.error ? esc(s.error) : '没找到 Clash Verge。装好并打开过一次后再检测；装在别处的，把 Script.js 的完整路径填在下面。'}</p>${pick}
+      <div class="lp-bug-a">${wizBtn('find', '重新检测', 'primary')}${wizBtn('manual', '改用手动复制')}</div>`;
+    return `${step}<p class="lp-bug-p">找到了 <span class="mono">${esc(s.file)}</span>。确认后回环会：</p>
+      <ul class="lpa-wiz-ul"><li>先把它备份到同一个文件夹，备份不成就不写。</li>
+        <li>在文件最后加一段：线路组「${esc(st.group)}」和本机端口 <span class="mono">127.0.0.1:${esc(port)}</span>，只给回环用。</li>
+        <li>你原来的线路组、规则、DNS 和日常端口都不动${s.custom ? '；你自己写的脚本原样保留' : ''}。以后可以在这里一键移除。</li></ul>
+      <div class="lp-bug-a">${wizBtn('install', '备份并写入', 'primary')}${wizBtn('manual', '改用手动复制')}</div>`;
   }
-  async function ipWizardGen(d) {
-    const tool = d.querySelector('#lp-ipwiz-tool').value;
-    const startPort = Number(d.querySelector('#lp-ipwiz-port').value) || 7898;
-    const text = d.querySelector('#lp-ipwiz-in').value || '';
-    const out = d.querySelector('#lp-ipwiz-out');
-    WIZ.tool = tool; ipWizardReset(d);
-    const gen = WIZ.gen = (WIZ.gen || 0) + 1;
-    try {
-      const r = await nodeApi({ action: 'clash-script-generate', text, startPort });
-      if (gen !== WIZ.gen) return;
-      WIZ.script = r.script || '';
-      WIZ.mappings = r.mappings || [];
-      const targetSlots = WIZ.slots = wizSlotsFor(tool, WIZ.mappings.length);
-      const rows = WIZ.mappings.map((m, i) => `<li><span class="mono">${esc(targetSlots[i])}</span> → <span class="mono">${esc(m.localUrl)}</span> <span class="muted">(${esc(m.type)} · ${esc(m.host)}:${esc(m.port)})</span></li>`).join('');
-      out.innerHTML = // guard:ok 渲染向导结果弹层
-        `<div class="lpa-wiz-res"><p class="lp-bug-p"><b>已生成 ${WIZ.mappings.length} 条独立出口映射：</b></p><ul class="lpa-wiz-ul">${rows}</ul>
-        <p class="lp-bug-p muted">步骤：① 点「复制 Script.js」→ 打开 Clash Verge Rev → 订阅 → 右键「全局扩展脚本」→ 粘贴保存并重启核心；② 点「一键绑定到账号」，回环会自动写入各账号专属端口并体检出口 IP。</p>
-        <details class="lp-bug-pv"><summary>预览生成的 Script.js</summary><pre class="lp-bug-pre" tabindex="0">${esc(WIZ.script)}</pre></details></div>`;
-      for (const k of ['copy', 'save', 'bind']) d.querySelector('[data-wiz="' + k + '"]').hidden = false;
-    } catch (e) {
-      if (gen !== WIZ.gen) return;
-      out.innerHTML = `<p class="lp-bug-p bad" role="alert">${esc(err(e))}</p>`; // guard:ok 渲染向导报错弹层
+  function wizBind() {
+    const L = WIZ.lines, tool = WIZ.tool;
+    const plain = L?.filter((x) => !x.secure).length;
+    return `<p class="lpa-wiz-step">第 2 步，共 3 步：粘贴代理，一个号一条</p>
+      <label class="lp-bug-f">哪一家<select class="lps-sel" id="lp-ipwiz-tool">${wizTools().map((p) => `<option value="${p.tool}"${p.tool === tool ? ' selected' : ''}>${esc(p.name)}</option>`).join('')}</select></label>
+      <label class="lpa-wiz-in">代理商给你的地址，每行一条<textarea id="lp-ipwiz-in" rows="4" spellcheck="false" autocomplete="off" placeholder="socks5://账号:密码@IP:端口&#10;IP:端口:账号:密码"></textarea></label>
+      ${L ? `<div class="lps-list">${L.map((x, i) => { const s = WIZ.slots[i], cur = s && slotProxyLabel(tool, s);
+        const opts = [['', '先不绑'], ...wizAccounts(tool).map((a) => [a.slot, a.slot + (slotProxyLabel(tool, a.slot) ? '（已绑 ' + slotProxyLabel(tool, a.slot) + '）' : '')])];
+        for (const n of WIZ.slots) if (n && !opts.some(([v]) => v === n)) opts.push([n, `新建账号 ${n}`]);
+        return `<div class="lps-li"><span class="mono">${esc(x.label)}</span><span class="muted">${x.type ? esc(x.type) : '类型自动识别'}</span>
+          <select class="lps-sel" data-wiz-slot="${i}" aria-label="第 ${x.line} 行绑到哪个号">${opts.map(([v, l]) => `<option value="${esc(v)}"${v === s ? ' selected' : ''}>${esc(l)}</option>`).join('')}</select>${cur ? '<span class="warn">会换掉现在的绑定</span>' : ''}</div>`; }).join('')}</div>
+        ${plain ? `<p class="lp-bug-p">${plain === L.length ? '这些代理' : `其中 ${plain} 条`}不是 https://，账号密码会明文经过你的机场节点。代理商有 https:// 地址的话优先用它，介意就改用海外执行机。</p>` : ''}` : ''}
+      <div class="lp-bug-a">${L ? wizBtn('bind', '绑定并核验', 'primary') + wizBtn('plan', '重新识别') : wizBtn('plan', '识别', 'primary')}<span class="lp-grow"></span>${wizBtn('front', '前置设置', 'ghost')}</div>`;
+  }
+  function wizResult() {
+    const tool = WIZ.tool, mark = (v, t) => `<span class="lp-pill ${v ? 'pos' : 'bad'}">${v ? '✓' : '✕'} ${t}</span>`;
+    let all = true;
+    const rows = WIZ.bound.map((s) => {
+      const p = A.ipProbe[tool + ':' + s], a = (A.lists[tool]?.accounts || []).find((x) => x.slot === s), ok = exitReady(tool, s);
+      if (!ok) all = false;
+      const why = !p ? '' : !p.ok ? p.error : p.isIPv6 ? '出口是 IPv6，账号要固定在一个 IPv4 上' : p.regionWarn || (p.duplicateWith?.length ? `和 ${p.duplicateWith.join('、')} 是同一个 IP` : p.loginWarn) || '';
+      return `<div class="lps-li"><b>${esc(s)}</b>${p ? `<span class="mono">${esc(p.ip || '')}</span>${mark(p.ok && !p.isIPv6, 'IPv4 出口')}${mark(p.ok && !p.regionWarn, '地区')}${mark(p.ok && !p.duplicateWith?.length, '不重复')}${mark(p.ok && !p.loginWarn, '登录网站')}` : '<span class="muted">还没核验</span>'}
+        <span class="lps-acts">${a?.loggedIn ? '<span class="lp-pill pos">已登录</span>' : ok ? wizBtn('login', '登录', 'primary', ` data-slot="${esc(s)}"`) : ''}</span>${why ? `<p class="lp-bug-p bad">${esc(why)}</p>` : ''}</div>`;
+    }).join('');
+    return `<p class="lpa-wiz-step">第 3 步，共 3 步：核验和登录</p><div class="lps-list">${rows}</div>
+      <p class="lp-bug-p" role="status">${WIZ.busy ? '' : all ? '全部通过。没登录的号点「登录」，会打开它专用的隔离浏览器。' : '没通过的号先别登录，按提示处理后再核验。'}</p>
+      <div class="lp-bug-a">${wizBtn('probe', '重新核验', all ? '' : 'primary')}${wizBtn('more', '再绑几条')}</div>`;
+  }
+  function wizPaint() {
+    const d = wizDlg(); if (!d) return;
+    const body = WIZ.view === 'front' ? wizFront() : WIZ.view === 'bind' ? wizBind() : WIZ.view === 'result' ? wizResult() : wizChoose();
+    d.innerHTML = // guard:ok 向导换步骤时整块重画；输入框的内容单独放回
+      `<h2 id="lp-ipwiz-h" tabindex="-1">多号独立 IP</h2>${body}
+      ${WIZ.err ? `<p class="lp-bug-p bad" role="alert">${esc(WIZ.err)}</p>` : ''}${WIZ.busy || WIZ.note ? `<p class="lp-bug-p" role="status">${esc(WIZ.busy || WIZ.note)}</p>` : ''}
+      <div class="lp-bug-a lpa-wiz-foot">${WIZ.view !== 'choose' ? wizBtn('choose', '重新选路线', 'ghost') : ''}<span class="lp-grow"></span><button type="button" class="btn sm ghost" data-wiz="close">关闭</button></div>`;
+    const t = d.querySelector('#lp-ipwiz-in'); if (t) t.value = WIZ.text;
+  }
+  // 换步骤：旧步骤还没回来的结果作废
+  function wizGo(view, note = '') {
+    clearTimeout(WIZ.timer); WIZ.run++;
+    Object.assign(WIZ, { view, err: '', note, busy: '' });
+    wizPaint(); wizDlg()?.querySelector('#lp-ipwiz-h')?.focus?.();
+  }
+  async function wizDo(busy, fn) {
+    if (WIZ.busy) return;
+    const run = WIZ.run;
+    Object.assign(WIZ, { busy, err: '', note: '' }); wizPaint();
+    try { await fn(() => run === WIZ.run); } catch (e) { if (run === WIZ.run) WIZ.err = err(e); }
+    finally { if (run === WIZ.run) { WIZ.busy = ''; wizPaint(); } }
+  }
+  // 等 Clash 重新加载：窗口开着就每 3 秒看一次，起来了自动进下一步
+  async function wizCheck(quiet) {
+    clearTimeout(WIZ.timer);
+    const run = WIZ.run, st = await nodeApi({ action: 'exit-status', ...(WIZ.file && { file: WIZ.file }) });
+    if (run !== WIZ.run || WIZ.view !== 'front') return;
+    const seen = JSON.stringify(WIZ.st) !== JSON.stringify(st); WIZ.st = st;
+    if (st.port && st.check?.ok && (st.script?.current || !st.script?.installed)) return wizGo('bind', '前置已就绪。');
+    if (!quiet || seen) wizPaint();
+    if (st.port && wizDlg()?.open) WIZ.timer = setTimeout(() => wizCheck(true).catch(() => { /* 下次点检测再看 */ }), 3000);
+  }
+  async function ipWizardOpen(tool) {
+    let d = wizDlg();
+    if (!d) {
+      d = document.createElement('dialog'); d.id = 'lp-ipwiz'; d.className = 'lp-bug lp-ipwiz'; d.setAttribute('aria-labelledby', 'lp-ipwiz-h'); d.dataset.nodraft = '1';
+      d.addEventListener('close', () => { clearTimeout(WIZ.timer); WIZ.run++; Object.assign(WIZ, { text: '', lines: null, slots: [], manual: '', busy: '' }); d.innerHTML = ''; }); // guard:ok 关窗清掉粘贴的账密
+      document.body.append(d);
     }
+    Object.assign(WIZ, { tool: wizTools().some((p) => p.tool === tool) ? tool : wizTools()[0]?.tool || 'claude', st: null, hosts: null, file: '', manual: '', text: '', lines: null, slots: [], bound: [] });
+    wizGo('choose'); d.showModal();
+    if (window.lpVps?.available?.()) try { const run = WIZ.run, r = await api('/api/vps-hosts'); if (run === WIZ.run) { WIZ.hosts = r.list || []; wizPaint(); } } catch { /* 读不到就只给「添加执行机」 */ }
   }
-  async function ipWizardBind(d) {
-    if (!WIZ.mappings.length) return;
-    const { tool, slots: targetSlots, mappings } = WIZ; // 照预览的来，不重新算
-    const plain = (u) => String(u || '').replace(/^http:\/\//i, ''), def = defaultProxyLabel(tool);
-    const lines = targetSlots.map((s, i) => { const old = slotProxyLabel(tool, s), to = plain(mappings[i].localUrl); return `${s}：${old && old !== to ? `${old} → ${to}（覆盖原来的绑定）` : to}`; });
-    const yes = await ask(`把 ${mappings.length} 个出口绑到 ${tool} 的账号？`, {
-      text: `${lines.join('\n')}\n这一家的默认出口${def && def !== plain(mappings[0].localUrl) ? `从 ${def} ` : ''}改成 ${plain(mappings[0].localUrl)}：没单独绑定的号会走它。`, ok: '绑定' });
-    if (!yes || mappings !== WIZ.mappings) return;
-    const slotProxies = {};
-    WIZ.mappings.forEach((m, i) => { slotProxies[targetSlots[i]] = m.localUrl; });
-    const r = await nodeApi({ action: 'slot-proxy-save-batch', executor: tool, slotProxies, defaultProxy: WIZ.mappings[0].localUrl });
-    A.nodeCfg = r?.config || A.nodeCfg;
-    for (const s of targetSlots) delete A.ipProbe[tool + ':' + s];
-    paint();
-    if (r?.settingsWarning) toast(r.settingsWarning, 'warn');
-    toast(`已绑定 ${targetSlots.length} 个账号端口（${targetSlots.map((s, i) => s + ':' + WIZ.mappings[i].localPort).join('、')}），正在体检出口 IP…`, 'ok');
-    d.close();
-    const existing = (A.lists[tool]?.accounts || []).map((a) => a.slot);
-    const toProbe = targetSlots.filter((s) => existing.includes(s));
-    if (toProbe.length) await probeSlots(tool, toProbe);
+  async function ipWizardAct(k, b = { dataset: {} }) {
+    const d = wizDlg(), tool = WIZ.tool;
+    const area = d?.querySelector('#lp-ipwiz-in'); if (area) WIZ.text = area.value;
+    if (k === 'close') return d.close();
+    if (k === 'host' || k === 'host-add') { d.close(); return k === 'host' ? window.lpVps.exits(b.dataset.name) : window.lpVps.add(); }
+    if (k === 'choose') return wizGo('choose');
+    if (k === 'copy') return copyText(WIZ.manual);
+    if (k === 'local' || k === 'front') {
+      WIZ.st = null; WIZ.manual = ''; wizGo('front');
+      if (k === 'local') return wizDo('', () => wizCheck());
+      return wizDo('', async (live) => { const st = await nodeApi({ action: 'exit-status' }); if (live()) WIZ.st = st; });
+    }
+    if (k === 'find') { WIZ.file = (d.querySelector('#lp-ipwiz-file')?.value || '').trim().replace(/^"(.*)"$/, '$1'); return wizDo('正在检测…', () => wizCheck()); }
+    if (k === 'check') return wizDo('正在检测…', async () => { await wizCheck(); if (WIZ.view === 'front' && !WIZ.st?.check?.up) WIZ.note = '端口还没起来。确认 Clash Verge 开着，并且重新激活过订阅。'; });
+    if (k === 'install' || k === 'manual') return wizDo(k === 'install' ? '正在备份并写入…' : '', async (live) => {
+      const st = WIZ.st, r = await nodeApi({ action: 'exit-install', port: st.port || st.nextPort, ...(k === 'manual' ? { manual: true } : { hash: st.script.hash, ...(WIZ.file && { file: WIZ.file }) }) });
+      A.nodeCfg = r.config || A.nodeCfg;
+      if (!live()) return;
+      if (k === 'manual') WIZ.manual = r.text;
+      await wizCheck();
+      if (WIZ.view === 'front' && r.backup) WIZ.note = `已写入。原文件备份在 ${r.backup}`;
+    });
+    if (k === 'remove') {
+      if (!await ask('移除 AI 专用前置？', { text: '会先备份，再从 Script.js 里删掉回环加的那一段，别的内容不动。之后在 Clash Verge 里重新激活一次订阅。', ok: '移除' })) return;
+      return wizDo('正在移除…', async (live) => {
+        const r = await nodeApi({ action: 'exit-remove', hash: WIZ.st?.script?.hash || '', ...(WIZ.file && { file: WIZ.file }) });
+        A.nodeCfg = r.config || A.nodeCfg;
+        if (live()) wizGo('choose', r.backup ? `已从脚本里移除。请在 Clash Verge 里重新激活一次订阅，端口才会关掉。原文件备份在 ${r.backup}` : '已移除。');
+      });
+    }
+    if (k === 'plan') return wizDo('正在识别…', async (live) => {
+      const r = await nodeApi({ action: 'exit-plan', text: WIZ.text });
+      if (live()) { WIZ.lines = r.lines; WIZ.slots = wizAssign(tool, r.lines.length); }
+    });
+    if (k === 'bind') {
+      const slots = WIZ.slots.slice(), picked = slots.filter(Boolean), over = picked.filter((s) => slotProxyLabel(tool, s));
+      if (over.length && !await ask(`换掉 ${over.length} 个号现在的代理？`, { text: over.map((s) => `${s}：现在是 ${slotProxyLabel(tool, s)}`).join('\n'), ok: '换掉' })) return;
+      return wizDo('正在绑定并核验，大约半分钟…', async (live) => {
+        const r = await nodeApi({ action: 'exit-bind', executor: tool, text: WIZ.text, slots });
+        A.nodeCfg = r.config || A.nodeCfg;
+        const failed = [];
+        for (const s of r.bound) if (wizNew(tool, s)) {
+          try { await vps(tool === 'claude' ? '/accounts' : '/ai/accounts', { method: 'POST', body: { tool, name: s } }); (A.lists[tool] ||= { accounts: [] }).accounts.push({ slot: s, loggedIn: false }); }
+          catch (e) { failed.push(`${s}：${err(e)}`); }
+        }
+        if (r.settingsWarning) toast(r.settingsWarning, 'warn');
+        dispatchEvent(new Event('lp:acct'));
+        if (!live()) return;
+        Object.assign(WIZ, { bound: r.bound, text: '', lines: null, slots: [] }); wizGo('result');
+        if (failed.length) WIZ.err = '代理绑好了，但账号没建成：' + failed.join('；');
+        await wizProbe();
+      });
+    }
+    if (k === 'probe') return wizProbe();
+    if (k === 'more') return wizGo('bind');
+    if (k === 'login') { await login(tool, b.dataset.slot, { asked: true }); await load(true); return wizPaint(); }
   }
-  // 换了适用工具，预览里的账号就不对了：作废，重新生成
+  // 同家绑过出口的号一起测：不比对就发现不了共用 IP
+  async function wizProbe() {
+    const tool = WIZ.tool, keep = WIZ.err;
+    for (const s of WIZ.bound) delete A.ipProbe[tool + ':' + s];
+    const rest = Object.keys(A.nodeCfg?.executors?.[tool]?.slotProxiesLabels || {}).filter((s) => !WIZ.bound.includes(s));
+    await wizDo('正在核验：出口 IP、地区、有没有重复、登录网站…', () => probeSlots(tool, [...WIZ.bound, ...rest].slice(0, 20)));
+    if (keep) { WIZ.err ||= keep; wizPaint(); }
+  }
   document.addEventListener('change', (e) => {
-    if (e.target?.id !== 'lp-ipwiz-tool') return;
-    const d = document.getElementById('lp-ipwiz'), had = WIZ.script;
-    WIZ.gen = (WIZ.gen || 0) + 1; ipWizardReset(d);
-    d.querySelector('#lp-ipwiz-out').innerHTML = had ? '<p class="lp-bug-p" role="status">换了工具，请重新生成一次。</p>' : ''; // guard:ok 固定文字
+    if (!e.target?.closest?.('#lp-ipwiz')) return;
+    if (e.target.id === 'lp-ipwiz-tool') { WIZ.text = wizDlg().querySelector('#lp-ipwiz-in').value; WIZ.tool = e.target.value; if (WIZ.lines) WIZ.slots = wizAssign(WIZ.tool, WIZ.lines.length); wizPaint(); }
+    else if (e.target.dataset.wizSlot !== undefined) { WIZ.text = wizDlg().querySelector('#lp-ipwiz-in').value; WIZ.slots[Number(e.target.dataset.wizSlot)] = e.target.value; wizPaint(); }
+  });
+  document.addEventListener('input', (e) => { // 改了粘贴的内容，识别结果就不对了
+    if (e.target?.id !== 'lp-ipwiz-in' || !WIZ.lines) return;
+    const at = e.target.selectionStart; WIZ.text = e.target.value; WIZ.lines = null; WIZ.slots = []; wizPaint();
+    const t = wizDlg().querySelector('#lp-ipwiz-in'); t.focus(); t.setSelectionRange?.(at, at);
   });
   document.addEventListener('click', (e) => {
-    const b = e.target.closest?.('#lp-ipwiz [data-wiz]'); if (!b) return;
-    const d = document.getElementById('lp-ipwiz'), k = b.dataset.wiz;
-    if (k === 'close') return d.close();
-    if (k === 'gen') return ipWizardGen(d);
-    if (!WIZ.script) return;
-    if (k === 'copy') return copyText(WIZ.script);
-    if (k === 'save') {
-      const url = URL.createObjectURL(new Blob([WIZ.script], { type: 'text/javascript;charset=utf-8' }));
-      const a = Object.assign(document.createElement('a'), { href: url, download: 'clash-verge-multi-isp-script.js' });
-      document.body.append(a); a.click(); a.remove();
-      setTimeout(() => URL.revokeObjectURL(url), 10e3);
-      return toast('已下载 clash-verge-multi-isp-script.js', 'ok');
-    }
-    if (k === 'bind') return ipWizardBind(d).catch((x) => toast(err(x), 'err'));
+    const b = e.target.closest?.('#lp-ipwiz [data-wiz]'); if (!b || b.disabled) return;
+    ipWizardAct(b.dataset.wiz, b).catch((x) => toast(err(x), 'err'));
   });
   const ACT = {
     refresh: () => load(true),

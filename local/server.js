@@ -163,6 +163,7 @@ function localFlowLink(b) {
 function sshArgs(extra) {
   return [
     '-F', hostKeys ? hostKeys.config : 'none', '-i', expandHome(cfg.identityFile), '-p', String(cfg.port),
+    '-o', 'ForwardAgent=no', '-o', 'ForwardX11=no',
     '-o', 'IdentitiesOnly=yes', '-o', 'BatchMode=yes', '-o', 'StrictHostKeyChecking=yes',
     '-o', 'ConnectTimeout=20', '-o', 'ServerAliveInterval=10', '-o', 'ServerAliveCountMax=3',
     '-o', 'Compression=no', '-o', 'LogLevel=ERROR',
@@ -876,7 +877,12 @@ async function handle(req, res, u, uploadTimer) {
         if (b.action === 'add-status') return json(res, 200, vpsHosts.addStatus(b.id));
         if (b.action === 'toggle') return json(res, 200, { list: vpsHosts.toggle(b.name, b.on === true) });
         if (b.action === 'update') return json(res, 200, await vpsHosts.update(b.name));
-        if (b.action === 'remove') { const r = await vpsHosts.remove(b.name, { wipe: b.wipe === true }); vpsLogin.forget(b.name); return json(res, 200, r); }
+        if (b.action === 'remove') {
+          const r = await vpsHosts.remove(b.name, { wipe: b.wipe === true });
+          const warning = vpsLogin.forget(b.name);
+          if (warning) r.warning = [r.warning || r.note, warning].filter(Boolean).join('。');
+          return json(res, 200, r);
+        }
         if (b.action === 'login') return json(res, 200, await vpsExits.login(b.name, b.executor, b.slot, { terminal: b.terminal === true }));
         if (b.action === 'login-status') return json(res, 200, vpsExits.loginStatus(b.name, b.executor, b.slot));
         if (b.action === 'exits-get') return json(res, 200, await vpsExits.get(b.name));

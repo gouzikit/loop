@@ -97,3 +97,29 @@ test('Guard preserves malformed settings and hook checks hosts without local DNS
     if (status === 2) assert.equal(JSON.parse(result.stdout).hookSpecificOutput.permissionDecision, 'deny');
   }
 });
+
+test('工作区包含家目录时仍保护命名 Codex 和反重力资料，无法解析的路径一律拒绝', async t => {
+  const { evaluateToolCall } = await import('../workspace-sandbox-guard.mjs');
+  const home = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'guard-accounts-')));
+  t.after(() => fs.rmSync(home, { recursive: true, force: true }));
+  const ctx = { homeDir: home, env: { CLAUDE_CONFIG_DIR: path.join(home, '.claude') } };
+  const policy = { version: 1, mode: 'cwd', extraReadOnlyRoots: [], trustedMcpTools: [], slots: {} };
+  const check = (tool_name, tool_input) => evaluateToolCall({ tool_name, cwd: home, tool_input }, policy, ctx);
+  for (const dir of ['.codex-other', '.agy-homes']) {
+    const file_path = path.join(home, dir, 'notes.txt');
+    assert.equal(check('Read', { file_path }).allow, false);
+    assert.equal(check('Write', { file_path }).allow, false);
+    assert.equal(check('Bash', { command: 'cat ' + dir + '/notes.txt' }).allow, false);
+  }
+  const file_path = path.join(home, 'new.txt');
+  assert.equal(check('Write', { file_path }).allow, true);
+  const real = fs.realpathSync;
+  for (const code of ['EACCES', 'EIO', 'ELOOP']) {
+    const broken = t.mock.method(fs, 'realpathSync', (file, ...args) => {
+      if (file === file_path) throw Object.assign(Error('fixture'), { code });
+      return real(file, ...args);
+    });
+    assert.equal(check('Write', { file_path }).allow, false);
+    broken.mock.restore();
+  }
+});

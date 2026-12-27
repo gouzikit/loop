@@ -122,3 +122,35 @@ test('Kimi 国内站和 DeepSeek 拒绝重定向、超时、非 200 与坏响应
   }
   assert.ok(!logs.join('\n').includes(marker));
 });
+
+test('余额查询先过出口门禁，代理失败绝不改走直连，旧缓存不能掩盖强制策略', async t => {
+  const nc = require('../../local/node-config.js'), http = require('node:http');
+  let direct = 0, cfg = { executors: { opencode: {} } };
+  t.mock.method(nc, 'read', () => cfg);
+  const make = () => makeBalance({ confDir: 'fixture', providerKey: () => 'fixture', request: async () => {
+    direct++;
+    return { status: 401 };
+  } });
+  const query = make();
+  assert.equal((await query('deepseek')).error, 'invalid_key');
+  cfg.requireSlotProxy = true;
+  await assert.rejects(query('deepseek'), e => e.status === 503);
+  assert.equal(direct, 1);
+  const targets = [];
+  const proxy = http.createServer();
+  proxy.on('connect', (req, socket) => {
+    targets.push([req.url, Boolean(req.headers.authorization)]);
+    socket.end('HTTP/1.1 502 Bad Gateway\r\n\r\n');
+  });
+  await new Promise(resolve => proxy.listen(0, '127.0.0.1', resolve));
+  t.after(() => proxy.close());
+  cfg.executors.opencode.proxy = 'http://127.0.0.1:' + proxy.address().port;
+  await assert.rejects(make()('deepseek'), e => e.status === 503);
+  cfg.requireSlotProxy = false;
+  assert.equal((await make()('deepseek')).error, 'network_error');
+  cfg.requireSlotProxy = true;
+  cfg.executors.opencode.slotProxies = { default: cfg.executors.opencode.proxy };
+  assert.equal((await make()('moonshotai-cn')).error, 'network_error');
+  assert.deepEqual(targets, [['api.deepseek.com:443', false], ['api.moonshot.cn:443', false]]);
+  assert.equal(direct, 1);
+});

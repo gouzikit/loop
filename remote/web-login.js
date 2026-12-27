@@ -21,8 +21,9 @@ const failure = (value) => redactText(String(value?.message || value || '没有�
 function checkUrl(hosts, value) {
   let url, back;
   try { url = new URL(value); back = new URL(url.searchParams.get('redirect_uri')); } catch { throw unsupported('官方程序给的登录网址看不懂'); }
-  if (url.protocol !== 'https:' || url.username || url.password || !hosts.includes(url.hostname) ||
-      back.protocol !== 'http:' || !LOOPBACK.has(back.hostname) || !back.port || back.username || back.password) throw unsupported('官方程序给的登录网址不对');
+  if (url.protocol !== 'https:' || url.username || url.password || url.port || !hosts.includes(url.hostname) ||
+      url.searchParams.getAll('redirect_uri').length !== 1 || back.hash || back.pathname.startsWith('//') ||
+      back.protocol !== 'http:' || !LOOPBACK.has(back.hostname) || !Number(back.port) || back.username || back.password) throw unsupported('官方程序给的登录网址不对');
   return url.href;
 }
 
@@ -82,6 +83,9 @@ const FLOWS = {
 };
 
 const authUrl = (tool, value) => checkUrl(FLOWS[tool]?.hosts || [], value);
+function officialUrl(tool, url) {
+  return url.protocol === 'https:' && !url.username && !url.password && !url.port && FLOWS[tool]?.hosts?.includes(url.hostname);
+}
 const supports = (tool, version) => Object.hasOwn(FLOWS, tool) && FLOWS[tool].args(version).length > 0;
 
 /**
@@ -94,12 +98,13 @@ function login({ tool, bin, version, env, cwd, openUrl, windowOpen = () => true,
     const flow = FLOWS[tool];
     if (!supports(tool, version) || !bin) return reject(unsupported('这个程序不支持网页登录'));
     let child, talk, over = false, opened = false, watch = null, seen = false, closedAt = 0, buf = '';
-    const timers = [];
+    const timers = [], session = new AbortController();
     const stop = () => { try { killTree ? killTree(child.pid) : child.kill(); } catch { /* 已退出 */ } };
     function finish(error) {
       if (over) return;
       over = true;
       timers.forEach(clearTimeout); clearInterval(watch);
+      session.abort();
       if (error) { try { talk?.cancel?.(); } catch { /* 正在退出 */ } }
       if (child?.pid && child.exitCode === null && child.signalCode === null) {
         // 先关输入让它自己收尾，不走再结束整棵进程树。
@@ -124,7 +129,7 @@ function login({ tool, bin, version, env, cwd, openUrl, windowOpen = () => true,
         let url;
         try { url = checkUrl(flow.hosts, value); } catch (e) { return finish(e); }
         opened = true; clearTimeout(timers[0]);
-        Promise.resolve().then(() => openUrl(url)).then(() => {
+        Promise.resolve().then(() => openUrl(url, session.signal)).then(() => {
           if (over) return;
           onStage('waiting');
           watch = setInterval(() => {
@@ -161,4 +166,4 @@ function login({ tool, bin, version, env, cwd, openUrl, windowOpen = () => true,
   });
 }
 
-module.exports = { login, supports, checkUrl, authUrl, TIMING };
+module.exports = { login, supports, checkUrl, authUrl, officialUrl, TIMING };

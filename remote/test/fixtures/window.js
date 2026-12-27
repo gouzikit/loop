@@ -27,7 +27,7 @@ function approvedCodeRunner(options) {
   return { ...runner,
     startTurn(spec, cfg) {
       name = cfg.name || 'test-node';
-      runner.startTurn(signed('code-turn', spec), { ...cfg, name });
+      runner.startTurn(signed('code-turn', spec), { executors: { codex: {} }, ...cfg, name });
     },
     applyDecisions(ds) { runner.applyDecisions(ds.map(d => signed('code-decision', d))); }
   };

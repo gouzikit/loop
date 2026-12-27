@@ -55,7 +55,7 @@ function transfer(host, request, { config } = {}) {
     (source + '\nreceiveUpdate().catch(() => { process.exitCode = 1; });').replace(/'/g, "'\\''") + "'";
   const ssh = process.platform === 'win32' ? path.join(process.env.SystemRoot || 'C:\\Windows', 'System32/OpenSSH/ssh.exe') : '/usr/bin/ssh';
   return new Promise((resolve, reject) => {
-    const child = spawn(ssh, [...(config ? ['-F', config] : []), '-T','-o','BatchMode=yes','-o','StrictHostKeyChecking=yes','-o','ClearAllForwardings=yes',
+    const child = spawn(ssh, [...(config ? ['-F', config] : []), '-T','-o','ForwardAgent=no','-o','ForwardX11=no','-o','BatchMode=yes','-o','StrictHostKeyChecking=yes','-o','ClearAllForwardings=yes',
       '-o','ConnectTimeout=10','-l','root','--',host,command], { stdio: ['pipe','ignore','ignore'], windowsHide: true, timeout: 240000, env: sshEnv() });
     child.stdin.on('error', () => {});
     child.once('error', () => reject(Error('无法启动 SSH 客户端')));

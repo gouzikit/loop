@@ -360,15 +360,19 @@ test('隔离窗口的线：只放开这一条本机转发，用自管的配置�
   const { h, ssh } = setup(t, {});
   assert.throws(() => h.openBridge('exec-a', 41001, '/x.sock'), /没有这台执行机/);
   await h.add({ ...base }, () => {});
-  h.openBridge('exec-a', 41001, '/x.sock');
+  const socket = '/home/worker/.vpsc-node/login-0123456789abcdef.sock';
+  assert.throws(() => h.openBridge('exec-a', 41001, '/x.sock'), /转接路径/);
+  assert.throws(() => h.openBridge('exec-a', -1, socket), /端口/);
+  h.openBridge('exec-a', 41001, socket);
   const c = ssh.calls.at(-1), i = c.args.indexOf('-L');
   assert.deepEqual(c.args.slice(0, 2), ['-F', h.sshConfig()]);
-  assert.equal(c.args[i + 1], '127.0.0.1:41001:/x.sock'); assert.equal(c.args.filter((a) => /^-[LRD]$/.test(a)).length, 1);
+  assert.equal(c.args[i + 1], '127.0.0.1:41001:' + socket); assert.equal(c.args.filter((a) => /^-[LRD]$/.test(a)).length, 1);
+  assert.ok(c.args.includes('ForwardAgent=no') && c.args.includes('ForwardX11=no'));
   assert.ok(c.args.includes('ClearAllForwardings=no') && c.args.includes('ExitOnForwardFailure=yes'));
   assert.equal(c.args.at(-2), 'vpsc-exec-a'); assert.match(c.args.at(-1), /^runuser -u worker -- .*VPSC_BRIDGE_UP/s);
   h.stop();
   assert.equal(c.killed, true);
-  h.openBridge('exec-a', 41002, '/y.sock');
+  h.openBridge('exec-a', 41002, socket);
   const again = ssh.calls.at(-1);
   await h.remove('exec-a');
   assert.equal(again.killed, true);
@@ -408,4 +412,18 @@ test('登录终端：用自管的 ssh_config 和别名连，执行机那头带 -
   info = { online: true, codeMismatch: true };
   await assert.rejects(h.openLogin('exec-a', 'claude', '2'), /还没更新到/);
   assert.equal(opened.length, 1);
+});
+
+test('所有 SSH 入口显式禁止 Agent 和 X11，完整回收包含反重力资料，公开路由示例已脱敏', () => {
+  const worker = require('../platform/worker-ssh.js');
+  const server = fs.readFileSync(path.join(__dirname, '../../local/server.js'), 'utf8');
+  const args = server.slice(server.indexOf('function sshArgs('), server.indexOf('let crashes'));
+  for (const source of [args, worker.transfer.toString(), worker.slotLoginArgs.toString(), worker.loginTerminal.toString()]) {
+    assert.match(source, /ForwardAgent=no/);
+    assert.match(source, /ForwardX11=no/);
+  }
+  assert.ok(require('../platform/vps-remote.js').WIPE.split(' ').includes('/home/worker/.agy-homes'));
+  const note = fs.readFileSync(path.join(__dirname, '../../tools/direct-route.ps1'), 'utf8').split('\n')[3];
+  assert.ok(note.includes('203.0.113.10'));
+  assert.ok(!/(?:\d{1,3}\.){3}\d{1,3}/.test(note.replace('203.0.113.10', '')));
 });
