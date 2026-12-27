@@ -18,6 +18,8 @@ const fsp = fs.promises;
 const path = require('path');
 const { loadJsonState, isRows, appendJsonLine } = require('./jsonfile.js');
 const { category } = require('./flow-size.js');
+const classify = require('./flow-classify.js');
+const cliBins = require('./cli-bins.js');
 const picker = require('./flow-chat-pick.js');
 const codeFork = require('./code-fork.js');
 const slotExit = require('./slot-exit.js');
@@ -197,14 +199,8 @@ module.exports = function flowChat({ HOME, CONF_DIR, NAME_RE, accounts, usage, l
     if (r !== HOME && !r.startsWith(HOME + '/')) throw new Error('目录要在主目录里：' + r);
     return r;
   }
-  // Windows：npm 装的只在 PATH 上放 claude.cmd（不经 shell 起不了），真程序在包里的 bin\claude.exe；和 local/node-config.js 同一张表
-  function winClaude() {
-    const apps = path.join(process.env.LOCALAPPDATA || path.join(os.homedir(), 'AppData', 'Local'), 'Programs');
-    return [...(process.env.PATH || '').split(path.delimiter).filter(path.isAbsolute).map((x) => path.join(x, 'claude.exe')),
-      path.join(os.homedir(), '.local', 'bin', 'claude.exe'), path.join(apps, 'claude-code', 'claude.exe'),
-      path.join(apps, 'claude-code', 'node_modules', '@anthropic-ai', 'claude-code', 'bin', 'claude.exe')];
-  }
-  const claudeBin = () => binOverride || (WIN ? winClaude() : [path.join(HOME, '.local/bin/claude'), '/usr/local/bin/claude'])
+  // Windows 的安装位置表在 cli-bins.js，和节点设置同一张
+  const claudeBin = () => binOverride || (WIN ? cliBins.candidates('claude') : [path.join(HOME, '.local/bin/claude'), '/usr/local/bin/claude'])
     .find((f) => fs.statSync(f, { throwIfNoEntry: false })?.isFile());
 
   // 工具调用显示成一句人话
@@ -600,7 +596,9 @@ module.exports = function flowChat({ HOME, CONF_DIR, NAME_RE, accounts, usage, l
         if (msg) {
           const last = c.msgs[c.msgs.length - 1];
           const retry = canRetry(msg);
-          if (last && last.role === 'assistant' && last.text.trim() === msg.trim()) { last.role = 'sys'; last.err = !retry; }
+          const login = !retry && classify.needsLogin(msg), said = last && last.role === 'assistant' && last.text.trim() === msg.trim();
+          if (login) { if (said) c.msgs.pop(); push(c, 'sys', classify.loginText('Claude', msg), { err: true, fix: 'login' }); }
+          else if (said) { last.role = 'sys'; last.err = !retry; }
           else if (!retry) push(c, 'sys', msg, { err: true });
           if (!retry && CHAT_MODEL_RE.test(msg)) push(c, 'sys', '这个模型现在用不了：在输入框旁边换个模型（或输入 /model opus），再点「重发」。', { fix: 'model' });
         }

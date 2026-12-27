@@ -5,6 +5,7 @@ const path = require('path');
 const { execFileSync } = require('child_process');
 const execFile = require('node:util').promisify(require('node:child_process').execFile);
 const platform = require('../remote/platform/index.js');
+const cliBins = require('../remote/cli-bins.js');
 const { inside } = platform;
 const ids = ['codex', 'claude', 'agy', 'opencode'];
 const nameOK = name => typeof name === 'string' && /^[\w.-]{1,40}$/.test(name) && !['.', '..', 'vps'].includes(name);
@@ -21,30 +22,12 @@ function autoCap(system = os) {
   return Math.max(1, Math.min(MAX_RUN, Math.floor(cores / 2), Math.floor((memGiB - 2) / 3)));
 }
 const capOf = (cfg, system) => cfg.concurrency > 0 ? cfg.concurrency : autoCap(system);
-// 用户自己装的执行者程序：PATH 上的，再看几个常见安装位置。找不到返回 ''
+// 用户电脑上装好的执行者程序：PATH 上的，再看已知的安装位置（remote/cli-bins.js）。找不到返回 ''
 function userBin(id) {
-  const bases = searchDirs(process.env.PATH);
-  const candidates = bases.map(d => path.join(d, id + (process.platform === 'win32' ? '.exe' : '')));
-  if (process.platform === 'win32') {
-    const apps = path.join(process.env.LOCALAPPDATA || path.join(os.homedir(), 'AppData', 'Local'), 'Programs');
-    if (id === 'opencode') {
-      candidates.push(path.join(apps, 'ai.opencode.desktop', 'resources', 'opencode-cli.exe'));
-      // npm 全局装的：PATH 上只有 opencode.cmd（Node 不经 shell 起不了 .cmd），真程序在平台包的 bin\opencode.exe；官方安装脚本装在 ~\.opencode\bin
-      const g = path.join(process.env.APPDATA || path.join(os.homedir(), 'AppData', 'Roaming'), 'npm', 'node_modules');
-      candidates.push(path.join(g, '@opencode', 'cli', 'node_modules', '@opencode', 'cli-windows-x64', 'bin', 'opencode.exe'),
-        path.join(g, '@opencode', 'cli-windows-x64', 'bin', 'opencode.exe'),
-        path.join(g, 'opencode-ai', 'node_modules', 'opencode-windows-x64', 'bin', 'opencode.exe'),
-        path.join(g, 'opencode-windows-x64', 'bin', 'opencode.exe'), path.join(os.homedir(), '.opencode', 'bin', 'opencode.exe'));
-    }
-    // npm 装的 Claude Code：PATH 上只有 claude.cmd（Node 不经 shell 起不了 .cmd），真程序在包里的 bin\claude.exe
-    if (id === 'claude') candidates.push(path.join(os.homedir(), '.local', 'bin', 'claude.exe'), path.join(apps, 'claude-code', 'claude.exe'),
-      path.join(apps, 'claude-code', 'node_modules', '@anthropic-ai', 'claude-code', 'bin', 'claude.exe'));
-  }
-  candidates.push(...extraBins(id));
-  return candidates.find(f => fs.statSync(f, { throwIfNoEntry: false })?.isFile()) || '';
+  return [...cliBins.candidates(id), ...extraBins(id)].find(cliBins.isFile) || '';
 }
 // 装在别处的执行者程序（解压版反重力、自己编的 Codex 之类）：环境变量 VPSC_EXTRA_BINS 写完整路径，多个用 ; 分隔（Linux 用 :），
-// 文件名（去掉 .exe）对上执行者 id 的才算。只在新装时猜默认值用，设置页里填过的照旧以设置为准。
+// 文件名（去掉 .exe）对上执行者 id 的才算。设置页里填了、文件也在的，照旧以设置为准。
 function extraBins(id, env = process.env, paths = path) {
   return searchDirs(env.VPSC_EXTRA_BINS, paths).filter(f => paths.basename(f).replace(/\.exe$/i, '').toLowerCase() === id);
 }
@@ -54,6 +37,21 @@ function withOpencode(cfg, dir) {
   if (!dir || !cur) return cfg;
   const bin = require('./opencode-bin.js').pick(cur.bin, dir, () => userBin('opencode'));
   return bin === cur.bin ? cfg : { ...cfg, executors: { ...cfg.executors, opencode: { ...cur, bin } } };
+}
+// 回环给新手用：第一次打开时多半还没装程序，设置里存下的是空路径；程序被卸掉、挪走后存的路径也会失效。
+// 所以在回环（Windows）里，空的或文件已经不在的路径，每次读设置都重新找一遍；找不到就原样留着。
+// 控制台版和 Linux 执行机不这样：那边留空就是不用这家。
+const isLoop = () => process.env.VPSC_EDITION === 'loop' || process.argv.includes('--loop');
+function withFound(cfg, { on = process.platform === 'win32' && isLoop(), find = userBin } = {}) {
+  if (!on) return cfg;
+  let executors = cfg.executors;
+  for (const id of ids) {
+    const cur = executors?.[id];
+    if (!cur || cur.bin && (typeof cur.bin !== 'string' || cliBins.isFile(cur.bin))) continue;
+    const bin = find(id);
+    if (bin) executors = { ...executors, [id]: { ...cur, bin } };
+  }
+  return executors === cfg.executors ? cfg : { ...cfg, executors };
 }
 function defaults(dir) {
   const executors = {};
@@ -382,7 +380,7 @@ function read(dir) {
     catch { throw Error('节点配置读取失败，备份失败，拒绝覆盖'); }
     throw Error('节点配置读取失败，已备份损坏内容，拒绝覆盖');
   }
-  return withOpencode(cfg, dir);
+  return withFound(withOpencode(cfg, dir));
 }
 function revision(dir) {
   const stat = name => fs.statSync(path.join(dir, name), { throwIfNoEntry: false });
@@ -440,4 +438,4 @@ function trustedStart(cfg, project) {
   const root = project?.parent ? cfg.projects.find(p => p.id === project.parent) : project;
   return root?.trusted === true;
 }
-module.exports = { assertExitConfig, trustedStart, autoCap, capOf, MAX_RUN, nameOK, minimumDisk, searchDirs, extraBins, validProxyUrl, validSlotProxy, hasSlotProxy, executorProxy, explicitDirect, boxUpstream, executorProxyUrls, proxySummary, proxyEnv, proxyGuard, publicConfig, proxyName, helloProject, ids, defaults, validate, read, revision, save, update, cleanEnv, gitBinary, useOwnGit, projectRoot, projectInfo, folderRoot };
+module.exports = { assertExitConfig, trustedStart, autoCap, capOf, MAX_RUN, nameOK, minimumDisk, searchDirs, extraBins, withFound, validProxyUrl, validSlotProxy, hasSlotProxy, executorProxy, explicitDirect, boxUpstream, executorProxyUrls, proxySummary, proxyEnv, proxyGuard, publicConfig, proxyName, helloProject, ids, defaults, validate, read, revision, save, update, cleanEnv, gitBinary, useOwnGit, projectRoot, projectInfo, folderRoot };

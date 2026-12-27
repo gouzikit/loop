@@ -4,6 +4,7 @@
 //   查到不等于就换：大版本、大补丁、带新模型的马上换，小补丁攒着一起换（cli-worth.js）。
 // Linux 执行机上程序归 root、节点改不了，由装机脚本装的 flow-cli-update.timer 更新（tools/worker/install.sh）。
 // npm 装的和解压装的由这里换：npm 官方源取版本 → 下包核对 sha512 → 解开试跑 → 替换，换不成就原样放回。
+//   官方源连不上时换国内镜像，镜像给的东西要过 npm 官方签名（npm-official.js）。
 //   不用 claude update：npm 装在某个目录里的它认成全局安装，新版装去全局，再把原来的 exe 改名，
 //   原位置就没程序了，还报成功（12-21 用 2.1.334 真跑）。codex update 直接跑 exe 时认不出装法。
 // 官方安装脚本装的（~/.local/bin）用它自带的 update；认不出的装法不动。
@@ -15,9 +16,10 @@ const crypto = require('crypto');
 const { pipeline } = require('stream/promises');
 const { keeper } = require('./agy-update.js');
 const { worth, newer } = require('./cli-worth.js');
+const npm = require('./npm-official.js');
 
-const REGISTRY = 'https://registry.npmjs.org/';
-const TRIPLE = { x64: 'x86_64-pc-windows-msvc', arm64: 'aarch64-pc-windows-msvc' };
+const { TRIPLE } = require('../remote/cli-bins.js');
+const REGISTRY = npm.OFFICIAL;
 const system = name => path.join(process.env.SystemRoot || 'C:\\Windows', 'System32', name);
 const same = (a, b) => path.resolve(a).toLowerCase() === path.resolve(b).toLowerCase();
 const versionOf = text => (String(text).match(/\d+\.\d+\.\d+/) || [])[0] || '';
@@ -78,23 +80,39 @@ async function selfUpdate(id, source, exe, opts, run, plan) {
 const AGY = 'https://antigravity-cli-auto-updater-974169037036.us-central1.run.app/manifests/windows_';
 const updateAgy = (exe, opts, run, plan) => selfUpdate('agy', AGY + (process.arch === 'arm64' ? 'arm64' : 'amd64') + '.json', exe, opts, run, plan);
 
+const QUICK = ['--max-time', '60'];
+const mirrored = (name, version, opts, run) => npm.lookup(name, version, { registries: [npm.MIRROR], getJson: async (url) => JSON.parse(await curl(url, opts, run, QUICK)) });
+async function latest(name, opts, run) {
+  try { return JSON.parse(await curl(REGISTRY + name + '/latest', opts, run, QUICK)).version; }
+  catch (e) { if (opts.signal?.aborted) throw e; return (await mirrored(name, 'latest', opts, run).catch(() => { throw e; })).version; }
+}
 // 下一个 npm 包到 stage/<into>，核对后解开，返回包目录
 async function fetchPackage(name, version, stage, into, opts, run) {
-  const { dist } = JSON.parse(await curl(REGISTRY + name + '/' + version, opts, run));
-  if (!/^sha512-[A-Za-z0-9+/]+=*$/.test(dist?.integrity) || !String(dist.tarball).startsWith(REGISTRY + name + '/-/')) throw Error('包信息无效');
+  const info = async () => {
+    const { dist } = JSON.parse(await curl(REGISTRY + name + '/' + version, opts, run, QUICK));
+    if (!/^sha512-[A-Za-z0-9+/]+=*$/.test(dist?.integrity) || !String(dist.tarball).startsWith(REGISTRY + name + '/-/')) throw Error('包信息无效');
+    return dist;
+  };
   const out = path.join(stage, into), tgz = out + '.tgz';
   await fsp.mkdir(out);
-  await curl(dist.tarball, opts, run, ['-o', tgz]);
-  const hash = crypto.createHash('sha512');
-  await pipeline(fs.createReadStream(tgz), hash);
-  if ('sha512-' + hash.digest('base64') !== dist.integrity) throw Error('包校验不符');
+  const take = async ({ tarball, integrity }) => {
+    await curl(tarball, opts, run, ['--connect-timeout', '20', '--speed-limit', '20480', '--speed-time', '60', '-o', tgz]);
+    const hash = crypto.createHash('sha512');
+    await pipeline(fs.createReadStream(tgz), hash);
+    if ('sha512-' + hash.digest('base64') !== integrity) throw Error('包校验不符');
+  };
+  try { await take(await info()); } catch (e) {
+    if (opts.signal?.aborted) throw e;
+    const m = await mirrored(name, version, opts, run).catch(() => { throw e; });
+    await take({ tarball: m.urls[0], integrity: 'sha512-' + m.sha512 });
+  }
   if ((await run(system('tar.exe'), ['-xf', tgz, '-C', out], opts)).code !== 0) throw Error('解包失败');
   await fsp.rm(tgz, { force: true });
   return path.join(out, 'package');
 }
 // 查版本、下包、试跑、替换、再试跑。fetch(version, stage) 返回新程序位置；swap(stage) 换上并返回退回用的函数
 async function replace(id, exe, name, home, opts, run, plan, { fetch, swap }) {
-  const current = await tryVersion(exe, opts, run), { version } = JSON.parse(await curl(REGISTRY + name + '/latest', opts, run));
+  const current = await tryVersion(exe, opts, run), version = await latest(name, opts, run);
   if (!/^\d+\.\d+\.\d+$/.test(version)) throw Error('版本号无效');
   if (current && !newer(version, current)) return result('already on the latest ' + current);
   const wait = await hold(id, current, version, opts, run, plan);

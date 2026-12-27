@@ -576,11 +576,50 @@ test('切换到没登录的 AI 时，三步条立刻取消勾选并给出登录�
   h.CM.obNode = { checks: { codex: { installed: true, loggedIn: true }, claude: { installed: true, loggedIn: false } } };
   const pad = h.add('cm-pad');
   await h.loadCaps();
-  assert.equal(h.CM.exec, 'codex'); assert.doesNotMatch(pad.innerHTML, /去 AI 账号/);
+  assert.equal(h.CM.exec, 'codex'); assert.doesNotMatch(pad.innerHTML, /data-lp-todo/);
   h.pick('model', '', { dataset: { ex: 'claude' } });
-  assert.match(pad.innerHTML, /data-lp-todo="1">去 AI 账号安装或登录/, '跳过去时高亮没就绪的卡片（N3 C 单）');
+  assert.match(pad.innerHTML, /data-lp-todo="1">去登录 Claude/, '跳过去时高亮没就绪的卡片（N3 C 单）');
   h.pick('model', '', { dataset: { ex: 'codex' } });
-  assert.doesNotMatch(pad.innerHTML, /去 AI 账号/);
+  assert.doesNotMatch(pad.innerHTML, /data-lp-todo/);
+});
+test('本机没登录就不发出去：消息留着、给「去登录」；刚登录好的真查一次就放行；「仍然发送」点过就记住', async () => {
+  const sent = [], asked = [];
+  let node = { checks: { claude: { installed: true, loggedIn: false } } }, live = { installed: true, loggedIn: false };
+  const h = code((k, body) => {
+    if (k === 'caps') return { executors: [{ id: 'claude', available: true }] };
+    if (k === 'session' && body) { sent.push(body); return { id: s1 }; }
+    if (k.startsWith('session?')) return detail(s1, { executor: 'claude' });
+  }, { nodeApi: async (b) => { if (b) { asked.push(b); return live; } return node; } });
+  const input = h.add('cm-input', { dispatchEvent() {} });
+  for (const id of ['cm-send', 'cm-stop', 'cm-queue', 'cm-hint', 'cm-imgs', 'cm-pad']) h.add(id);
+  await h.loadCaps();
+  Object.assign(h.CM, { envs, env: 'local', dir: 'C:\\demo', exec: 'claude', id: '', sess: null });
+  const hint = h.elements.get('cm-hint');
+  const say = async (text) => { h.CM.id = ''; h.CM.sess = null; h.syncDraft(); input.value = text; await h.send(); await pause(); };
+  await say('你好');
+  assert.equal(sent.length, 0); assert.equal(input.value, '你好', '消息留在输入框');
+  assert.match(hint.innerHTML, /还没登录，没有发送.*data-lp-nav="claude".*去登录.*data-cm="send-anyway"/s);
+  assert.equal(JSON.stringify(asked), JSON.stringify([{ action: 'check', executor: 'claude' }]));
+  live = { installed: false, loggedIn: false };
+  await say('你好');
+  assert.match(hint.innerHTML, /还没装，没有发送.*去安装/s); assert.doesNotMatch(hint.innerHTML, /send-anyway/);
+  live = { installed: true, loggedIn: true };
+  await say('你好');
+  assert.equal(sent.length, 1, '节点的旧结果说没登录，真查一次已经登录：照常发'); assert.equal(h.CM.obNode.checks.claude.loggedIn, true);
+  await say('第二句');
+  assert.equal(asked.length, 3, '登录着就不再查'); assert.equal(sent.length, 2);
+  h.CM.obNode = null; node = { failed: '读不到' };
+  await say('第三句');
+  assert.equal(sent.length, 3, '查不到就放行');
+  node = { checks: { claude: { installed: true, loggedIn: false } } }; live = { installed: true, loggedIn: false };
+  h.store.set('lp.sendAnyway.claude', '1');
+  await say('第四句');
+  assert.equal(sent.length, 4, '点过「仍然发送」的不再拦');
+});
+test('后端标了没登录的那句：电脑上带「去登录」按钮，手机上只有字', () => {
+  const s = detail(s1, { executor: 'claude', msgs: [{ n: 1, role: 'user', text: '你好', t: 1 }, { n: 2, role: 'sys', text: 'Claude 的账号还没登录', err: true, fix: 'login', t: 2 }] });
+  assert.match(code(null).streamHtml(s), /还没登录 <button[^>]*data-lp-nav="claude"[^>]*>去登录</);
+  assert.doesNotMatch(code(null, {}, true).streamHtml(s), /去登录</);
 });
 test('离开对话后完成的首轮也能通过会话清单打勾，失败、停止和旧版仅有轮数时不猜测', async () => {
   const row = { id: s1, turnsCount: 1, status: 'failed' };

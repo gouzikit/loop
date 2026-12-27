@@ -69,40 +69,6 @@ $f.Show(); [VpscPickDir]::Raise($f.Handle); $f.Activate()
 $p = [VpscPickDir]::Pick($f.Handle, '@TITLE@', '用这个文件夹')
 $f.Close()
 if ($p) { [Console]::Out.Write($p) }`;
-// N2 ④-1 一键装 Claude：官方原生安装（irm https://claude.ai/install.ps1 | iex），不用 Node.js、不用管理员；
-// 装到 %USERPROFILE%\.local\bin\claude.exe（node-config.js 会自动找到）。给 Claude 配了代理就走代理。
-const INSTALL_PS = `$ErrorActionPreference = 'Stop'
-$ProgressPreference = 'SilentlyContinue'
-[Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
-if ($env:LOOP_PROXY) { [System.Net.WebRequest]::DefaultWebProxy = New-Object System.Net.WebProxy($env:LOOP_PROXY) }
-irm https://claude.ai/install.ps1 | iex`;
-const NET_FAIL = /could not be resolved|无法解析|unable to connect|无法连接|timed out|超时|actively refused|拒绝|SSL|TLS|proxy|代理|403|forbidden|connection was closed|连接已关闭|基础连接/i;
-let installing = false;
-function installClaude({ run = spawn, os = process.platform, proxy = '', timeoutMs = 15 * 60000 } = {}) {
-  if (os !== 'win32') return Promise.reject(Error('一键安装只在 Windows 上：请按官方说明装好 Claude Code 后点「重新检测」'));
-  if (installing) return Promise.reject(Error('已经在装了，等它装完'));
-  installing = true;
-  return new Promise((resolve) => {
-    const env = { ...settings.cleanEnv(), ...(proxy && { LOOP_PROXY: proxy, HTTPS_PROXY: proxy, HTTP_PROXY: proxy }) };
-    const p = run(PS_EXE, ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-EncodedCommand', Buffer.from(INSTALL_PS, 'utf16le').toString('base64')],
-      { windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'], env });
-    let text = '';
-    const keep = (d) => { text = (text + d).slice(-8000); };
-    let timedOut = false;
-    const t = setTimeout(() => { timedOut = true; p.kill(); }, timeoutMs);
-    p.stdout.on('data', keep); p.stderr.on('data', keep);
-    const done = (r) => { clearTimeout(t); installing = false; resolve(r); };
-    p.once('error', () => done({ ok: false, error: '打不开 PowerShell，没法自动安装', hint: 'npm' }));
-    p.once('close', (code) => {
-      if (code === 0 && !timedOut) return done({ ok: true });
-      const last = text.split(/\r?\n/).map(s => s.trim()).filter(Boolean).pop() || '';
-      if (timedOut) return done({ ok: false, error: '装了 15 分钟还没装完，已停下（多半是网络太慢）', hint: 'npm' });
-      if (NET_FAIL.test(text)) return done({ ok: false, error: '连不上 Claude 官网（claude.ai）下载安装程序' + (proxy ? '，代理也没走通' : '') + '。国内网络常见：给 Claude 配好代理再试，或者用下面的 npm 方法', hint: 'npm', detail: last.slice(0, 200) });
-      return done({ ok: false, error: '官方安装程序没装成功' + (last ? '：' + last.slice(0, 200) : ''), hint: 'npm' });
-    });
-  });
-}
-const INSTALLERS = { claude: installClaude };
 let picking = false;
 // 回环版给新手：不提 git（N2 ⑦ 走查：标题里的「git 仓库的顶层」新手看不懂）；控制台版照旧要仓库顶层
 const pickTitle = (edition = require('./edition.js').EDITION) => edition === 'loop' ? '选一个要处理的文件夹' : '选一个项目文件夹（git 仓库的顶层）';
@@ -142,7 +108,7 @@ function hardenSlots(executor, slots) {
   }
   return bad.length ? { settingsWarning: bad.join('；') } : {};
 }
-function controller(dir, getPort, signedPost, direct, { schedule = platform.windows && platform.scheduleLogon, ssh = require('../remote/platform/worker-ssh.js'), transfer = ssh.transfer, wait = require('timers/promises').setTimeout, opencodeTool = {} } = {}) {
+function controller(dir, getPort, signedPost, direct, { schedule = platform.windows && platform.scheduleLogon, ssh = require('../remote/platform/worker-ssh.js'), transfer = ssh.transfer, wait = require('timers/promises').setTimeout, opencodeTool = {}, cliInstall = {} } = {}) {
   const file = path.join(dir, 'node.json'), secret = path.join(dir, 'node.token');
   const runner = (!direct || direct.loop) && process.platform === 'win32' && require('./win-box/maintenance.js').maintenance(dir, () => settings.read(dir));
   let child = null, held = null, spawnedAt = 0, updating = false;
@@ -213,10 +179,18 @@ function controller(dir, getPort, signedPost, direct, { schedule = platform.wind
     const { slots, validEffective } = require('../remote/run-slots.js');
     const effective = validEffective(st.effective) ? st.effective :
       { ...slots({ cap: settings.capOf(config), auto: config.autoConcurrency, running: 0, queued: 0 }), memFree: null, cpu: null };
-    return { config: settings.publicConfig(config), effective, autoCap: settings.autoCap(), maxRun: settings.MAX_RUN, gateway, ...(direct && { direct: true }), ...(ocOn() && { opencodeDl: ocDl().view() }), ...(direct?.loop && { profileLogin: true }), ...(runner && { isolation: runner.status(config, st.isolation, running ? pid : null) }), platform: process.platform, registered: fs.existsSync(secret), online, ...(starting && { starting: true }),
+    return { config: settings.publicConfig(config), effective, autoCap: settings.autoCap(), maxRun: settings.MAX_RUN, gateway, ...(direct && { direct: true }), ...(ocOn() && { opencodeDl: ocDl().view() }), ...(instOn() && { installDl: inst().views() }), ...(direct?.loop && { profileLogin: true }), ...(runner && { isolation: runner.status(config, st.isolation, running ? pid : null) }), platform: process.platform, registered: fs.existsSync(secret), online, ...(starting && { starting: true }),
       disk: st.disk, issues: st.issues || [], checks: st.checks || {}, logs: (st.logs || []).slice(-50), running: st.running || [], lastSeen: st.lastSeen || 0,
       today: st.day === new Date().toLocaleDateString() ? st.today : 0 };
   }
+  // Claude / Codex / 反重力一键安装（local/cli-install.js）：只在本机回环 Windows 上；装好后写 node-check，节点马上重新检测
+  let instTool;
+  const instOn = () => Boolean(direct?.loop) && (cliInstall.plat || process.platform) === 'win32';
+  const inst = () => (instTool ||= require('./cli-install.js').installer(dir, {
+    check: async (id, exe) => (await probe(id, exe, dir, undefined, true, undefined, undefined, undefined, settings.read(dir))).installed,
+    onReady: () => writeJson(path.join(dir, 'node-check'), Date.now()),
+    sysProxy: () => require('./github-connect.js').systemProxy(),
+    own: (id) => { try { return settings.read(dir).executors[id].proxy || ''; } catch { return ''; } }, ...cliInstall }));
   // OpenCode 第一次用到时自动下载（local/opencode-tool.js）：只在本机回环 Windows 上；下好后写 node-check，节点马上重新检测执行者。
   // 执行者路径不用改设置：node-config.js 读的时候，设置里没填就指到下好的这份（用户自己装的优先）
   let ocTool;
@@ -327,12 +301,9 @@ function controller(dir, getPort, signedPost, direct, { schedule = platform.wind
       return status();
     }
     if (b.action === 'install') {
-      const installer = INSTALLERS[b.executor]; // 有官方一键安装的才给装（现在只有 Claude）
-      if (!installer) throw Error('只有 Claude 能一键安装');
-      const r = await installer({ proxy: cfg.executors?.[b.executor]?.proxy || '' });
-      if (!r.ok) return { ...r, installed: false };
-      const result = await probe(b.executor, undefined, dir, undefined, direct?.loop, undefined, undefined, undefined, cfg);
-      return result.installed ? { ok: true, installed: true } : { ok: false, installed: false, error: '安装程序跑完了，但还没检测到 Claude。关掉回环重开一次再点「重新检测」', hint: 'npm' };
+      if (!instOn()) throw Error('只有 Windows 上的本机回环能一键安装，请按官方说明安装');
+      if (b.cancel === true) return inst().cancel(b.executor);
+      return inst().start(b.executor, b.proxy === undefined ? {} : { proxy: b.proxy });
     }
     if (b.action === 'check' || b.action === 'login') {
       if (!settings.ids.includes(b.executor)) throw Error('执行者无效');
@@ -648,4 +619,4 @@ function controller(dir, getPort, signedPost, direct, { schedule = platform.wind
   }
   return { status, action, prepare, ensure, stop, bootstrap };
 }
-module.exports = { controller, gatewayState, pickDir, pickTitle, installClaude };
+module.exports = { controller, gatewayState, pickDir, pickTitle };

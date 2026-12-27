@@ -31,6 +31,7 @@ const snapIdle = require('./snap-idle.js'); // 存底不卡对话 D：预存、�
 const slotExit = require('./slot-exit.js');
 const codeFork = require('./code-fork.js');
 const picker = require('./flow-chat-pick.js');
+const { needsLogin, loginText } = require('./flow-classify.js');
 const flowSolo = require('./flow-solo.js');
 const { redactStyle } = require('./flow-private-output.js');
 const { DANGER_BASH, SECRET_PATH, RISKY, SUDO_FIREWALL, phoneCommandBlock, phonePathBlock, phoneToolBlock, PHONE_CONTROL } = require('./flow-allow.js');
@@ -2222,6 +2223,13 @@ module.exports = function codeSession({
     const t0 = turn.startedAt;
     const dMeta = DRIVERS[s.executor];
     let outcome = { ok: false, failed: true, cost: 0, tok: null, errText: '' };
+    // 没登录的英文报错换成一句中文，页面据 fix 放「去登录」；同一轮里它会说两遍，只记一次
+    const noteSys = (text, extra) => {
+      const login = extra.err && needsLogin(text), last = s.msgs.at(-1);
+      if (login && last?.fix === 'login' && last.turnN === turn.n) return;
+      pushMsg(s, 'sys', login ? loginText(dMeta?.name || s.executor, text) : text, { ...(extra.err && { err: true }), ...(login && { fix: 'login' }), turnN: turn.n });
+      void queueTurnSave(s, run, ['msgs', 'n', 'upd']);
+    };
     try {
       await assertLocalSlotProxy(s.executor, s.slot, s.cwd);
       outcome = await driver.runTurn({
@@ -2279,12 +2287,13 @@ module.exports = function codeSession({
           setActivity(s, state, label, detail);
         },
         onText(text, model) {
+          // Claude 没登录时把这句英文当成回复发出来，整段就这一句
+          if (/^(?:not logged in|invalid api key)\b.{0,20}run \/login\.?$/i.test(String(text).trim())) return noteSys(text, { err: true });
           pushMsg(s, 'assistant', text, { model: model || s.model || '', turnN: turn.n, ...(turn.soloTurnId && { soloTurnId: turn.soloTurnId }) });
           void queueTurnSave(s, run, ['msgs', 'n', 'turns', 'activity', 'ctx', 'ctxUpdatedAt', 'upd']);
         },
         onSys(text, extra = {}) {
-          pushMsg(s, 'sys', text, { ...(extra.err && { err: true }), turnN: turn.n });
-          void queueTurnSave(s, run, ['msgs', 'n', 'upd']);
+          noteSys(text, extra);
         },
         onStepStart(stepInput) {
           addStep(s, turn, stepInput);

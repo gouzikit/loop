@@ -1038,7 +1038,7 @@
     const r = UX.obCode(model, dirReady(), saved); if (!r.show) return '';
     const act = failed ? '<button type="button" class="btn sm" data-cm="reload">没检测到结果，重试</button>'
       : r.steps[0].done ? '' : r.steps[0].state === 'loading' ? '<span class="muted small">检测中…</span>'
-      : CM.env === 'local' ? '<button type="button" class="btn sm" data-lp-nav="claude" data-lp-todo="1">去 AI 账号安装或登录</button>' : '<span>请检查所选电脑和模型</span>';
+      : CM.env === 'local' ? toAcct(ex && !ex.available ? '去安装 ' + exName(CM.exec) : ex && CM.obNode?.checks?.[CM.exec]?.loggedIn === false ? '去登录 ' + exName(CM.exec) : '去 AI 账号安装或登录') : '<span>请检查所选电脑和模型</span>';
     return `<ol class="cm-ob" aria-label="上手三步">${r.steps.map((x, i) => `<li class="${x.done ? 'done' : ''}"><span class="ck" aria-label="${x.done ? '已完成' : '第 ' + (i + 1) + ' 步'}" role="img">${x.done ? I.check : i + 1}</span>${esc(x.t)}</li>`).join('')}${act ? `<li class="a">${act}</li>` : ''}</ol>`;
   }
   // 改到一半的消息按「会话 + 哪条」记着：误按 Esc、切去别的会话、整段重画都不丢；点「取消」或发出去才清
@@ -1181,7 +1181,7 @@
       TXT.set(m.n, m.text || '');
       if (m.role === 'qa') return qaHtml(m);
       if (m.role === 'tool') return `<div class="lp-toolline" title="${esc(m.text)}"><span class="t">${esc(m.text)}</span></div>`;
-      if (m.role !== 'assistant') return `<div class="lp-sysline${m.err ? ' err' : ''}${m.interrupted ? ' warn' : ''}">${esc(m.text)}</div>`;
+      if (m.role !== 'assistant') return `<div class="lp-sysline${m.err ? ' err' : ''}${m.interrupted ? ' warn' : ''}">${esc(m.text)}${m.fix === 'login' && !inPhone() ? ` ${toAcct('去登录')}` : ''}</div>`;
       const pinned = pins.has(m.n);
       return `<div class="lp-answer lp-md lp-msg${pinned ? ' cm-pinned' : ''}${ch.has(m.n) ? ' lp-chap' : ''}" data-n="${m.n}" tabindex="-1">${mdReply(m.text)}
         <div class="lp-acts" role="toolbar" aria-label="这条回复">${ma('copy', I.copy, '复制', m.n)}${ma('pin', I.pin, pinned ? '取消置顶' : '置顶：收进会话顶部', m.n, ` aria-pressed="${pinned}"`)}${ma('speak', I.speak, CM.speaking === m.n ? '停止朗读' : '朗读', m.n, ` aria-pressed="${CM.speaking === m.n}"`)}${canSide ? ma('side-ask', I.side, '带着这条回复开侧边对话', m.n) : ''}${forkBtn(m)}<span class="lp-mt" title="${esc(time(m.t))}">${agoSpan(m.t)}${m.model ? ' · ' + esc(UX.modelName(m.model)) : ''}</span></div></div>`;
@@ -2897,7 +2897,36 @@
     return got;
   }
   function tip(text) { const p = $id('cm-tip'); if (p) { p.textContent = text; p.hidden = !text; } else hint(text); }
-  function hint(text) { const h = $id('cm-hint'); if (h) h.textContent = text; }
+  function hint(text) { const h = $id('cm-hint'); if (h) { delete h.dataset.h; h.textContent = text; } }
+  const toAcct = (text) => `<button type="button" class="btn sm" data-lp-nav="claude" data-lp-todo="1">${esc(text)}</button>`;
+  // 本机没装、没登录就别发出去（以前发出去只回一句英文）：消息留在输入框，直接给「去安装 / 去登录」。
+  // 只在确实查到没登录时才拦，查不到、查得慢都放行；自己配了接口地址的人可能一直显示没登录，留一个「仍然发送」，点过就记住这一家。
+  // gateDue：登录着的、已经聊过的老用户又没查到异常的，不进来等（点发送要立刻有反应）。loginGate 返回 true 表示拦下了
+  function gateDue(ex) {
+    if (typeof nodeApi !== 'function' || curEnv() !== 'local' || !['claude', 'codex', 'agy'].includes(ex) || get('lp.sendAnyway.' + ex, '') === '1') return false;
+    const c = CM.obNode?.checks?.[ex];
+    return c ? !c.loggedIn : !UX.obGet().done.includes('first');
+  }
+  async function loginGate(ex) {
+    const seen = () => CM.obNode?.checks?.[ex];
+    const limit = (p, ms) => Promise.race([p, new Promise((r) => setTimeout(r, ms))]).catch(() => undefined);
+    CM.gating = true;
+    try {
+      const node = await limit(nodeApi(), 4000);
+      if (node?.checks) CM.obNode = node;
+      let c = node?.checks?.[ex];
+      if (!c || c.loggedIn) return false;
+      hint('正在确认登录状态…'); // 刚登录完，节点的结果可能还是旧的：真查一次再下结论
+      c = await limit(nodeApi({ action: 'check', executor: ex }), 8000);
+      hint('');
+      if (typeof c?.installed !== 'boolean') return false;
+      CM.obNode = { ...CM.obNode, checks: { ...CM.obNode?.checks, [ex]: { ...seen(), ...c } } };
+      if (c.installed && c.loggedIn) return false;
+      setH($id('cm-hint'), c.installed ? `${esc(exName(ex))} 还没登录，没有发送。${toAcct('去登录')} <button type="button" class="btn sm ghost" data-cm="send-anyway" data-v="${ex}">仍然发送</button>`
+        : `${esc(exName(ex))} 还没装，没有发送。${toAcct('去安装')}`);
+      return true;
+    } finally { CM.gating = false; }
+  }
 
   // ---- 发送 / 停止 ----
   const CODE_MAX = 40000;
@@ -2948,6 +2977,7 @@
     if (!t || !(t.value.trim() || actImgs.length || vnList(CM.id).length) || sending.has(key) || t.disabled) return;
     if (actImgs.some((x) => !x.aid)) return hint('图片还在上传，稍等再发');
     if (!ready()) return hint('请在本机版回环里打开 Code。你写的字留着。');
+    if (CM.gating) return;
     const s = S0(), version = CM.version;
     if (!canComposeNow(s)) return toast('这一步要到电脑上做', 'warn');
     if (CM.err || (CM.id && !s)) return hint('请先重新读取会话，草稿还在。');
@@ -2979,7 +3009,13 @@
       const b = $id('cm-pk-acct'); if (b && CM.menu !== 'acct') openMenu(b);
       return;
     }
-    const ex = s?.executor || CM.exec, value = t.value, sent = actImgs.slice();
+    const ex = s?.executor || CM.exec;
+    if (!phone && !s?.running && gateDue(ex)) {
+      if (await loginGate(ex)) return;
+      if (t !== $id('cm-input') || version !== CM.version || key !== dk() || ex !== (S0()?.executor || CM.exec) || sending.has(key)) return; // 查登录时换了会话或模型：留着草稿
+    }
+    const value = t.value, sent = activePend(key).slice();
+    if (!value.trim() && !sent.length && !vnList(CM.id).length) return;
     const said = value.trim().replace(new RegExp('^/' + ex + ':(?=[A-Za-z])'), '/');
     // 「更改」里写的行批注放在这一句前面一起发（/ 命令不带，批注留着下一句再发）；送达后才从输入框上方清掉
     const vnSent = s && !said.startsWith('/') ? vnList(s.id).slice() : [];
@@ -4581,6 +4617,7 @@
     if (k === 'act') return togglePanel('act');
     if (k === 'side-toggle') return togglePanel('side');
     if (k === 'send') return send();
+    if (k === 'send-anyway') { put('lp.sendAnyway.' + b.dataset.v, '1'); hint(''); return send(); }
     if (k === 'stop') return stop();
     if (k === 'attach') { if (MN.anchor === b) return popClose(true); if (plusFan(b)) return; return plusMenu(b); }
     if (k === 'img-x') { const it = CM.pend[Number(b.dataset.i)]; if (it) softRemoveImg(it, dk(), b); return; }

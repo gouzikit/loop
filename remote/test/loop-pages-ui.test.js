@@ -16,7 +16,8 @@ function accountPage() {
   const providers = ['deepseek', 'zhipuai', 'moonshotai-cn'].map(provider => ({ provider, loggedIn: false, defaultModel: '默认' }));
   const replies = { '/accounts': sub, '/ai/accounts?tool=codex': sub, '/ai/accounts?tool=agy': sub,
     '/ai/accounts?tool=opencode': { providers }, '/flow/status': { localExec: false, executors: [] } };
-  const h = page({ navigator: { userAgent: 'Windows' }, nodeApi: async () => ({ checks }), vps: async url => replies[url] });
+  const installDl = { claude: { supported: true, state: 'none', got: 0, size: 170e6 } };
+  const h = page({ nodeApi: async () => ({ checks, installDl }), vps: async url => replies[url] });
   h.ctx.S.page = 'claude';
   const pane = h.add('page-claude');
   const marked = () => [...pane.innerHTML.matchAll(/<section class="lpa-pc" aria-label="([^"]+)" data-guided="\w+" tabindex="-1">/g)].map(m => m[1]);
@@ -480,24 +481,43 @@ test('⑥-1 按量 API 上限有一项不合规时仍展示卡片并允许点修
   assert.equal(pushed[0].tokens.mid, 1000);
 });
 
-test('N2 ④-1：Windows 上没装 Claude 给「一键安装」；装不上说原因并展开 npm 后备；装好重新读一遍', async () => {
-  const calls = [], res = [{ ok: false, error: '连不上 Claude 官网，换个网络再试', hint: 'npm' }, { ok: true, installed: true }];
-  let installed = false;
-  const h = page({ navigator: { userAgent: 'Mozilla/5.0 (Windows NT 10.0; Win64; x64)' }, nodeApi: async b => {
-    if (!b) return { checks: { claude: { installed } } };
+test('一键安装：三家都有按钮，装的时候有进度能暂停；反重力连不上 Google 就地填代理；装好提示去登录', async () => {
+  const calls = [], none = (size) => ({ supported: true, state: 'none', got: 0, size, version: '', err: '' });
+  const dl = { claude: none(170 << 20), codex: none(165 << 20), agy: none(320 << 20) }, toasts = [], asked = [];
+  const h = page({ nodeApi: async b => {
+    if (!b) return { checks: Object.fromEntries(['claude', 'codex', 'agy'].map((k) => [k, { installed: false }])), installDl: { ...dl } };
     if (b.action === 'payg-keys') return { providers: [], models: [] };
-    calls.push(b); const r = res.shift(); if (r.installed) installed = true; return r;
-  }, vps: async url => (url === '/flow/status' ? { localExec: false, executors: [] } : { accounts: [{ slot: 'default' }] }), toast() {} });
-  h.ctx.S.page = 'claude'; const el = h.add('page-claude');
+    calls.push(b); return dl[b.executor];
+  }, vps: async url => (url === '/flow/status' ? { localExec: false, executors: [] } : { accounts: [{ slot: 'default' }] }), toast: (m) => toasts.push(m),
+  ask: async (title, opt) => { asked.push(opt); return { proxy: '127.0.0.1:7897' }; } });
+  h.ctx.S.page = 'claude'; const el = h.add('page-claude'), at = (tool) => ({ dataset: { tool } });
+  const poll = async () => { const t = [...h.timers.entries()].filter(([, x]) => x.ms === 1500).at(-1); h.timers.delete(t[0]); await t[1].fn(); await tick(); };
   await h.load(); await tick();
-  assert.match(el.innerHTML, /data-lpa="install" data-tool="claude">一键安装 Claude/);
-  assert.match(el.innerHTML, /<details class="lpa-how" data-help="npm-claude">/, '没出错时 npm 后备收着');
-  await h.ACT.install({ dataset: { tool: 'claude' } }); await tick();
-  assert.equal(JSON.stringify(calls[0]), JSON.stringify({ action: 'install', executor: 'claude' }));
-  assert.match(el.innerHTML, /role="alert">连不上 Claude 官网/);
-  assert.match(el.innerHTML, /data-help="npm-claude" open/, '出错了把 npm 后备展开');
-  await h.ACT.install({ dataset: { tool: 'claude' } }); await tick(); await tick();
-  assert.doesNotMatch(el.innerHTML, /一键安装 Claude/, '装好后不再显示安装卡');
+  for (const [tool, name] of [['claude', 'Claude'], ['codex', 'Codex'], ['agy', '反重力']]) assert.ok(el.innerHTML.includes(`data-lpa="install" data-tool="${tool}">一键安装 ${name}`), tool);
+  assert.match(el.innerHTML, /国内镜像下载，不用代理.*170 MB/s); assert.match(el.innerHTML, /反重力只能从 Google 下载/);
+  assert.match(el.innerHTML, /<details class="lpa-how" data-help="own-claude">/, '自己装的办法收着');
+  dl.claude = { ...none(170 << 20), state: 'resolving' };
+  await h.ACT.install(at('claude'));
+  assert.equal(JSON.stringify(calls.at(-1)), JSON.stringify({ action: 'install', executor: 'claude' }));
+  assert.match(el.innerHTML, /正在查最新版本/);
+  dl.claude = { ...dl.claude, state: 'downloading', got: 50 << 20 };
+  await poll();
+  assert.match(el.innerHTML, /正在下载 Claude… 50 \/ 170 MB/); assert.match(el.innerHTML, /data-lpa="install-stop" data-tool="claude">暂停/);
+  dl.claude = { ...dl.claude, state: 'paused' };
+  await h.ACT['install-stop'](at('claude'));
+  assert.equal(calls.at(-1).cancel, true); assert.match(el.innerHTML, /继续安装 Claude.*下了 50 MB/s);
+  dl.claude = { ...dl.claude, state: 'checking' };
+  await h.ACT.install(at('claude'));
+  assert.match(el.innerHTML, /正在试着打开它/); assert.doesNotMatch(el.innerHTML, /install-stop/, '解开以后不能暂停');
+  dl.claude = { ...dl.claude, state: 'ready' };
+  await poll();
+  assert.ok(toasts.some((m) => /Claude 装好了。点「登录」/.test(m))); assert.doesNotMatch(el.innerHTML, /一键安装 Claude/);
+  dl.agy = { ...none(320 << 20), state: 'error', err: '连不上 Google 的下载服务器', needProxy: true };
+  await h.ACT.install(at('agy'));
+  assert.match(el.innerHTML, /role="alert">连不上 Google.*btn sm primary" data-lpa="install-proxy" data-tool="agy">填代理地址再试/s);
+  await h.ACT['install-proxy'](at('agy'));
+  assert.equal(JSON.stringify(calls.at(-1)), JSON.stringify({ action: 'install', executor: 'agy', proxy: '127.0.0.1:7897' }));
+  assert.equal(asked[0].draft, false, '代理地址不留草稿');
 });
 
 test('N2V U11/U12：账号网格自适应不低于 290px 且上限 3 列；账号状态与用量图表加载用骨架、报错仍用文字；设置页保留深浅色切换', async () => {

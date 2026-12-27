@@ -297,9 +297,9 @@ test('本机：目录要在主目录或本机节点开放的项目里，报错�
 test('本机：没装 Claude Code 时说清楚要自己装、自己登录', async t => {
   const h = harness(t, { bin: undefined });
   // 找 claude 的位置全指到空目录（Windows 看 PATH / 用户目录 / LOCALAPPDATA，Linux 看主目录和 /usr/local/bin）
-  const keys = ['PATH', 'LOCALAPPDATA', 'USERPROFILE', 'HOME'], saved = Object.fromEntries(keys.map((k) => [k, process.env[k]]));
+  const keys = ['PATH', 'LOCALAPPDATA', 'APPDATA', 'USERPROFILE', 'HOME'], saved = Object.fromEntries(keys.map((k) => [k, process.env[k]]));
   t.after(() => { for (const k of keys) { if (saved[k] === undefined) delete process.env[k]; else process.env[k] = saved[k]; } });
-  process.env.PATH = ''; process.env.LOCALAPPDATA = path.join(h.home, 'none'); process.env.USERPROFILE = h.home; process.env.HOME = h.home;
+  process.env.PATH = ''; process.env.LOCALAPPDATA = process.env.APPDATA = path.join(h.home, 'none'); process.env.USERPROFILE = h.home; process.env.HOME = h.home;
   const [code, e] = await h.post({ action: 'send', text: '看看进展' });
   if (process.platform !== 'win32' && fs.existsSync('/usr/local/bin/claude')) assert.strictEqual(code, 200); // 机器上真装在系统位置
   else { assert.strictEqual(code, 400); assert.match(e.error, /本机没找到 Claude Code.*登录自己的账号/); }

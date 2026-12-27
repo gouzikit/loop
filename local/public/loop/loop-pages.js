@@ -45,7 +45,7 @@
     rate_limited: '官方接口限流了，先停一会儿',
     custom_endpoint: '配了自定义接口地址，不查官方额度',
   };
-  const A = { gen: 0, keys: null, keyBusy: '', checks: {}, checking: new Set(), installing: new Set(), installErr: {}, logins: new Set(), lists: {}, q: {}, cool: new Map(), next: {}, ex: [], stats: null, menu: '', usage: get('lp.usage', 'codex'), at: 0, nodeCfg: null, ipProbe: {}, ipBusy: new Set() };
+  const A = { gen: 0, keys: null, keyBusy: '', checks: {}, checking: new Set(), dl: {}, logins: new Set(), lists: {}, q: {}, cool: new Map(), next: {}, ex: [], stats: null, menu: '', usage: get('lp.usage', 'codex'), at: 0, nodeCfg: null, ipProbe: {}, ipBusy: new Set() };
 
   // 三家额度统一成 [{ name, used, reset }]（used 是已用百分比）
   function wins(tool, q) {
@@ -89,7 +89,7 @@
     const live = new Set(SUBS.flatMap(({ tool }) => (A.lists[tool]?.accounts || []).filter((x) => x.loggedIn).map((x) => tool + ':' + x.slot)));
     for (const k of Object.keys(A.q || {})) if (!live.has(k)) delete A.q[k];
     A.q ||= {}; A.next ||= {};
-    if (!st.failed) A.localOnly = st.localExec === false; A.checks = node?.checks || {}; A.nodeCfg = node?.config || A.nodeCfg; ocSet(node?.opencodeDl);
+    if (!st.failed) A.localOnly = st.localExec === false; A.checks = node?.checks || {}; A.nodeCfg = node?.config || A.nodeCfg; ocSet(node?.opencodeDl); if (node && !node.failed) instSet(node.installDl);
     // 手动检测比后台上报快一拍，只在这次检测的刷新中优先，不能盖住下次刷新。
     if (!A.checking.size) A.fresh = {};
     // 这一次没读到：冷却和执行者留着上次的，别让正在冷却的号看着像能用
@@ -232,7 +232,7 @@
   const instLine = (c) => `<div class="lpa-inst"><code class="mono">${esc(c)}</code><button class="btn sm" data-lpa="copy" data-t="${esc(c)}" aria-label="复制安装命令">复制</button></div>`;
   // /accounts 没有 installed。本机只上报能用的执行者，因此缺项也要有安装入口。
   function installed(tool) {
-    if (tool === 'opencode' && A.ocDl?.state === 'ready') return true; // 回环刚下好：节点重新检测前也算装好了
+    if ((tool === 'opencode' ? A.ocDl : A.dl[tool])?.state === 'ready') return true; // 回环刚下好：节点重新检测前也算装好了
     const ex = A.ex.find(e => e.id === tool);
     // 账号页有时只找到了登录用的启动脚本。能否在本机做任务以程序检测为准。
     return A.fresh?.[tool] ?? A.checks[tool]?.installed ?? A.lists[tool]?.installed ?? ex?.installed
@@ -274,47 +274,71 @@
       await load(true);
     } finally { A.checking.delete(tool); paint(); }
   }
-  // N2 ④-1 Claude 一键装：官方原生安装，不用先装 Node.js；装不上说清原因，npm 方法收进「后备」
-  async function install(tool) {
-    if (A.installing.has(tool)) return;
-    A.installing.add(tool); delete A.installErr[tool]; paint();
-    try {
-      const r = await nodeApi({ action: 'install', executor: tool });
-      if (r?.installed) {
-        (A.fresh ||= {})[tool] = true;
-        dispatchEvent(new Event('lp:acct'));
-        toast('Claude 装好了。点「登录」登上你的账号。', 'ok');
-        await load(true);
-      } else A.installErr[tool] = r?.error || '没装成功，请重试';
-    } catch (e) { A.installErr[tool] = err(e); }
-    finally { A.installing.delete(tool); paint(); }
+  // ---- 一键安装 Claude / Codex / 反重力（本机回环 Windows，local/cli-install.js）：后台下载，装的时候每 1.5 秒问一次进度 ----
+  let instTimer = 0;
+  const DL_DONE = ['unpacking', 'checking'];
+  const dlBusy = (d) => ['resolving', 'queued', 'downloading', ...DL_DONE].includes(d?.state);
+  const ocMB = (n) => Math.max(1, Math.round((n || 0) / 1048576));
+  // 下载进度条，OpenCode 和三家程序同一个样子；解开以后就不能暂停了
+  function dlBar(d, name, stop) {
+    const late = DL_DONE.includes(d.state), txt = { resolving: '正在查最新版本…', queued: '准备下载…', unpacking: '下载好了，正在解开…', checking: '快好了，正在试着打开它…' }[d.state]
+      || `正在下载 ${name}… ${ocMB(d.got)} / ${ocMB(d.size)} MB`;
+    return `<div class="lpa-dl"><progress max="${d.size || 1}" value="${late ? d.size || 1 : d.got || 0}" aria-label="${name} 下载进度"></progress>
+        <span class="muted" role="status">${txt}</span>${late ? '' : `<button class="btn sm ghost" ${stop}>暂停</button>`}</div>`;
+  }
+  function instSet(all) {
+    const was = A.dl; A.dl = all && typeof all === 'object' ? all : {};
+    clearTimeout(instTimer);
+    if (Object.values(A.dl).some(dlBusy)) instTimer = setTimeout(instPoll, 1500);
+    const done = SUBS.filter(({ tool }) => dlBusy(was[tool]) && A.dl[tool]?.state === 'ready');
+    if (!done.length) return;
+    toast(done.map((p) => p.name).join('、') + ' 装好了。点「登录」登上你的账号。', 'ok');
+    dispatchEvent(new Event('lp:acct'));
+    setTimeout(() => load(true), 1500); // 等节点重新检测一下再刷新
+  }
+  async function instPoll() {
+    try { const node = await nodeApi(); instSet(node?.installDl); paint(); } catch { instTimer = setTimeout(instPoll, 5000); }
+  }
+  async function install(tool, more = {}) {
+    try { instSet({ ...A.dl, [tool]: await nodeApi({ action: 'install', executor: tool, ...more }) }); } catch (e) { toast(err(e), 'err'); }
+    paint();
+  }
+  async function installVia(tool) {
+    const v = await ask('用代理下载', { draft: false, ok: '开始安装',
+      text: '先打开你的代理软件（如 Clash），把它的本机地址填进来。端口号在它的设置里能看到，Clash 常见的是 7897 或 7890。\n只在这次安装里用，不会保存，也不影响账号的出口。',
+      fields: [{ name: 'proxy', label: '代理地址', placeholder: 'http://127.0.0.1:7897', required: true }] });
+    if (v) await install(tool, { proxy: v.proxy });
+  }
+  // 卡片里的安装块：一个按钮 → 进度 → 出错说原因和下一步
+  function installBlock(tool, name) {
+    const d = A.dl[tool], from = tool === 'agy' ? '反重力只能从 Google 下载，国内要先打开代理软件（如 Clash）。' : '从国内镜像下载，不用代理。';
+    if (dlBusy(d)) return dlBar(d, name, `data-lpa="install-stop" data-tool="${tool}"`);
+    const btn = (k, text, cls = '') => `<button class="btn sm${cls}" data-lpa="${k}" data-tool="${tool}">${text}</button>`;
+    if (d.state === 'error') return `<p class="lpa-note bad" role="alert">${esc(d.err)}</p>
+      <div>${d.needProxy ? btn('install-proxy', '填代理地址再试', ' primary') + ' ' + btn('install', '重试') : btn('install', '重试', ' primary') + ' ' + btn('install-proxy', '用代理下载')}</div>`;
+    if (d.state === 'paused') return `<div class="lpa-dl">${btn('install', '继续安装 ' + name, ' primary')}<span class="muted">已暂停${d.got > 0 ? `，下了 ${ocMB(d.got)} MB，接着往下下` : ''}</span></div>`;
+    return `<p class="lpa-note">点一下就装好，不用先装别的，也不用管理员权限。${from}约 ${ocMB(d.size)} MB。</p>
+      <div>${btn('install', '一键安装 ' + name, ' primary')}</div>`;
   }
   function installHelp(tool, card = tool) {
     const x = INSTALL[tool]; if (!x) return '';
     const npm = x.cmd ? `<p class="lpa-note">打开「终端」（Windows 开始菜单里搜 PowerShell），粘贴下面这条命令回车。要先装好 Node.js（nodejs.org 下载 LTS 版，一路下一步）。</p>${instLine(x.cmd)}` : '';
-    let cmd = x.ps ? `<p class="lpa-note">打开「终端」（Windows 开始菜单里搜 PowerShell），粘贴下面这条官方安装命令回车，不用先装 Node.js。</p>${instLine(x.ps)}
+    const cmd = x.ps ? `<p class="lpa-note">打开「终端」（Windows 开始菜单里搜 PowerShell），粘贴下面这条官方安装命令回车，不用先装 Node.js。</p>${instLine(x.ps)}
       ${npm ? `<details class="lpa-how" data-help="npm-${card}"><summary>后备：用 npm 装（要先装 Node.js）</summary>${npm}</details>` : ''}` : npm;
-    if (tool === 'claude' && /Windows/.test(navigator.userAgent)) { // 装在打开这个窗口的这台电脑上
-      const busy = A.installing.has(tool), bad = A.installErr[tool];
-      cmd = `<p class="lpa-note">点下面的按钮用官方安装程序装好，不用先装 Node.js，也不用管理员权限。要下载一百多 MB，网络慢时要等几分钟。</p>
-      <div><button class="btn primary sm" data-lpa="install" data-tool="claude"${busy ? ' disabled' : ''}>${busy ? '正在安装 Claude…' : '一键安装 Claude'}</button></div>
-      ${bad ? `<p class="lpa-note bad" role="alert">${esc(bad)}</p>` : ''}
-      <details class="lpa-how" data-help="npm-${card}"${bad ? ' open' : ''}><summary>后备：自己在终端里装</summary>
-        <p class="lpa-note">打开「终端」（开始菜单里搜 PowerShell），粘贴这条官方安装命令回车，不用先装 Node.js：</p>${instLine(x.ps)}
-        <p class="lpa-note">已经装了 Node.js 的，也可以用 npm 装：</p>${instLine(x.cmd)}</details>`;
-    }
-    return `${cmd}<p class="lpa-note"><a href="${esc(x.url)}" target="_blank" rel="noopener">${esc(x.doc)}</a></p>
+    const own = `${cmd}<p class="lpa-note"><a href="${esc(x.url)}" target="_blank" rel="noopener">${esc(x.doc)}</a></p>
       <div><button class="btn sm" data-lpa="detect" data-tool="${tool}"${A.checking.has(tool) ? ' disabled' : ''}>${A.checking.has(tool) ? '正在检测…' : '装好了，重新检测'}</button></div>
       <details class="lpa-how" data-help="bin-${card}"><summary>装好了还没检测到？</summary>
         <p class="lpa-note">在 Windows 上，找到刚安装的官方程序（${tool}.exe），右键复制文件路径。${x.cmd ? '用上面命令安装的，可以在 PowerShell 输入 npm root -g，打开显示的文件夹再搜索程序名。' : ''}</p>
         <p class="lpa-note">点下面的按钮，把完整路径粘贴到选中的框里，带引号也可以。点「检测」，看到「检测通过」就点下方的「保存设置」，再回「AI 账号」登录。</p>
         <button class="btn sm" data-lpa="locate" data-tool="${tool}">填写程序位置</button></details>`;
+    if (!A.dl[tool]?.supported) return own;
+    return `${installBlock(tool, SUBS.find((p) => p.tool === tool).name)}<details class="lpa-how" data-help="own-${card}"><summary>已经装过，或者想自己装</summary>${own}</details>`;
   }
   function subCard(p) {
     const L = A.lists[p.tool] || {}, list = L.accounts || [];
     const add = `<button class="lp-ib lpa-add" data-lpa="add" data-tool="${p.tool}" aria-label="给 ${p.name} 加一个账号" title="加一个账号">${I.plus}</button>`;
     let body;
-    if (installed(p.tool) === false) body = `<p class="lpa-note">这台电脑还没检测到 ${p.name} 的命令行。</p>${installHelp(p.tool)}`;
+    if (installed(p.tool) === false) body = `<p class="lpa-note">这台电脑还没装 ${p.name} 的程序，装好就能登录。</p>${installHelp(p.tool)}`;
     else if (L.failed) body = `<p class="lpa-note bad">读取失败：${esc(L.failed)}。请点「刷新额度」重试。</p>`;
     else if (L.notice) body = `<p class="lpa-note">${esc(L.notice)}</p><div>${loginBtn(p.tool + ':default', '打开默认账号登录')}</div>`;
     else if (!list.length) body = A.at || L.accounts ? '<p class="lpa-note">还没有账号，点右上角 + 加一个。</p>' : skel('account', '读取中…');
@@ -359,12 +383,11 @@
   }
   // ---- OpenCode 第一次用到时自动下载（本机回环 Windows，local/opencode-tool.js）：下载中每 1.5 秒问一次进度 ----
   let ocTimer = 0;
-  const ocBusy = (d) => ['queued', 'downloading', 'unpacking'].includes(d?.state);
   function ocSet(d) {
     const was = A.ocDl?.state;
     A.ocDl = d && typeof d === 'object' ? d : null;
     clearTimeout(ocTimer);
-    if (ocBusy(A.ocDl)) ocTimer = setTimeout(ocPoll, 1500);
+    if (dlBusy(A.ocDl)) ocTimer = setTimeout(ocPoll, 1500);
     if (was && was !== 'ready' && A.ocDl?.state === 'ready') {
       toast('OpenCode 下载好了，填了 Key 的几家可以派单了。', 'ok');
       dispatchEvent(new Event('lp:acct'));
@@ -378,17 +401,13 @@
     try { ocSet(await nodeApi({ action: 'opencode-dl', ...(cancel && { cancel: true }) })); } catch (e) { toast(err(e), 'err'); }
     paint();
   }
-  const ocMB = (n) => Math.max(1, Math.round((n || 0) / 1048576));
   const ocAuto = () => Boolean(ownKeys() && A.ocDl?.supported);
   // 「首次使用会自动下载」：按钮 / 进度 / 失败说明；手动装收进「高级 / 我想自己装」
   function ocDlBlock(card) {
     const d = A.ocDl, mine = `<details class="lpa-how" data-help="oc-own-${card}"><summary>高级 / 我想自己装</summary>${installHelp('opencode', card)}</details>`;
     let body;
-    if (ocBusy(d)) {
-      const txt = d.state === 'unpacking' ? '下载好了，正在解开…' : d.state === 'queued' ? '准备下载…' : `正在下载 OpenCode… ${ocMB(d.got)} / ${ocMB(d.size)} MB`;
-      body = `<div class="lpa-dl"><progress max="${d.size || 1}" value="${d.state === 'unpacking' ? d.size || 1 : d.got || 0}" aria-label="OpenCode 下载进度"></progress>
-        <span class="muted" role="status">${txt}</span>${d.state === 'unpacking' ? '' : '<button class="btn sm ghost" data-lpa="oc-dl-stop">暂停</button>'}</div>`;
-    } else if (d.state === 'error') {
+    if (dlBusy(d)) body = dlBar(d, 'OpenCode', 'data-lpa="oc-dl-stop"');
+    else if (d.state === 'error') {
       body = `<p class="lpa-note bad" role="alert">${esc(d.err)}</p><div><button class="btn sm primary" data-lpa="oc-dl">重试</button> <button class="btn sm" data-lpa="detect" data-tool="opencode">重新检测</button></div>`;
     } else {
       const paused = d.state === 'paused' && d.got > 0;
@@ -453,7 +472,7 @@
       const r = await nodeApi({ action: 'payg-key-save', provider: kid, key: v.key, ...(kid === 'custom' && { name: v.name, baseURL: v.baseURL, model: v.model }) });
       A.keys = r;
       if (r.opencodeDl) ocSet(r.opencodeDl); // 电脑上还没有 OpenCode：本机已在后台开始下载
-      toast((r.test?.ok ? '已保存。' + r.test.text : '已保存，但' + (r.test?.text || '还没测通')) + (ocBusy(r.opencodeDl) ? '。正在自动下载 OpenCode，卡片上能看进度' : ''), r.test?.ok ? 'ok' : 'warn');
+      toast((r.test?.ok ? '已保存。' + r.test.text : '已保存，但' + (r.test?.text || '还没测通')) + (dlBusy(r.opencodeDl) ? '。正在自动下载 OpenCode，卡片上能看进度' : ''), r.test?.ok ? 'ok' : 'warn');
       if (typeof flLoadPayg === 'function') flLoadPayg(true);
       dispatchEvent(new Event('lp:acct'));
     } catch (e) { again = { name: v.name || '', baseURL: v.baseURL || '', model: v.model || '', error: err(e) }; }
@@ -584,6 +603,7 @@
   document.addEventListener('click', (e) => {
     if (!e.target.closest?.('[data-lp-todo]')) return;
     A.guide = 'todo'; A.todoFocus = true;
+    for (const { tool } of SUBS) put('lp.sendAnyway.' + tool, ''); // 去登录了：Code 页「仍然发送」的记号作废，以后没登录照样提醒
   }, true);
 
   // ---- 动作 ----
@@ -628,7 +648,7 @@
         : '建好后打开这个号专用的浏览器，你在那里登录；回环不经手密码。按量 key（DeepSeek 等）在 OpenCode 里登录。', fields, ok: '创建并登录' });
     if (!v || !v.name) return;
     const t = tool || v.tool;
-    if (installed(t) === false) return toast('请先按下方说明安装，装好后点「重新检测」。', 'err');
+    if (installed(t) === false) return toast('还没装这一家的程序，先在下方点「一键安装」。', 'err');
     try { await vps(t === 'claude' ? '/accounts' : '/ai/accounts', { method: 'POST', body: { tool: t, name: v.name } }); }
     catch (e) { return toast(err(e), 'err'); }
     const proxy = (v.proxy || '').trim();
@@ -946,6 +966,8 @@
       return keyAct(b.dataset.k, 'payg-key-remove');
     },
     install: b => install(b.dataset.tool),
+    'install-stop': b => install(b.dataset.tool, { cancel: true }),
+    'install-proxy': b => installVia(b.dataset.tool),
     locate: async b => {
       const tool = b.dataset.tool;
       if (!NODE_EX.includes(tool)) return;

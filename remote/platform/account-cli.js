@@ -1,22 +1,19 @@
 'use strict';
 const { capsOf } = require('../executor-caps.js');
-const fs = require('fs');
+const cliBins = require('../cli-bins.js');
 const path = require('path');
 const { spawn } = require('child_process');
 
-// 回环使用本机节点已经配置的官方程序；未配置时再找 PATH。
+// 回环使用本机节点已经配置的官方程序；未配置、或 Windows 上配置的文件已经不在，再找 PATH 和已知安装位置。
 function executable(tool, home, conf, win) {
   const config = require('../jsonfile.js').readJson(path.join(conf, 'node.json'), {});
   const configured = config?.executors?.[tool]?.bin;
-  if (configured && path.isAbsolute(configured)) return configured;
+  if (configured && path.isAbsolute(configured) && (!win || cliBins.isFile(configured))) return configured;
   const dirs = [path.join(home, '.local', 'bin'), ...(process.env.PATH || '').split(path.delimiter).filter(path.isAbsolute)];
   // Windows 上 npm 装的官方 CLI 只有 codex.cmd 这类转接脚本，没有 .exe（12-05 终审实测本机就是）
-  const names = win ? [tool + '.exe', tool + '.cmd'] : [tool];
-  for (const name of names) for (const dir of dirs) {
-    const file = path.join(dir, name);
-    if (fs.statSync(file, { throwIfNoEntry: false })?.isFile()) return file;
-  }
-  return '';
+  const at = (name) => dirs.map((dir) => path.join(dir, name));
+  const files = win ? [...at(tool + '.exe'), ...cliBins.known(tool, { home }), ...at(tool + '.cmd')] : at(tool);
+  return files.find(cliBins.isFile) || (path.isAbsolute(configured || '') ? configured : '');
 }
 function command(bin, args) {
   if (/\.[cm]?js$/i.test(bin)) return [process.execPath, [bin, ...args]];

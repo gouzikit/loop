@@ -18,6 +18,7 @@ const { StringDecoder } = require('node:string_decoder');
 
 const platform = require('./platform/index.js');
 const { capsOf, dropClaudeSession, dropGatewayEnv } = require('./executor-caps.js');
+const cliBins = require('./cli-bins.js');
 const { isPrivatePath } = require('./actions.js');
 const { accountHome } = require('./node-proto.js');
 const { agyEnv, executable: accountCliExecutable } = require('./platform/account-cli.js');
@@ -881,26 +882,8 @@ function createCodeDriver({
   }
 
   // ---------------------------------------------------------------- 执行者二进制与四档权限探测
-  function winClaudeCandidates() {
-    const homeDir = HOME || os.homedir();
-    const apps = path.join(localAppData || path.join(homeDir, 'AppData', 'Local'), 'Programs');
-    return [
-      ...(process.env.PATH || '').split(path.delimiter).filter(path.isAbsolute).map((x) => path.join(x, 'claude.exe')),
-      path.join(homeDir, '.local', 'bin', 'claude.exe'),
-      path.join(apps, 'claude-code', 'claude.exe'),
-      path.join(apps, 'claude-code', 'node_modules', '@anthropic-ai', 'claude-code', 'bin', 'claude.exe'),
-    ];
-  }
-
-  function winAgyCandidates() {
-    const homeDir = HOME || os.homedir();
-    const apps = path.join(localAppData || path.join(homeDir, 'AppData', 'Local'), 'Programs');
-    return [
-      ...(process.env.PATH || '').split(path.delimiter).filter(path.isAbsolute).map((x) => path.join(x, 'agy.exe')),
-      path.join(homeDir, '.local', 'bin', 'agy.exe'),
-      path.join(apps, 'antigravity', 'agy.exe'),
-    ];
-  }
+  // 位置表在 cli-bins.js，和节点设置、主控对话用同一张
+  const winCandidates = (id) => cliBins.candidates(id, { win: true, home: HOME || os.homedir(), localAppData });
 
   function isWinBatch(file) {
     return WIN && /\.(cmd|bat)$/i.test(String(file || ''));
@@ -941,11 +924,11 @@ function createCodeDriver({
       if (ok) return { bin: ok, reason: '' };
     } catch { /* 继续按默认位置查找 */ }
     if (driver.protocol === 'claude-stream') {
-      const list = WIN ? winClaudeCandidates() : [path.join(HOME, '.local/bin/claude'), '/usr/local/bin/claude'];
+      const list = WIN ? winCandidates('claude') : [path.join(HOME, '.local/bin/claude'), '/usr/local/bin/claude'];
       const hit = list.find((f) => accept(f));
       if (hit) return { bin: hit, reason: '' };
     } else if (driver.protocol === 'acp' && WIN) {
-      const hit = winAgyCandidates().find((f) => accept(f));
+      const hit = winCandidates('agy').find((f) => accept(f));
       if (hit) return { bin: hit, reason: '' };
     }
     return {

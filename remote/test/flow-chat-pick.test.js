@@ -247,6 +247,14 @@ test('手机连发两句，主控逐轮通知正文位置，敏感值在事件�
   assert.ok(!JSON.stringify(got).includes(secret));
 });
 
+test('主控没登录：英文原话换成一句中文，带「去登录」标记', async () => {
+  const h = harness({}, null), say = 'Not logged in · Please run /login';
+  const c = await h.post({ action: 'send', text: '你好' });
+  h.reply(0, [{ type: 'assistant', message: { content: [{ type: 'text', text: say }] } }, { type: 'result', is_error: true, result: say }], 1);
+  const { msgs } = await h.get(c.id);
+  assert.deepEqual(msgs.filter((m) => m.role !== 'user').map((m) => [m.role, m.fix, /还没登录/.test(m.text), /run/.test(m.text)]), [['sys', 'login', true, false]]);
+});
+
 test('手机主控登录失败时，账号状态记录也只收到脱敏错误', async () => {
   const errors = [], secret = 'synthetic-secret';
   const h = harness({}, null, { auth: { mark: (_tool, _slot, msg) => errors.push(msg) }, redact: s => s.replaceAll(secret, '***') });

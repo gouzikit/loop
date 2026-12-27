@@ -1886,7 +1886,7 @@ function fcRender() {
     else if (m.role === 'card') h = `<div class="fc-card" data-rt-card="${m.key}">${rtCardHtml(m.key)}</div>`;
     else if (m.job) h = `<div class="fc-sys job">${esc(m.text)}<button class="link" data-act="fc-ask" data-id="${m.job}">让 Claude 看看</button><button class="link" data-act="fc-job" data-id="${m.job}">详情</button></div>`;
     else if (m.fix === 'model') h = `<div class="fc-sys">${esc(m.text)}<button class="btn sm primary" data-act="fc-fix" data-m="claude-opus-5-6">换成 Opus 5.6 重发</button><button class="btn sm" data-act="fc-fix" data-m="claude-sonnet-5-6">换成 Sonnet 5.6 重发</button></div>`;
-    else h = `<div class="fc-sys${m.err ? ' err' : ''}">${m.err ? '⚠ ' : ''}${esc(m.text)}</div>`;
+    else h = `<div class="fc-sys${m.err ? ' err' : ''}">${m.err ? '⚠ ' : ''}${esc(m.text)}${m.fix === 'login' && S.features?.loopShell ? ' <button class="btn sm primary" data-lp-nav="claude" data-lp-todo="1">去登录</button>' : ''}</div>`;
     prev = m.role;
     return h;
   }).join('');

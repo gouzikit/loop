@@ -154,6 +154,12 @@ if (prompt.trim() === '/context') {
   return;
 }
 
+if (prompt.includes('[NOT_LOGGED_IN]')) { // 2.1.x 没登录时：同一句英文先当回复、再当结果各说一遍
+  const say = 'Not logged in · Please run /login';
+  emit({ type: 'assistant', message: { model: '<synthetic>', content: [{ type: 'text', text: say }] } });
+  emit({ type: 'result', session_id: sid, is_error: true, result: say });
+  process.exit(1);
+}
 const logFile = process.env.FAKE_CLAUDE_LOG || '';
 if (logFile) {
   fs.appendFileSync(logFile, JSON.stringify({
@@ -2113,6 +2119,17 @@ function setupHarness(t, extra = {}) {
   const post = (p, b = {}, source = 'console') => cs.handle(p, 'POST', new URLSearchParams(), async () => b, source);
   return { root, home, proj, outside, conf, cs, get, post, claudeBin, agyBin, codexBin };
 }
+
+test('没登录时只留一句中文和「去登录」标记，不显示英文原话', async (t) => {
+  const h = setupHarness(t);
+  const [code, b] = await h.post('/flow/code/session', { action: 'send', executor: 'claude', cwd: h.proj, text: '[NOT_LOGGED_IN] 你好' });
+  assert.equal(code, 200, b.error);
+  const d = await waitUntil(async () => { const [, x] = await h.get('/flow/code/session', { id: b.id }); return x.running ? null : x; });
+  const notes = d.msgs.filter((m) => m.role !== 'user' && /登录|logged in/i.test(m.text));
+  assert.equal(notes.length, 1, JSON.stringify(notes));
+  assert.deepEqual([notes[0].role, notes[0].fix, notes[0].err], ['sys', 'login', true]);
+  assert.match(notes[0].text, /^Claude.*还没登录.*再发一次。$/);
+});
 
 test('三家执行者收发与续接、工具全开、对话流步骤汇总与上下文连接器', async (t) => {
   const h = setupHarness(t);

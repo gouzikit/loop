@@ -51,6 +51,9 @@ const VERIFY_ENV_RE = /ECONNREFUSED|ECONNRESET|ETIMEDOUT|ENOTFOUND|EAI_AGAIN|soc
 const OWN_EXECUTOR_RE = /反重力要跑的命令被拦下后没有换办法接着做/;
 
 // executor：codex / opencode / …；free：这单用的是不是免费模型
+// 聊天里官方程序直接回的「没登录」英文（Not logged in · Please run /login 这类）→ 给人看的一句，页面据 fix: 'login' 放「去登录」按钮
+const needsLogin = (text) => AUTH_RE.test(String(text || ''));
+const loginText = (name, raw = '') => `${name} 的账号还没登录，或者登录已经失效。登录好以后，把这句再发一次。` + (/run \/login/i.test(raw) ? '' : `（原文：${String(raw).trim().slice(0, 200)}）`);
 // 返回 'codex_quota' | 'agy_quota' | 'pay' | 'free_limit' | 'auth' | 'infra' | 'executor' | ''（认不出）
 function classify(err, { executor = '', free = false, distinguishConfig = false } = {}) {
   const s = String(err || '');
@@ -69,4 +72,4 @@ function classify(err, { executor = '', free = false, distinguishConfig = false 
 }
 // 按账号算额度、额度用完要换号的那几类（键：执行者:账号）
 const ACCT_QUOTA = { codex_quota: 'codex', agy_quota: 'agy' };
-module.exports = { PLAN_LIMIT_RE, DEACTIVATED_RE, CODEX_QUOTA_RE, AGY_QUOTA_RE, groupLimitOf, ACCT_QUOTA, resetsIn, PAY_RE, FREE_LIMIT_RE, AUTH_RE, INFRA_RE, CHAT_MODEL_RE, CHAT_QUOTA_RE, VERIFY_ENV_RE, OWN_EXECUTOR_RE, classify };
+module.exports = { PLAN_LIMIT_RE, DEACTIVATED_RE, CODEX_QUOTA_RE, AGY_QUOTA_RE, groupLimitOf, ACCT_QUOTA, resetsIn, PAY_RE, FREE_LIMIT_RE, AUTH_RE, INFRA_RE, CHAT_MODEL_RE, CHAT_QUOTA_RE, VERIFY_ENV_RE, OWN_EXECUTOR_RE, classify, needsLogin, loginText };

@@ -703,26 +703,11 @@ test('出网代理：环境变量遵守 NO_PROXY；节点设置的代理、系�
 });
 
 // 测试专用的自签证书（127.0.0.1 / localhost，百年有效），只用来证明「不受信任的证书一律被拒」
-const SELF_CERT = `-----BEGIN CERTIFICATE-----
-MIIBnDCCAUGgAwIBAgIUSDxUVErI4YlCZwjRuSFUEdkV66AwCgYIKoZIzj0EAwIw
-FDESMBAGA1UEAwwJbG9jYWxob3N0MCAXDTI2MTIxNjEwMTYyNloYDzIxMjYxMTIy
-MTAxNjI2WjAUMRIwEAYDVQQDDAlsb2NhbGhvc3QwWTATBgcqhkjOPQIBBggqhkjO
-PQMBBwNCAAQoigl31vTxOL6ZUW98DiRzFzX52gOBe5KBDuuXcj6vf+z96xlHRBMO
-dTCwi+hyMWkLjllpXojRpqqpnX98O5Myo28wbTAdBgNVHQ4EFgQUIOkrQjmHYHaw
-SI99zBs9V+AbkhkwHwYDVR0jBBgwFoAUIOkrQjmHYHawSI99zBs9V+AbkhkwDwYD
-VR0TAQH/BAUwAwEB/zAaBgNVHREEEzARhwR/AAABgglsb2NhbGhvc3QwCgYIKoZI
-zj0EAwIDSQAwRgIhALurBVtvY3EoK5UYRwJKsAoaTjbHcePuHTOfLtRNroXDAiEA
-0M/YoBQORAjaks/W450TdpBYbh601dWizVaXQZgRF6U=
------END CERTIFICATE-----`;
-const SELF_KEY = ['-----BEGIN', 'PRIVATE KEY-----'].join(' ') + `
-MIGHAgEAMBMGByqGSM49AgEGCCqGSM49AwEHBG0wawIBAQQgm9x7L4wi1lkfDiBf
-AFjZssatU80f5SYagzFdJ5KYdlmhRANCAAQoigl31vTxOL6ZUW98DiRzFzX52gOB
-e5KBDuuXcj6vf+z96xlHRBMOdTCwi+hyMWkLjllpXojRpqqpnX98O5My
-` + ['-----END', 'PRIVATE KEY-----'].join(' ');
+const SELF = require('./fixtures/tls-localhost.js');
 
 test('证书校验：NODE_TLS_REJECT_UNAUTHORIZED=0 也关不掉，直连和经代理隧道都拒绝自签证书', async (t) => {
   const https = require('node:https');
-  const srv = https.createServer({ cert: SELF_CERT, key: SELF_KEY }, (req, res) => res.end('{"ok":true}'));
+  const srv = https.createServer(SELF, (req, res) => res.end('{"ok":true}'));
   await new Promise((r) => srv.listen(0, '127.0.0.1', r));
   t.after(() => new Promise((r) => { srv.closeAllConnections?.(); srv.close(r); }));
   const proxy = http.createServer();

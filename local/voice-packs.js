@@ -9,6 +9,7 @@
 const fs = require('fs');
 const fsp = fs.promises;
 const path = require('path');
+const { splitGet } = require('./split-get.js');
 const crypto = require('crypto');
 
 const GH = 'https://github.com/k2-fsa/sherpa-onnx/releases/download/';
@@ -116,9 +117,8 @@ function catalog(platform = PLATFORM) {
 // 高精度档带上断句模型（0.6 MB）：长录音靠它在停顿处切成 ≤ 20 秒的段
 const NEEDS = { dictation: ['runtime', 'asr'], listen: ['runtime', 'asr', 'vad'], punct: ['runtime', 'punct'], melo: ['runtime', 'melo'], qwen3: ['runtime', 'qwen3', 'vad'] };
 
-function packs({ root, fetchImpl = fetch, platform = PLATFORM, cat = catalog(platform), unpack = unpackInThread, log = () => {}, net: netOpt = {} }) {
+function packs({ root, dlDir = path.join(root, 'dl'), fetchImpl = fetch, platform = PLATFORM, cat = catalog(platform), unpack = unpackInThread, log = () => {}, net: netOpt = {} }) {
   const net = { ...NET, ...netOpt };
-  const dlDir = path.join(root, 'dl');
   const st = {}; // id → { state, got, total, err, ctl }（total：正在用的那套源的总大小，镜像是散文件，和整包不一样大）
   const dirOf = (id) => path.join(root, id);
   const okFile = (id) => path.join(dirOf(id), '.ok');
@@ -151,11 +151,21 @@ function packs({ root, fetchImpl = fetch, platform = PLATFORM, cat = catalog(pla
     await fsp.mkdir(dlDir, { recursive: true });
     const dst = path.join(dlDir, part.file), tmp = dst + '.part';
     if (await partSize(dst) === part.size) { onBytes(part.size, true); return dst; }
+    if (part.split) { // 按连接限速的源：分几段同时下（split-get.js）
+      const half = dst + '.split';
+      try { await splitGet({ url: part.urls[0], tmp: half, size: part.size, get: fetchImpl, signal, onBytes, connectMs: net.connectMs, stallMs: net.stallMs, ...part.split }); }
+      catch (e) { throw signal?.aborted ? paused() : e; }
+      const good = await hashFile(half, part);
+      await fsp.rm(half + '.json', { force: true });
+      if (!good) { await fsp.rm(half, { force: true }); throw new Error(`${part.file} 校验不通过（文件不完整或被改过），已删掉，重试会重新下载`); }
+      await fsp.rename(half, dst);
+      return dst;
+    }
     let lastErr;
     for (let u = 0; u < part.urls.length; u++) {
       const url = part.urls[u], mayLeave = canLeave || u < part.urls.length - 1;
       const ac = new AbortController();
-      let why = '', have = 0, began = 0, from = 0, lastAt = 0;
+      let why = '', have = 0, began = 0, from = 0, lastAt = 0, wrote = null;
       const stop = (w) => { if (!why) { why = w; ac.abort(); } };
       const onPause = () => stop('pause');
       if (signal) { if (signal.aborted) throw paused(); signal.addEventListener('abort', onPause); }
@@ -176,16 +186,19 @@ function packs({ root, fetchImpl = fetch, platform = PLATFORM, cat = catalog(pla
           else if (!r.ok) { await r.body?.cancel?.(); throw new Error(`下载 ${part.file} 失败（HTTP ${r.status}）`); }
           began = lastAt = Date.now(); from = have;
           const out = fs.createWriteStream(tmp, { flags: have ? 'a' : 'w' });
+          out.on('error', (e) => { wrote = e; ac.abort(); }); // 硬盘满、文件被占用：没人接这个错整个服务会退出
           try {
             for await (const c of r.body) {
               if (why) break;
               have += c.length; lastAt = Date.now();
               if (have > part.size) throw new Error(`${part.file} 比预期的大，已停止`);
-              if (!out.write(c)) await new Promise((res) => out.once('drain', res));
+              if (!out.write(c)) await new Promise((res) => { const go = () => { out.off('drain', go); out.off('close', go); res(); }; out.on('drain', go); out.on('close', go); });
+              if (wrote) break;
               onBytes(have);
             }
           } finally { await new Promise((res) => out.end(res)); }
         }
+        if (wrote) throw wrote;
         if (why) throw new Error(why);
         if (have !== part.size) throw new Error(`${part.file} 没下完`);
         if (!(await hashFile(tmp, part))) { await fsp.rm(tmp, { force: true }); throw new Error(`${part.file} 校验不通过（文件不完整或被改过），已删掉，重试会重新下载`); }
@@ -194,7 +207,7 @@ function packs({ root, fetchImpl = fetch, platform = PLATFORM, cat = catalog(pla
       } catch (e) {
         if (why === 'pause' || (signal && signal.aborted)) throw paused();
         const say = { timeout: '连不上（超时）', stall: '下载停住了', slow: '速度太慢，换个源' }[why];
-        lastErr = say ? Object.assign(new Error(`${part.file} ${say}`), { slow: why === 'slow' }) : e;
+        lastErr = say ? Object.assign(new Error(`${part.file} ${say}`), { slow: why === 'slow' }) : wrote || e;
         log('voice download ' + url + ': ' + lastErr.message);
       } finally {
         clearInterval(dog);

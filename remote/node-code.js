@@ -4,7 +4,7 @@ const path = require('path');
 const { createHash } = require('crypto');
 const local = path.join(__dirname, '..', 'local');
 const shared = [
-  'node-code.js', 'tools-policy.js', 'tools-policy.json', 'actions.js', 'executor-caps.js', 'tools.js', 'tools-quarantine.js', 'tools-switch.js', 'tools-toml.js', 'node-proto.js', 'flow-view.js', 'flow-file.js', 'node-protection.js', 'node-output.js', 'node-gateway.js', 'flow-gateway.js', 'run-slots.js', 'platform/run-sampler.js',
+  'node-code.js', 'tools-policy.js', 'tools-policy.json', 'actions.js', 'executor-caps.js', 'cli-bins.js', 'tools.js', 'tools-quarantine.js', 'tools-switch.js', 'tools-toml.js', 'node-proto.js', 'flow-view.js', 'flow-file.js', 'node-protection.js', 'node-output.js', 'node-gateway.js', 'flow-gateway.js', 'run-slots.js', 'platform/run-sampler.js',
   'flow-acct-cost.js', 'flow-classify.js', 'flow-context.js', 'flow-model.js', 'flow-private-output.js',
   'flow-recovery.js', 'flow-relay.js', 'flow-verify.js', 'redlines.js', 'window-proof.js', 'sandbox.js', 'workspace-sandbox-guard.mjs', 'release-manifest.js',
   'spawn-relay.js', 'agy-progress.js', 'agy-readonly.js', 'exec-act.js', 'proc-cpu.js', 'free-health.js', 'ai.js', 'claude-quota.js', 'jsonfile.js', 'stall.js', 'file-update.js', 'opencode-auth.js',
@@ -27,7 +27,7 @@ function digestFiles(root, files, read = f => fs.readFileSync(path.join(root, f)
 }
 // 可交付的程序文件只从此清单读；项目、状态目录和未跟踪的同名模式文件均不打包。
 const personalFiles = [
-  'node-events.js', 'agy-update.js', 'cli-update.js', 'cli-worth.js', 'claude-models.js',
+  'node-events.js', 'agy-update.js', 'cli-update.js', 'cli-worth.js', 'npm-official.js', 'claude-models.js',
   'caller-auth.js', 'exit-bridge.js', 'browser-peer.js', 'login-relay.js', 'proxy-front.js', 'clash-front.js', 'exit-wizard.js', 'linux-box.js', 'node-accounts.js', 'node-agent.js', 'node-apply.js', 'node-approval.js',
   'node-claude-permission.js', 'node-cli.js', 'node-code-session.js', 'node-config.js', 'node-console.js', 'node-executor.js', 'node-logon.js',
   'node-session.js', 'node-hybrid.js', 'node-work.js', 'slot-proxy.js', 'project-map.js', 'snap-build.js', 'node-recipe.js', 'media-recipes.js', 'media-run.js', 'media-tools.js', 'git-tool.js', 'exec-tools.js', 'opencode-bin.js', 'mini-npm.js', 'window-sign.js', 'win-ps.js', 'win-box/account.js', 'win-box/acl.ps1',
