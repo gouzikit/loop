@@ -6,12 +6,26 @@
 
 > **Loop (回环)** is a free, open-source Windows desktop workbench for the AI agents you already use (**Claude Code, Codex, Antigravity**, or **DeepSeek / GLM / Kimi** with your own API key). Pick **any folder** (Git not required), describe the task in plain words, review every change or media output before it lands, and follow jobs from your phone over an end-to-end encrypted relay. **[Read this in English →](README.en.md)**
 
-![Windows 10/11](https://img.shields.io/badge/Windows-10%20%2F%2011%20(64--bit)-0078D4?style=flat-square)
-![License](https://img.shields.io/badge/License-Apache--2.0-blue?style=flat-square)
-![Zero Runtime Deps](https://img.shields.io/badge/Runtime%20Dependencies-Zero%20npm-1b7348?style=flat-square)
-![Installer](https://img.shields.io/badge/Installer-~28%20MB-b4552d?style=flat-square)
+<p>
+  <a href="https://github.com/gouzikit/loop/stargazers"><img alt="GitHub Stars" src="https://img.shields.io/github/stars/gouzikit/loop?style=social" /></a>
+  <a href="https://github.com/gouzikit/loop/network/members"><img alt="GitHub Forks" src="https://img.shields.io/github/forks/gouzikit/loop?style=social" /></a>
+  <img alt="Windows 10/11" src="https://img.shields.io/badge/Windows-10%20%2F%2011%20(64--bit)-0078D4?style=flat-square" />
+  <img alt="License" src="https://img.shields.io/badge/License-Apache--2.0-blue?style=flat-square" />
+  <img alt="Zero Runtime Deps" src="https://img.shields.io/badge/Runtime%20Dependencies-Zero%20npm-1b7348?style=flat-square" />
+  <img alt="Installer" src="https://img.shields.io/badge/Installer-~28%20MB-b4552d?style=flat-square" />
+</p>
 
-[三分钟上手 →](docs/product/quickstart.md) · [下载安装包](../../releases) · [从源码运行](#方式二从源码运行开发者) · [手机接力](#-手机接力与安全边界) · [English](README.en.md)
+[三分钟上手 →](docs/product/quickstart.md) · [下载安装包](../../releases) · [从源码运行](#方式二从源码运行开发者) · [手机接力](#-手机接力与安全边界) · [赞赏支持](#-请作者喝杯咖啡) · [English](README.en.md)
+
+<p align="center"><b>官方推荐网关 · Gouzi API</b></p>
+
+<p align="center">
+  <a href="https://gouziapi.com">
+    <img src="docs/product/img/gouziapi-banner-zh.png" width="760" alt="Gouzi API：原生多协议 AI 模型聚合网关，开箱接入回环 Loop" />
+  </a>
+</p>
+
+<p align="left"><sub>推荐作者自营的 <a href="https://gouziapi.com"><b>Gouzi API</b></a>（<code>gouziapi.com</code>）—— 硅谷直连原生多协议 AI 模型聚合网关，专为 Claude Code、Codex CLI、Cursor 与回环 Loop 按量接口打造。Anthropic、OpenAI、Gemini 严格拆分原生通道不降级转译，完整透传提示词缓存与思考签名，双上游自动热备熔断；开业特惠 <b>¥6.0 兑 $1.00</b>，¥6 起充无月费，支付宝官方直充，在回环「按量 API / 自带 Key」里填入 Base URL 与 Key 即可即刻开跑。</sub></p>
 
 <br>
 
@@ -205,6 +219,39 @@ node local/server.js --loop --open
 Installers are **not signed yet**; the policy above takes effect once the application is approved. Every signing request will be approved manually, and only binaries built from this repository will be signed.
 
 安装包由 [GitHub Actions](.github/workflows/windows.yml) 从本仓库的源码打包，带 GitHub 来源证明，可以用 `gh attestation verify <安装包> -R gouzikit/loop` 核对（从 1.2.80 起）。
+
+---
+
+## ☕ 请作者喝杯咖啡
+
+如果回环对你的日常工作有帮助，欢迎赞赏支持，你的每一份鼓励都是持续迭代的动力 ❤️
+
+<table>
+<tr>
+<td align="center" width="50%">
+<a href="https://afdian.com/a/gouzikit" target="_blank">
+<img src="docs/product/img/afdian-button.png" width="260" alt="在爱发电支持 GouziKit" />
+</a><br />
+<b>爱发电（微信 / 支付宝）</b>
+</td>
+<td align="center" width="50%">
+<a href="https://gouziapi.com" target="_blank">
+<img src="docs/product/img/gouziapi-banner-zh.png" width="320" alt="Gouzi API 原生多协议 AI 网关" />
+</a><br />
+<b>使用作者中转站 · <a href="https://gouziapi.com">gouziapi.com</a></b>
+</td>
+</tr>
+</table>
+
+---
+
+## ⭐ Star History
+
+如果本项目对你有帮助，欢迎点一个 ⭐ Star，让更多人发现回环。
+
+<a href="https://www.repostars.dev/?repos=gouzikit%2Floop&theme=ocean">
+  <img alt="Star History Chart" src="https://www.repostars.dev/api/embed?repo=gouzikit/loop&theme=ocean" />
+</a>
 
 ---
 

@@ -4,12 +4,26 @@
 
 **A lightweight Windows workbench for the AI agents you already use. Point it at any folder, see every change, comment on any line, and roll back what you don't like.**
 
-![Windows 10/11](https://img.shields.io/badge/Windows-10%20%2F%2011%20(64--bit)-0078D4?style=flat-square)
-![License](https://img.shields.io/badge/License-Apache--2.0-blue?style=flat-square)
-![Zero Runtime Deps](https://img.shields.io/badge/Runtime%20Dependencies-Zero%20npm-1b7348?style=flat-square)
-![Installer](https://img.shields.io/badge/Installer-~28%20MB-b4552d?style=flat-square)
+<p>
+  <a href="https://github.com/gouzikit/loop/stargazers"><img alt="GitHub Stars" src="https://img.shields.io/github/stars/gouzikit/loop?style=social" /></a>
+  <a href="https://github.com/gouzikit/loop/network/members"><img alt="GitHub Forks" src="https://img.shields.io/github/forks/gouzikit/loop?style=social" /></a>
+  <img alt="Windows 10/11" src="https://img.shields.io/badge/Windows-10%20%2F%2011%20(64--bit)-0078D4?style=flat-square" />
+  <img alt="License" src="https://img.shields.io/badge/License-Apache--2.0-blue?style=flat-square" />
+  <img alt="Zero Runtime Deps" src="https://img.shields.io/badge/Runtime%20Dependencies-Zero%20npm-1b7348?style=flat-square" />
+  <img alt="Installer" src="https://img.shields.io/badge/Installer-~28%20MB-b4552d?style=flat-square" />
+</p>
 
-[Quickstart and architecture](docs/product/quickstart.en.md) · [Download](../../releases) · [Run from source](#run-from-source) · [Phone relay](#phone-relay) · [简体中文](README.md)
+[Quickstart and architecture](docs/product/quickstart.en.md) · [Download](../../releases) · [Run from source](#run-from-source) · [Phone relay](#phone-relay) · [Support](#-support-the-author) · [简体中文](README.md)
+
+<p align="center"><b>Official Recommended Gateway · Gouzi API</b></p>
+
+<p align="center">
+  <a href="https://gouziapi.com">
+    <img src="docs/product/img/gouziapi-banner-en.png" width="760" alt="Gouzi API — Native Multi-Protocol AI Gateway for Loop, Claude Code & Codex" />
+  </a>
+</p>
+
+<p align="left"><sub>Maintained by the author: <a href="https://gouziapi.com"><b>Gouzi API</b></a> (<code>gouziapi.com</code>) — a Silicon Valley direct native multi-protocol gateway for Claude Code, Codex CLI, Cursor, and Loop's bring-your-own-key mode. Dedicated Anthropic, OpenAI, and Gemini channels with full Prompt Caching &amp; Thinking passthrough, dual-upstream automatic failover, and pay-as-you-go pricing (<b>¥6.0 per $1.00</b>, no monthly subscription).</sub></p>
 
 <br>
 
@@ -93,6 +107,33 @@ Messages are encrypted with AES-256-GCM. The key travels in the QR code, after t
 - The cloud service is optional, run by us, and not part of this repository. See the [privacy policy](https://loop.dogclass.cn/privacy).
 
 **By default there is no sandbox on Windows, so an AI agent can read and write files on your computer.** Loop asks before the first job in a folder. The quickstart covers [the optional isolation setting](docs/product/quickstart.en.md#what-isolates-the-ai).
+
+## ☕ Support the Author
+
+If Loop helps your daily workflow, your support keeps development going ❤️
+
+<table>
+<tr>
+<td align="center" width="50%">
+<a href="https://afdian.com/a/gouzikit" target="_blank">
+<img src="docs/product/img/afdian-button.png" width="260" alt="Support GouziKit on Afdian" />
+</a><br />
+<b>Afdian · <a href="https://afdian.com/a/gouzikit">afdian.com/a/gouzikit</a></b>
+</td>
+<td align="center" width="50%">
+<a href="https://gouziapi.com" target="_blank">
+<img src="docs/product/img/gouziapi-banner-en.png" width="320" alt="Gouzi API Native Multi-Protocol AI Gateway" />
+</a><br />
+<b>Try the Author's Gateway · <a href="https://gouziapi.com">gouziapi.com</a></b>
+</td>
+</tr>
+</table>
+
+## ⭐ Star History
+
+<a href="https://www.repostars.dev/?repos=gouzikit%2Floop&theme=ocean">
+  <img alt="Star History Chart" src="https://www.repostars.dev/api/embed?repo=gouzikit/loop&theme=ocean" />
+</a>
 
 ## Contributing
 
