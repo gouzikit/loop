@@ -5,6 +5,7 @@ const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
 const setup = require('../../local/setup.js');
+const keys = require('../../local/ssh-keys.js');
 const { partialWrite } = require('../../remote/test/fixtures/partial-write.js');
 const { isolatedModule } = require('../../remote/test/fixtures/isolated-module.js');
 
@@ -129,19 +130,23 @@ test('恢复生成的公钥保存失败不登记成功，原公钥不被截断�
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'vpsc-adopt-'));
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
   const key = path.join(dir, 'test-key'), src = path.join(dir, 'source'), saved = [];
-  fs.writeFileSync(src, '仅用于测试的占位内容');
-  fs.writeFileSync(key + '.pub', '旧公钥\n');
-  const pub = 'ssh-ed25519 fixture 测试';
-  const make = isolatedModule(require.resolve('../../local/setup.js'), {
-    child_process: { execFile(bin, args, opts, cb) { cb(null, pub + '\r\n'); } },
-  }, { process: { env: { VPSC_SETUP_SELFTEST: '1' } } });
-  const { adoptKey } = make({ ED: { ROOT: dir, STATE_DIR: dir, KEY_FILE: key }, SSH_BIN: 'ssh',
-    saveConfig: b => saved.push(b), log() {} })._t;
-  await partialWrite(t, key + '.pub', () => assert.rejects(adoptKey(src), /本机公钥保存失败/));
-  assert.deepEqual(saved, []);
-  assert.equal(await adoptKey(src), true);
-  assert.equal(fs.readFileSync(key + '.pub', 'utf8'), pub + '\n');
+  const old = keys.generate(), next = keys.generate(), at = (k) => keys.pubLine(k).split(' ')[1];
+  fs.writeFileSync(src, keys.toOpenSSH(next, '', 'pass-word'));
+  const own = require('../../local/own-key.js').ownKey(key, dir); t.after(() => own.close());
+  own.replace(old, 'me', key + '.none');
+  const pub = fs.readFileSync(key + '.pub', 'utf8');
+  process.env.VPSC_SETUP_SELFTEST = '1'; t.after(() => { delete process.env.VPSC_SETUP_SELFTEST; });
+  const { adoptKey } = setup({ ED: { ROOT: dir, STATE_DIR: dir, KEY_FILE: key }, ownKey: own, SSH_BIN: 'ssh', saveConfig: b => saved.push(b), log() {} })._t;
+  await assert.rejects(adoptKey(src), /有口令/);
+  await partialWrite(t, key + '.pub', () => assert.rejects(adoptKey(src, 'pass-word'), /本机公钥保存失败/));
+  assert.deepEqual(saved, []); assert.equal(fs.readFileSync(key + '.pub', 'utf8'), pub); assert.ok(keys.same(own.get(), old), '没换成就还是原来那把');
+  assert.equal(await adoptKey(src, 'pass-word'), true);
+  assert.ok(fs.readFileSync(key + '.pub', 'utf8').includes(at(next))); assert.ok(keys.same(own.get(), next));
   assert.equal(saved[0].keyBackup.restored, true);
+  assert.equal(await adoptKey(src, 'pass-word'), false, '同一把不重复换');
+  const bak = fs.readdirSync(dir).filter((f) => /^test-key\.old-.*\.pub$/.test(f)); assert.equal(bak.length, 1);
+  assert.ok(fs.readFileSync(path.join(dir, bak[0]), 'utf8').includes(at(old)), '原来那把留底');
+  for (const f of fs.readdirSync(dir)) if (f !== 'source') assert.doesNotMatch(fs.readFileSync(path.join(dir, f), 'utf8'), /PRIVATE KEY/, f);
 });
 
 for (const windows of [false, true]) {
@@ -178,6 +183,9 @@ for (const windows of [false, true]) {
     await assert.rejects(exec(keygen, ['-y', '-P', '', '-f', output]));
     const pub = await exec(keygen, ['-y', '-P', 'test-passphrase', '-f', output]);
     assert.equal(pub.stdout.trim().split(' ')[1], fs.readFileSync(key + '.pub', 'utf8').split(' ')[1]);
+    assert.ok(keys.same(keys.parse(fs.readFileSync(output, 'utf8'), 'test-passphrase'), keys.parse(original.toString())), '自己写的带口令备份，自己也读得回');
+    const theirs = path.join(dir, 'theirs'); await exec(keygen, ['-q', '-t', 'ed25519', '-N', 'their-pass', '-f', theirs]);
+    assert.equal(keys.pubLine(keys.parse(fs.readFileSync(theirs, 'utf8'), 'their-pass')).split(' ')[1], fs.readFileSync(theirs + '.pub', 'utf8').split(' ')[1], 'ssh-keygen 加的口令也读得懂');
     assert.equal(fs.readFileSync(previous, 'utf8'), 'previous backup');
     assert.equal(fs.statSync(previous).ctimeMs, previousStat.ctimeMs);
     if (windows) {

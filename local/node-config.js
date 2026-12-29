@@ -71,10 +71,10 @@ function validProxyUrl(proxy) {
       u.port !== '0' && (!u.pathname || u.pathname === '/') && !u.search && !u.hash;
   } catch { return false; }
 }
-// 账号绑定的地址还可以带固定的前置（#via=127.0.0.1:端口，见 proxy-front.js）。只有回环自己会加；粘贴和批量导入仍按上面那条查，带了就拒绝
+// 账号绑定的地址还可以是 SSH 专线（ssh-lane.js），也可以带固定的前置（#via=127.0.0.1:端口，见 proxy-front.js）。只有回环自己会加；粘贴和批量导入仍按上面那条查，带了就拒绝
 function validSlotProxy(proxy) {
-  const { bare, frontOf } = require('./proxy-front.js');
-  try { return validProxyUrl(bare(proxy)) && (bare(proxy) === proxy || frontOf(proxy) > 0); } catch { return false; }
+  const { bare, frontOf, isLane, laneOf } = require('./proxy-front.js');
+  try { return isLane(proxy) ? Boolean(laneOf(proxy)) : validProxyUrl(bare(proxy)) && (bare(proxy) === proxy || frontOf(proxy) > 0); } catch { return false; }
 }
 function hasSlotProxy(config, id, slot) {
   const ex = config?.executors?.[id];
@@ -105,7 +105,8 @@ function boxUpstream(config, id, slot) {
 }
 function proxySummary(proxyUrl) {
   try {
-    const u = new URL(String(proxyUrl || ''));
+    const u = new URL(String(proxyUrl || '')), lane = require('./proxy-front.js').laneOf(u);
+    if (lane) return 'SSH 专线 ' + lane.host + ':' + lane.port;
     if (!['http:', 'https:', 'socks5:', 'socks5h:'].includes(u.protocol) || !u.hostname) return '';
     const port = Number(u.port) || (u.protocol === 'https:' ? 443 : u.protocol.startsWith('socks') ? 1080 : 80);
     const host = u.hostname.includes(':') ? `[${u.hostname}]` : u.hostname;
@@ -143,6 +144,7 @@ function proxyGuard(proxy) {
     if (v.includes('#')) needles.add(v.replace(/#.*$/, '')); // 带固定前置的：专属代理自己的地址也要查
     try {
       const u = new URL(v);
+      if (u.protocol === 'ssh:') continue; // 用户名多半是 root，不是秘密；钥匙不在地址里
       if (u.username) {
         for (const name of [u.username, decodeURIComponent(u.username)]) {
           if (/^\w{1,3}$/.test(name)) shortNames.add(name);
@@ -363,6 +365,14 @@ function assertExitConfig(cfg) {
     if (!validModes(id, ex.slotModes)) bad();
   }
 }
+// 专线的钥匙和主机指纹在这个数据目录里：拨号时按编号来找
+function useLanes(cfg, dir) {
+  const { laneOf } = require('./proxy-front.js');
+  for (const ex of Object.values(cfg.executors)) for (const url of Object.values(ex.slotProxies || {})) {
+    const lane = laneOf(url);
+    if (lane) require('./ssh-lane.js').shared().register(lane.id, dir);
+  }
+}
 function read(dir) {
   const file = path.join(dir, 'node.json');
   let raw;
@@ -373,6 +383,7 @@ function read(dir) {
     const parsed = JSON.parse(raw.replace(/^\uFEFF/, ''));
     assertExitConfig(parsed);
     cfg = { isolation: 'off', ...parsed };
+    useLanes(cfg, dir);
   } catch {
     // 同一份损坏内容只备份一次，避免自动轮询反复写盘。
     const backup = file + '.corrupt-' + require('crypto').createHash('sha256').update(raw).digest('hex').slice(0, 16);

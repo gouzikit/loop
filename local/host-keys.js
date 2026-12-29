@@ -27,13 +27,14 @@ function writePrivate(file, content) {
   } finally { fs.rmSync(tmp, { force: true }); }
 }
 
-function productHostKeys(stateDir, ssh) {
+// agentAt：本机登录钥匙所在的内置 agent（own-key.js）。钥匙是加密存的，ssh 要经它签名
+function productHostKeys(stateDir, ssh, agentAt = '') {
   const file = path.resolve(stateDir, 'known_hosts');
   const config = path.resolve(stateDir, 'ssh_config');
   // 用 -F 传配置文件路径，Windows 上用户名带空格时，新窗口和复制的命令也能用同一份记录。
   const filename = file.split(path.sep).join('/').replace(/%/g, '%%');
   if (/[\r\n"]|\$\{/.test(filename)) throw new Error('数据目录路径无法用于 SSH 配置');
-  writePrivate(config, `StrictHostKeyChecking yes\nUserKnownHostsFile "${filename}"\nGlobalKnownHostsFile none\nUpdateHostKeys no\nCheckHostIP no\n`);
+  writePrivate(config, `StrictHostKeyChecking yes\nUserKnownHostsFile "${filename}"\nGlobalKnownHostsFile none\nUpdateHostKeys no\nCheckHostIP no\n${agentAt ? `IdentityAgent "${agentAt}"\n` : ''}`);
   const scanner = ssh.replace(/ssh(\.exe)?$/i, 'ssh-keyscan$1');
   let pending;
 

@@ -17,18 +17,33 @@ const VIA_RE = /^#via=127\.0\.0\.1:([1-9]\d{0,4})$/;
 const LOOPBACK = /^(?:localhost|\[?::1\]?|127(?:\.\d{1,3}){3}|0\.0\.0\.0|\[?::(?:ffff:.*)?\]?)$/i;
 const isLocal = (host) => LOOPBACK.test(String(host || ''));
 
+// SSH 专线（ssh-lane.js）的绑定地址：ssh://用户@主机:端口#lane=<编号>，经前置的再加 &via=…。钥匙和主机指纹按编号另存，不在地址里
+const LANE_RE = /^#lane=(l[0-9a-f]{12})(?:&via=127\.0\.0\.1:([1-9]\d{0,4}))?$/;
+const isLane = (url) => /^ssh:/i.test(String(url || ''));
+/** 专线地址 → { id, host, port, user, via }；不是专线返回 null，写法不对抛错 */
+function laneOf(url) {
+  if (!isLane(url)) return null;
+  let u, m;
+  try { u = url instanceof URL ? url : new URL(url); m = LANE_RE.exec(u.hash); } catch { /* 下面统一报 */ }
+  const port = Number(u?.port) || 22, via = Number(m?.[2]) || 0;
+  if (!m || u.password || u.search || (u.pathname && u.pathname !== '/') || !/^[a-z_][a-z0-9_-]{0,31}$/.test(u.username) ||
+      !/^[a-zA-Z0-9](?:[a-zA-Z0-9.-]{0,251}[a-zA-Z0-9])?$/.test(u.hostname) || isLocal(u.hostname) || (m[2] && !canFront(via))) throw Error('SSH 专线的设置无效，已拦截');
+  return { id: m[1], host: u.hostname, port, user: u.username, via };
+}
+
 /** 这个地址固定了哪个前置端口；没有是 0，写法不对就抛错（不当成没有，免得悄悄直连） */
 function frontOf(url) {
   const u = url instanceof URL ? url : new URL(url);
+  if (isLane(u)) return laneOf(u).via;
   if (!u.hash) return 0;
   const port = Number(VIA_RE.exec(u.hash)?.[1]);
   if (!canFront(port) || isLocal(u.hostname)) throw Error('专属代理的中转设置无效，已拦截');
   return port;
 }
-/** 去掉前置，只剩专属代理自己的地址 */
-const bare = (url) => String(url || '').replace(/#.*$/, '');
+/** 去掉前置，只剩专属代理自己的地址（专线的编号是地址的一部分，留着） */
+const bare = (url) => String(url || '').replace(isLane(url) ? /&via=.*$/ : /#.*$/, '');
 function withFront(url, port) {
-  const next = bare(url) + '#via=127.0.0.1:' + port;
+  const next = bare(url) + (isLane(url) ? '&' : '#') + 'via=127.0.0.1:' + port;
   frontOf(next);
   return next;
 }
@@ -94,4 +109,4 @@ async function check(port, { timeoutMs = 10000 } = {}) {
   } catch { return { up: true, ok: false, error: '前置端口起来了，但它现在用的节点连不出去。请在 Clash 里给「回环AI前置」换个节点' }; }
 }
 
-module.exports = { canFront, frontOf, bare, withFront, describe, isLocal, connectFront, takenPorts, listening, pickPort, check };
+module.exports = { canFront, frontOf, isLane, laneOf, bare, withFront, describe, isLocal, connectFront, takenPorts, listening, pickPort, check };

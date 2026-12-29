@@ -53,6 +53,12 @@ function proxyPortInfo(proxyUrl) {
   if (typeof proxyUrl !== 'string' || !proxyUrl.trim()) return null;
   let u;
   try { u = new URL(proxyUrl.trim()); } catch { return null; }
+  if (u.protocol === 'ssh:') {
+    try {
+      const { host, port } = front.laneOf(u), label = `SSH 专线 ${host}:${port}`;
+      return { protocol: u.protocol, host, port, isLoopback: false, hasAuth: true, label, shortLabel: label };
+    } catch { return null; }
+  }
   if (!['http:', 'https:', 'socks5:', 'socks5h:'].includes(u.protocol)) return null;
   const host = u.hostname;
   const port = Number(u.port) || defaultPortForProtocol(u.protocol);
@@ -71,6 +77,7 @@ function proxyPortInfo(proxyUrl) {
 function proxyKey(proxyUrl) {
   const info = proxyPortInfo(proxyUrl);
   if (!info) return '';
+  if (info.protocol === 'ssh:') return JSON.stringify(['ssh', info.host.toLowerCase()]); // 同一台服务器就是同一个出口，不管端口和用户名
   let user = new URL(proxyUrl.trim()).username;
   try { user = decodeURIComponent(user); } catch { /* 按原样比 */ }
   return JSON.stringify([info.isLoopback ? '127.0.0.1' : info.host.toLowerCase(), info.port, user]);
@@ -90,6 +97,11 @@ function testProxyTcp(proxyUrl, timeoutMs) {
   const limit = timeoutMs ?? (info.isLoopback ? 500 : 2500);
   const started = Date.now();
   let via = 0;
+  if (info.protocol === 'ssh:') {
+    // 专线查的是整条 SSH：指纹、钥匙、隧道都就绪才算。首次连接要握手，多等一会儿
+    const end = (error = '') => ({ ok: !error, host: info.host, port: info.port, latencyMs: Date.now() - started, ...(error && { error }) });
+    return require('./ssh-lane.js').shared().ready(proxyUrl.trim(), Math.max(limit, 25000)).then(() => end(), (e) => end(e.message));
+  }
   try { via = front.frontOf(proxyUrl.trim()); } catch (e) { return Promise.resolve({ ok: false, host: '', port: 0, latencyMs: 0, error: e.message }); }
   if (via) {
     // 固定经前置的：查的就是这条路，不去试直连。冷启动时建隧道慢，多等一会儿
@@ -118,6 +130,7 @@ async function assertProxyReady(proxyUrl, { slot = 'default', timeoutMs } = {}) 
   if (!info) throw Error(`账号 ${slot} 专属代理地址无效，已拦截启动以防泄漏 IP`);
   const r = await testProxyTcp(proxyUrl, timeoutMs);
   if (!r.ok) {
+    if (info.protocol === 'ssh:') throw Error(`账号 ${slot} 的 ${info.label} 未就绪，已拦截启动以防泄漏 IP：${r.error}`);
     if (front.bare(proxyUrl) !== proxyUrl) throw Error(`账号 ${slot} 的专属代理 ${info.label} 未就绪，已拦截启动以防泄漏 IP：${r.error}`);
     throw Error(`账号 ${slot} 专属代理 ${info.label} 未就绪（${r.error}），已拦截启动以防泄漏 IP。请先启动 Clash Verge 或检查该端口配置。`);
   }
@@ -303,6 +316,7 @@ function connectViaHttpProxy(u, targetHost, targetPort, timeoutMs, base = null) 
 function connectThroughProxy(proxyUrl, targetHost, targetPort, timeoutMs = 10000) {
   let u;
   try { u = new URL(proxyUrl); } catch (e) { return Promise.reject(e); }
+  if (u.protocol === 'ssh:') return require('./ssh-lane.js').shared().dial(proxyUrl, targetHost, targetPort, timeoutMs); // 要不要经前置，在专线里管
   const second = u.protocol === 'http:' || u.protocol === 'https:' ? connectViaHttpProxy
     : u.protocol === 'socks5:' || u.protocol === 'socks5h:' ? connectViaSocks5 : null;
   if (!second) return Promise.reject(new Error('不支持的代理协议：' + u.protocol));
@@ -333,6 +347,10 @@ async function loginBlocked(proxyUrl, tool, { timeoutMs = 10000, dial = connectT
   const bad = (await Promise.all((LOGIN_HOSTS[tool] || []).map(async (host) => await reach(host) || await reach(host) ? '' : host))).filter(Boolean);
   if (!bad.length) return '';
   const via = front.frontOf(proxyUrl);
+  if (front.isLane(proxyUrl)) {
+    const t = await testProxyTcp(proxyUrl);
+    return t.ok ? `SSH 专线是通的，但从那台服务器打不开登录网站 ${bad.join('、')}。请检查服务器的 IPv4 网络和出站防火墙。` : t.error + '。';
+  }
   if (via) {
     const t = await testProxyTcp(proxyUrl);
     return t.ok ? `经 ${front.describe(via)}中转后，还是打不开登录网站 ${bad.join('、')}。请在 Clash 里给「回环AI前置」换个节点再核验，出口 IP 不会变。` : t.error + '。';
@@ -1567,6 +1585,7 @@ module.exports = {
   assertProxyReady,
   assertNoSettingsProxy,
   connectThroughProxy,
+  connectViaSocks5,
   proxyJsonResponse,
   probeExitIp,
   loginBlocked,

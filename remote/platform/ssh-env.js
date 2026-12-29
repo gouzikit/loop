@@ -14,4 +14,9 @@ function sshEnv(extra = {}, source = process.env, platform = process.platform) {
   for (const [k, v] of Object.entries(extra)) if (v !== undefined && v !== null) env[k] = String(v);
   return env;
 }
-module.exports = { sshEnv };
+/** 系统自带的 ssh 程序：Windows 的在系统目录里，别的系统在 /usr/bin。只用这一份，不找 PATH */
+function sshBin(name, plat = process.platform) {
+  if (plat !== 'win32') return '/usr/bin/' + name;
+  return require('path').join(process.env.SystemRoot || 'C:\\Windows', 'System32', 'OpenSSH', name + '.exe');
+}
+module.exports = { sshEnv, sshBin };

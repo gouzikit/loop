@@ -1,6 +1,6 @@
 'use strict';
 // 回环「执行机（VPS）」：登录框一键接入、反向隧道守护、开关、移除（W1-3，docs/executor-migration-plan.md）。
-// - 钥匙和主机指纹自管：<控制目录>/vps/ 下每台一把管理钥匙（登 root）和一把只能反向转发的隧道钥匙，
+// - 钥匙和主机指纹自管：<控制目录>/vps/ 下每台一把管理钥匙（登 root）和一把只能反向转发的隧道钥匙（加密存，见 ssh-keys.js），
 //   known_hosts、ssh_config 也是自己的一份，不读不改用户的 ~/.ssh。
 // - 密码只在内存：经 SSH_ASKPASS 助手从子进程环境变量读，只用一次（把管理钥匙装进 root），之后全走钥匙；不写盘、不进日志。
 //   先确认管理钥匙能登 root，才让装机脚本关密码登录。
@@ -13,45 +13,28 @@ const crypto = require('crypto');
 const platform = require('../remote/platform/index.js');
 const { loadJsonState, isRecord } = require('../remote/jsonfile.js');
 const { sshEnv } = require('../remote/platform/ssh-env.js');
+const probeLib = require('./ssh-probe.js');
+const keys = require('./ssh-keys.js');
+const sshAgent = require('./ssh-agent.js');
 const remote = require('../remote/platform/vps-remote.js');
 const { sshBin, BOOT, UNPACK, q } = remote;
 
 const NODE_PORT = 17690;
 const RESERVED = new Set(['vps', 'local-pc']);
-const HOST_RE = /^(?=.{1,253}$)[a-zA-Z0-9]([a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?(\.[a-zA-Z0-9]([a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?)*$/;
-const USER_RE = /^[a-z_][a-z0-9_-]{0,31}$/;
 const NAME_RE = /^[a-zA-Z0-9][\w-]{0,39}$/;
 const TZ_RE = /^[A-Za-z]+(\/[A-Za-z0-9_+-]+){0,2}$/;
-const fwd = (p) => p.replace(/\\/g, '/');
+const { fwd, fingerprintOf, pickHostKey } = probeLib;
 
 function validate({ host, port = 22, user = 'root', name, timezone = '' }) {
-  if (typeof host !== 'string' || !HOST_RE.test(host)) throw Error('服务器 IP 或域名不对');
-  if (!Number.isInteger(port) || port < 1 || port > 65535) throw Error('端口要是 1–65535 的整数');
-  if (typeof user !== 'string' || !USER_RE.test(user)) throw Error('用户名不对（小写字母、数字、下划线）');
+  probeLib.checkTarget({ host, port, user });
   if (typeof name !== 'string' || !NAME_RE.test(name) || RESERVED.has(name.toLowerCase())) throw Error('名字只能用英文、数字、- 和 _，最长 40 个字，不能叫 vps / local-pc');
   if (timezone && (typeof timezone !== 'string' || !TZ_RE.test(timezone))) throw Error('时区写法不对，例如 America/New_York');
 }
 const defaultName = (host) => ('vps-' + host.replace(/[^a-zA-Z0-9]+/g, '-')).slice(0, 40).replace(/-+$/, '');
-// known_hosts 一行的公钥 → OpenSSH 同款 SHA256 指纹
-function fingerprintOf(hostKey) {
-  const blob = Buffer.from(String(hostKey).split(/\s+/)[1] || '', 'base64');
-  if (blob.length < 20) throw Error('主机公钥无效');
-  return 'SHA256:' + crypto.createHash('sha256').update(blob).digest('base64').replace(/=+$/, '');
-}
-function pickHostKey(scan) {
-  const keys = String(scan).split(/\r?\n/).filter((l) => l && !l.startsWith('#'))
-    .map((l) => l.trim().split(/\s+/).slice(1, 3)).filter(([t, k]) => t && k && /^[A-Za-z0-9+/=]+$/.test(k));
-  for (const type of ['ssh-ed25519', 'ecdsa-sha2-nistp256', 'rsa-sha2-512', 'ssh-rsa']) {
-    const hit = keys.find(([t]) => t === type);
-    if (hit) return hit.join(' ');
-  }
-  return '';
-}
-
 
 function hosts(dir, { getPort, signedPost, nodeInfo = () => null, spawn = require('child_process').spawn, plat = process.platform,
   installScript = path.join(__dirname, '..', 'tools', 'worker', 'install.sh'), archive = () => require('../remote/node-code.js').archive(),
-  log = () => {}, now = Date.now, wait = require('timers/promises').setTimeout,
+  log = () => {}, now = Date.now, secret, wait = require('timers/promises').setTimeout,
   transfer = require('../remote/platform/worker-ssh.js').transfer, terminal = require('../remote/platform/worker-ssh.js').slotLoginTerminal } = {}) {
   const { slotLoginArgs } = require('../remote/platform/worker-ssh.js');
   const root = path.join(dir, 'vps');
@@ -59,6 +42,7 @@ function hosts(dir, { getPort, signedPost, nodeInfo = () => null, spawn = requir
   // 旧登记的钥匙留在原处。新 ID 超过显示名长度上限，两个文件命名空间不会重合。
   const key = (h, kind) => path.join(root, (h.hostId.startsWith('legacy:') ? h.name : h.hostId) + '.' + kind);
   const alias = (name, tunnel) => 'vpsc-' + name + (tunnel ? '-tunnel' : '');
+  const store = keys.store(dir, { ...(secret && { secret }) }), agent = sshAgent.agent();
   let list = null;
   const tunnels = new Map();
   const bridges = new Set(); // 登录用的隔离窗口走的线：{ name, proc }
@@ -114,11 +98,12 @@ function hosts(dir, { getPort, signedPost, nodeInfo = () => null, spawn = requir
     ensureRoot();
     const kh = [], cfg = ['# 回环自动生成（local/vps-hosts.js），会被覆盖'];
     for (const h of rows) {
+      loadKeys(h);
       kh.push(alias(h.name) + ' ' + h.hostKey);
       for (const tunnel of [false, true]) {
         cfg.push('', 'Host ' + alias(h.name, tunnel), '  HostName ' + h.host, '  Port ' + h.port,
           '  User ' + (tunnel ? 'flowtunnel' : 'root'), '  IdentityFile "' + fwd(key(h, tunnel ? 'tunnel' : 'admin')) + '"',
-          '  IdentitiesOnly yes', '  HostKeyAlias ' + alias(h.name), '  UserKnownHostsFile "' + fwd(knownHosts) + '"',
+          '  IdentitiesOnly yes', '  IdentityAgent "' + agent.option() + '"', '  HostKeyAlias ' + alias(h.name), '  UserKnownHostsFile "' + fwd(knownHosts) + '"',
           '  StrictHostKeyChecking yes', '  UpdateHostKeys no', '  BatchMode yes', '  ConnectTimeout 15',
           '  ServerAliveInterval 30', '  ServerAliveCountMax 3', '  ForwardAgent no', '  ForwardX11 no',
           ...(tunnel ? ['  ExitOnForwardFailure yes', '  RequestTTY no'] : ['  ClearAllForwardings yes']));
@@ -127,68 +112,51 @@ function hosts(dir, { getPort, signedPost, nodeInfo = () => null, spawn = requir
     platform.privateWrite(knownHosts, kh.join('\n') + (kh.length ? '\n' : ''));
     platform.privateWrite(sshConfig, cfg.join('\n') + '\n');
   }
-  // 起一个子进程，收齐输出；onLine 拿到逐行的标准输出（装机进度）
-  function run(cmd, args, { input = '', env = sshEnv(), timeout = 60000, onLine } = {}) {
-    return new Promise((resolve) => {
-      let out = '', err = '', buf = '', done = false;
-      const p = spawn(cmd, args, { stdio: ['pipe', 'pipe', 'pipe'], windowsHide: true, env });
-      const timer = setTimeout(() => { try { p.kill(); } catch { /* 已退出 */ } }, timeout);
-      p.stdout.on('data', (d) => {
-        out = (out + d).slice(-200000);
-        if (!onLine) return;
-        buf += d; const lines = buf.split(/\r?\n/); buf = lines.pop();
-        for (const l of lines) onLine(l);
-      });
-      p.stderr.on('data', (d) => { err = (err + d).slice(-20000); });
-      p.stdin.on('error', () => {});
-      const finish = (code) => { if (done) return; done = true; clearTimeout(timer); resolve({ code, out, err }); };
-      p.once('error', (e) => { err += e.message; finish(-1); });
-      p.once('close', (code) => finish(code));
-      p.stdin.end(input);
-    });
-  }
-  const noForward = ['-o', 'ForwardAgent=no', '-o', 'ForwardX11=no'];
-  const ssh = (name, command, opts) => run(sshBin('ssh', plat), ['-F', sshConfig, '-T', ...noForward, alias(name), command], opts);
+  const run = probeLib.runner(spawn), { noForward } = probeLib;
+  const ssh = (name, command, opts) => keyErrors.has(name) ? Promise.resolve({ code: -1, out: '', err: keyErrors.get(name) }) : run(sshBin('ssh', plat), ['-F', sshConfig, '-T', ...noForward, alias(name), command], opts);
   const lastLine = (r) => (r.err || r.out).trim().split(/\r?\n/).filter((l) => !/^Warning: Permanently added/.test(l)).pop() || '退出码 ' + r.code;
 
   async function probe({ host, port = 22 }) {
     validate({ host, port, name: 'probe' });
-    // 不用 ssh-keyscan：Windows 自带的 9.5 版会提它自己不支持的抗量子密钥交换，次次失败。
-    // 改用 ssh 只握手不登录（PreferredAuthentications=none），把主机公钥记进一次性的 known_hosts 再读出来。
     ensureRoot();
-    const tmp = path.join(root, 'probe-' + crypto.randomUUID() + '.known_hosts');
-    let hostKey = '';
-    try {
-      await run(sshBin('ssh', plat), ['-F', 'none', '-T', ...noForward, '-p', String(port), '-o', 'StrictHostKeyChecking=accept-new', '-o', 'UserKnownHostsFile="' + fwd(tmp) + '"', // 路径里可能有空格（用户名），值要带引号
-        '-o', 'GlobalKnownHostsFile=none', '-o', 'HashKnownHosts=no', '-o', 'UpdateHostKeys=no', '-o', 'BatchMode=yes', '-o', 'PreferredAuthentications=none',
-        '-o', 'ConnectTimeout=10', '-o', 'HostKeyAlgorithms=ssh-ed25519,ecdsa-sha2-nistp256,rsa-sha2-512,rsa-sha2-256', '-l', 'vpsc-probe', host, 'true'], { timeout: 20000 });
-      hostKey = fs.existsSync(tmp) ? pickHostKey(fs.readFileSync(tmp, 'utf8')) : '';
-    } finally { fs.rmSync(tmp, { force: true }); }
-    if (!hostKey) throw Error('连不上这台服务器的 SSH（' + host + ':' + port + '）：检查 IP、端口和服务器防火墙');
-    return { hostKey, fingerprint: fingerprintOf(hostKey), keyType: hostKey.split(' ')[0] };
+    return probeLib.scanHost(run, { dir: root, host, port, plat });
   }
 
+  /** 生成一把新钥匙，直接存成密文；已有同名的就拒绝 */
   async function keygen(h, kind) {
-    // ssh-keygen 自己创建文件，先限制在独占的临时目录里。硬链接发布时目标存在就失败。
-    const tmp = fs.mkdtempSync(path.join(root, '.key-'));
-    const f = path.join(tmp, h.name + '.' + kind), target = key(h, kind);
-    try {
-      const r = await run(sshBin('ssh-keygen', plat), ['-q', '-t', 'ed25519', '-N', '', '-C', alias(h.name) + '-' + kind, '-f', f], { timeout: 30000 });
-      if (r.code !== 0 || !fs.existsSync(f + '.pub')) throw Error('生成钥匙失败：' + lastLine(r));
-      const pub = fs.readFileSync(f + '.pub', 'utf8').trim();
-      fs.linkSync(f, target);
-      try { fs.linkSync(f + '.pub', target + '.pub'); }
-      catch (e) { fs.unlinkSync(target); throw e; }
-      return pub;
-    } finally { fs.rmSync(tmp, { recursive: true, force: true }); }
+    const jwk = keys.generate(), pub = store.create(key(h, kind), jwk, alias(h.name) + '-' + kind);
+    agent.add(key(h, kind), jwk);
+    return pub;
   }
-  function askpassHelper() {
-    ensureRoot();
-    const win = plat === 'win32', f = path.join(root, win ? 'askpass.cmd' : 'askpass.sh');
-    const js = "process.stdout.write((process.env.VPSC_ASKPASS_SECRET||'')+String.fromCharCode(10))";
-    const body = win ? '@"' + process.execPath + '" -e "' + js + '"\r\n' : '#!/bin/sh\nexec ' + q(process.execPath) + ' -e ' + q(js) + '\n';
-    if (!fs.existsSync(f) || fs.readFileSync(f, 'utf8') !== body) fs.writeFileSync(f, body, { mode: 0o700 }); // guard:ok 只有固定脚本，不含密码
-    return f;
+  const askpassHelper = () => { ensureRoot(); return sshAgent.askpassHelper(root, plat); };
+
+  // ---- 钥匙：密文存盘，解开后只在本进程的 agent 里（ssh-keys.js、ssh-agent.js）
+  const keyErrors = new Map(); // 名字 → 解不开的原因
+  function loadKeys(h) {
+    keyErrors.delete(h.name);
+    for (const kind of ['admin', 'tunnel']) {
+      const f = key(h, kind);
+      if (agent.has(f)) continue;
+      try { agent.add(f, store.get(f)); }
+      catch (e) { keyErrors.set(h.name, e.code === 'ENOENT' ? '这台的 SSH 钥匙文件不见了' : e.message); }
+    }
+  }
+  // 以前存的是明文。程序稳定跑了 10 分钟（避开更新失败自动退回旧版的那一分钟，旧版读不懂密文）再迁：
+  // 存密文 → 挪开明文 → 真登录一次 → 成了才删明文，没成放回去，6 小时后再试
+  const moving = new Map(); // 名字 → 下次可以试的时间；Infinity 是正在迁
+  async function sealKeys(h) {
+    const plain = ['admin', 'tunnel'].filter((kind) => store.isPlain(key(h, kind)));
+    if (!plain.length || keyErrors.has(h.name) || (moving.get(h.name) || 0) > now()) return false;
+    moving.set(h.name, Infinity);
+    let ok = false;
+    try {
+      const prove = async () => (await ssh(h.name, 'id -u', { timeout: 30000 })).out.trim() === '0';
+      ok = true;
+      for (const kind of plain) ok = ok && await store.migrate(key(h, kind), prove);
+      log('vps-keys', h.name, ok ? '钥匙已改成加密保存' : '加密保存的钥匙没登录成功，先用回原来的');
+    } catch (e) { ok = false; log('vps-keys', h.name, e.message); }
+    finally { moving.set(h.name, now() + 6 * 3600e3); }
+    return ok;
   }
 
   // 一键接入。password 与 identity（已有私钥路径）二选一；非 root 账户的 sudo 也用 password。
@@ -243,7 +211,7 @@ function hosts(dir, { getPort, signedPost, nodeInfo = () => null, spawn = requir
       // 管理钥匙已经能登 root：装机可能已关了密码登录，删了钥匙人就进不去了。留着，标「没装完」，可重试或移除
       if (adminReady && h) change(o.name, { pending: true, enabled: false, error: e.message });
       else if (recorded) forget(o.name);
-      else for (const kind of made) for (const suffix of ['', '.pub']) fs.rmSync(key(identity, kind) + suffix, { force: true });
+      else for (const kind of made) { agent.drop(key(identity, kind)); store.remove(key(identity, kind)); }
       throw e;
     }
   }
@@ -306,14 +274,17 @@ function hosts(dir, { getPort, signedPost, nodeInfo = () => null, spawn = requir
   function forget(name, keepAdmin) {
     const h = load().find(row => row.name === name);
     if (!h) throw Error('没有这台执行机');
-    save(list.filter(row => row !== h));
-    stopTunnel(name);
     let kept = '';
     if (keepAdmin) {
+      // 留给人自己登服务器用的，所以是能直接用的明文；先导出成功，再动清单和原来的钥匙
       kept = path.join(root, name + '-' + crypto.randomUUID() + '.left');
-      fs.linkSync(key(h, 'admin'), kept);
+      try { store.exportPlain(key(h, 'admin'), kept); } catch (e) { if (!keyErrors.has(name)) throw e; kept = ''; }
     }
-    for (const kind of ['admin', 'tunnel']) for (const x of [key(h, kind), key(h, kind) + '.pub']) fs.rmSync(x, { force: true });
+    save(list.filter(row => row !== h));
+    stopTunnel(name);
+    // 现在解不开的不删：换回原来的 Windows 账户也许还能用
+    for (const kind of ['admin', 'tunnel']) { agent.drop(key(h, kind)); if (!keyErrors.has(name)) store.remove(key(h, kind)); }
+    keyErrors.delete(name); moving.delete(name);
     return kept;
   }
   // 页面发起后立刻返回编号，进度靠轮询；同一时间只接一台
@@ -345,15 +316,20 @@ function hosts(dir, { getPort, signedPost, nodeInfo = () => null, spawn = requir
   function startTunnel(h) {
     const t = tunnels.get(h.name) || { state: 'connecting', err: '', backoff: 2000, proc: null, retry: null, stopped: false };
     tunnels.set(h.name, t);
+    if (keyErrors.has(h.name)) { // 钥匙解不开：不去碰服务器，免得把它说成「授权被改过」
+      t.state = 'down'; t.err = keyErrors.get(h.name);
+      t.retry = setTimeout(() => { t.retry = null; if (t.stopped || tunnels.get(h.name) !== t) return; loadKeys(h); startTunnel(h); }, 60000);
+      return;
+    }
     const p = spawn(sshBin('ssh', plat), ['-F', sshConfig, '-N', '-T', ...noForward, '-R', `127.0.0.1:${NODE_PORT}:127.0.0.1:${getPort()}`, alias(h.name, true)],
       { stdio: ['ignore', 'ignore', 'pipe'], windowsHide: true, env: sshEnv() });
     t.proc = p; t.state = 'connecting';
     let err = '';
     p.stderr.on('data', (d) => { err = (err + d).slice(-1000); });
-    const up = setTimeout(() => { if (!t.stopped) { t.state = 'up'; t.err = ''; t.backoff = 2000; log('vps-tunnel up', h.name); } }, 3000);
+    const up = setTimeout(() => { if (!t.stopped) { t.state = 'up'; t.err = ''; t.backoff = 2000; t.upAt = now(); log('vps-tunnel up', h.name); } }, 3000);
     p.once('error', (e) => { err = e.message; });
     p.once('close', (code) => {
-      clearTimeout(up); t.proc = null;
+      clearTimeout(up); t.proc = null; t.upAt = 0;
       if (t.stopped) return;
       const msg = err.trim().split(/\r?\n/).filter(Boolean).pop() || 'ssh 退出（' + code + '）';
       t.state = 'down';
@@ -416,16 +392,24 @@ function hosts(dir, { getPort, signedPost, nodeInfo = () => null, spawn = requir
     let want;
     try { want = load().filter((h) => h.enabled && !h.pending); } catch { return; }
     for (const name of [...tunnels.keys()]) if (!want.some((h) => h.name === name)) stopTunnel(name);
-    for (const h of want) { if (!tunnels.has(h.name)) startTunnel(h); else autoUpdate(h); }
+    for (const h of want) {
+      const t = tunnels.get(h.name);
+      if (!t) { startTunnel(h); continue; }
+      autoUpdate(h);
+      if (t.upAt && now() - t.upAt >= 10 * 60000) sealKeys(h);
+    }
   }
   let timer = null;
   function start() {
     if (timer) return;
-    try { if (load().length) writeSsh(); } catch (e) { log('vps-hosts', e.message); }
+    try {
+      for (const h of load()) for (const kind of ['admin', 'tunnel']) store.recover(key(h, kind));
+      if (load().length) writeSsh();
+    } catch (e) { log('vps-hosts', e.message); }
     sync();
     timer = setInterval(sync, 15000); timer.unref?.();
   }
-  function stop() { clearInterval(timer); timer = null; for (const name of [...tunnels.keys()]) stopTunnel(name); stopBridges(); }
+  function stop() { clearInterval(timer); timer = null; for (const name of [...tunnels.keys()]) stopTunnel(name); stopBridges(); agent.close(); }
 
   function view() {
     return load().map((h) => {
@@ -489,7 +473,7 @@ function hosts(dir, { getPort, signedPost, nodeInfo = () => null, spawn = requir
   }
 
   return { probe, openLogin, openWebLogin, openBridge, startAdd, addStatus, add, view, toggle, remove, update, exec, start, stop, sync, sshConfig: () => sshConfig, alias,
-    _t: { tunnels, load, writeSsh, keygen } };
+    _t: { tunnels, load, writeSsh, keygen, sealKeys, key } };
 }
 
 module.exports = { hosts, validate, fingerprintOf, pickHostKey, defaultName, NODE_PORT };

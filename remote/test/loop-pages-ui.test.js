@@ -845,6 +845,50 @@ test('本机路线第 2、3 步：默认只分给没绑的号，换掉旧绑定�
   warn = ''; await h.ipWizardAct('probe'); assert.match(h.d.innerHTML, /data-slot="5"/); assert.match(h.d.innerHTML, /全部通过/);
 });
 
+test('SSH 专线：看指纹 → 生成钥匙或贴私钥 → 绑定核验；私钥不写进页面，绑完就清掉', async () => {
+  const calls = []; let yes = {}, fail = '';
+  const lanes = [{ id: 'l0123456789ab', host: 'old.example.net', port: 22, user: 'root', users: [{ executor: 'codex', slot: 'default' }], error: '' }];
+  const h = wizard(async b => {
+    calls.push(b);
+    if (b.action === 'exit-ssh-list') return { frontPort: 0, lanes };
+    if (b.action === 'exit-ssh-probe') return { host: b.host, port: Number(b.port), user: b.user, fingerprint: 'SHA256:abc<b>' };
+    if (b.action === 'exit-ssh-key') return { key: 'lffffffffffff', pub: 'ssh-ed25519 AAAAPUB loop-lane' };
+    if (b.action === 'exit-ssh-bind') { if (fail) throw Error(fail); return { bound: [b.slot] }; }
+    return { results: Object.fromEntries((b.slots || []).map(s => [s, { ok: true, ip: '9.9.9.' + s.length }])), duplicates: [] };
+  }, { ask: async () => yes, vps: async () => ({}) });
+  h.wizGo('choose'); assert.match(h.d.innerHTML, /data-wiz="ssh"/); assert.match(h.d.innerHTML, /断线就拦住/);
+  await h.ipWizardAct('ssh');
+  assert.match(h.d.innerHTML, /old\.example\.net/); assert.match(h.d.innerHTML, /codex \/ default 在用/); assert.doesNotMatch(h.d.innerHTML, /data-wiz="ssh-del"/, '在用的不给删');
+  assert.match(h.d.innerHTML, /data-wiz-ssh="via" disabled/, '没装前置不能勾');
+  h.WIZ.ssh.host = ' home.example.net '; await h.ipWizardAct('ssh-look');
+  const look = calls.find(c => c.action === 'exit-ssh-probe'); assert.deepEqual([look.host, look.port, look.user, look.via], ['home.example.net', '22', 'root', false]);
+  assert.match(h.d.innerHTML, /SHA256:abc&lt;b&gt;/); assert.doesNotMatch(h.d.innerHTML, /data-wiz="ssh-bind"/, '没有钥匙不能绑');
+  await h.ipWizardAct('ssh-key'); assert.match(h.d.innerHTML, /AAAAPUB/); assert.match(h.d.innerHTML, /已加好，绑定并核验/);
+  h.WIZ.ssh.mode = 'paste'; h.WIZ.ssh.privateKey = 'SECRET-KEY'; h.WIZ.ssh.passphrase = 'SECRET-PASS'; h.WIZ.ssh.slot = '9';
+  fail = '服务器不认这把钥匙'; await h.ipWizardAct('ssh-bind');
+  assert.match(h.d.innerHTML, /服务器不认这把钥匙/); assert.doesNotMatch(h.d.innerHTML, /SECRET/); assert.equal(h.WIZ.ssh.privateKey, 'SECRET-KEY', '没绑成不用重贴');
+  fail = ''; await h.ipWizardAct('ssh-bind');
+  const sent = calls.filter(c => c.action === 'exit-ssh-bind').at(-1);
+  assert.deepEqual([sent.executor, sent.slot, sent.host, sent.fingerprint, sent.privateKey, sent.passphrase, sent.key], ['claude', '9', 'home.example.net', 'SHA256:abc<b>', 'SECRET-KEY', 'SECRET-PASS', undefined]);
+  assert.equal(h.WIZ.view, 'result'); assert.equal(h.WIZ.ssh, null); assert.match(h.d.innerHTML, /data-wiz="ssh"[^>]*>再绑几条/);
+  await h.ipWizardAct('ssh'); await h.ipWizardAct('ssh-use', { dataset: { lane: lanes[0].id } }); h.WIZ.ssh.slot = '9'; await h.ipWizardAct('ssh-bind');
+  const again = calls.filter(c => c.action === 'exit-ssh-bind').at(-1); assert.equal(again.lane, lanes[0].id); assert.equal('privateKey' in again, false);
+  // 账号列表没读到时，新号照样建好，不误报「没建成」
+  h.A.lists.claude = { failed: '读不到' }; await h.ipWizardAct('ssh'); await h.ipWizardAct('ssh-use', { dataset: { lane: lanes[0].id } }); h.WIZ.ssh.slot = '12'; await h.ipWizardAct('ssh-bind');
+  assert.equal(h.WIZ.view, 'result'); assert.doesNotMatch(h.d.innerHTML, /没建成/); assert.equal(h.A.lists.claude.accounts.some(x => x.slot === '12'), true);
+});
+
+test('账号菜单里改 SSH 专线：能切走不走前置、取消绑定，不要求重填地址', async () => {
+  const calls = []; let answer, opts;
+  const h = proxyPage(async b => { calls.push(b); return { results: {}, duplicates: [] }; }, { ask: async (_t, o) => { opts = o; return answer; } });
+  h.A.nodeCfg.executors.claude.slotProxiesLabels['2'] = 'SSH 专线 home.example.net:22'; h.A.nodeCfg.frontPort = 17897;
+  answer = { act: 'front' }; await h.slotProxyEdit('claude', '2');
+  assert.match(opts.text, /不会改用本机网络/);
+  assert.equal(JSON.stringify(calls[0]), JSON.stringify({ action: 'slot-proxy-save', executor: 'claude', slot: '2', proxy: '', keep: true, direct: false }));
+  calls.length = 0; answer = { act: 'probe' }; await h.slotProxyEdit('claude', '2'); assert.equal(calls.some(c => c.action === 'slot-proxy-save'), false);
+  calls.length = 0; answer = { act: 'clear' }; await h.slotProxyEdit('claude', '2'); assert.equal(calls[0].proxy, ''); assert.equal('keep' in calls[0], false);
+});
+
 test('单个号绑代理：装了前置就能选走不走；只切走法不用重填账密', async () => {
   const calls = []; let answer, opts;
   const h = proxyPage(async b => { calls.push(b); return { results: {}, duplicates: [] }; }, { ask: async (_t, o) => { opts = o; return answer; } });

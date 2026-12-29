@@ -73,11 +73,14 @@ VIAddVersionKey /LANG=2052 "ProductVersion" "${VERSION}"
 !insertmacro MUI_LANGUAGE "SimpChinese"
 
 ; 只结束发行版自己的 Node 和它开的 ssh（/T 整个进程树；个人版和其它程序用的 node.exe 不受影响）
+; 先关程序窗口（vpsc-ui.exe，个人版的叫 vpsc-window.exe，不受影响），而且不带 /T：浏览器内核自己收尾时才把窗口里存的设置、没发出去的草稿写进硬盘。
+; 窗口是 Node 开的，先按进程树结束 Node 会把浏览器内核一起强杀，更新前几秒存的都会丢（12-27 从 1.2.53 升级实测查出）
 !macro StopApp
-  nsExec::Exec 'taskkill /F /T /IM ${NODEEXE}'
-  Pop $0
-  ; 程序窗口（vpsc-ui.exe，个人版的叫 vpsc-window.exe，不受影响）
   nsExec::Exec 'taskkill /F /IM ${UIEXE}'
+  Pop $0
+  StrCmp $0 "0" 0 +2 ; 窗口没开着就不用等
+  Sleep 2500
+  nsExec::Exec 'taskkill /F /T /IM ${NODEEXE}'
   Pop $0
   Sleep 600
 !macroend

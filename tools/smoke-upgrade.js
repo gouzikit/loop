@@ -41,10 +41,10 @@ function nextManifest(m, version, pkg, now = Date.now()) {
 // 候选里比 current 低的最高一版
 const previous = (tags, current) => tags.map((t) => String(t).replace(/^v/, '')).filter((v) => /^\d+\.\d+\.\d+$/.test(v) && verCmp(v, current) < 0).sort(verCmp).pop() || '';
 
-async function main() {
+// 真装、真开窗口、真点更新的一套动作，深测（smoke-deep.js）也用。dir 是放新版产物的目录
+async function bench(dir) {
   if (process.env.GITHUB_ACTIONS !== 'true' || process.env.RUNNER_ENVIRONMENT !== 'github-hosted') throw Error('只在 GitHub 的一次性机器上跑：它会装上、结束并覆盖本机的回环');
   const { run, until, connect } = require('./readme-shots.js');
-  const dir = path.resolve(process.argv[2]), oldSetup = path.resolve(process.argv[3]);
   const m = JSON.parse(fs.readFileSync(path.join(dir, 'latest.unsigned.json'), 'utf8'));
   const inst = path.join(process.env.LOCALAPPDATA, 'Programs', loopBrand.title), app = path.join(inst, 'app');
   const data = path.join(process.env.APPDATA, loopBrand.data);
@@ -62,10 +62,11 @@ async function main() {
     res.writeHead(buf ? 200 : 404, { 'content-length': buf ? buf.length : 0 }); res.end(buf);
   });
   await new Promise((r) => feed.listen(0, '127.0.0.1', r));
-  const CDP_PORT = await new Promise((r) => { const x = http.createServer().listen(0, '127.0.0.1', () => { const { port } = x.address(); x.close(() => r(port)); }); });
+  const CDP_PORT = Number(process.env.SMOKE_CDP) || await new Promise((r) => { const x = http.createServer().listen(0, '127.0.0.1', () => { const { port } = x.address(); x.close(() => r(port)); }); });
   const env = { ...process.env, VPSC_UPDATE_FEED: `http://127.0.0.1:${feed.address().port}/latest.json` };
   // 测试机上什么都是管理员身份，WebView2 这时不认环境变量里的参数，只认机器级策略
-  const policy = spawnSync('reg', ['add', 'HKLM\\Software\\Policies\\Microsoft\\Edge\\WebView2\\AdditionalBrowserArguments', '/v', loopBrand.window, '/d', '--remote-debugging-port=' + CDP_PORT, '/f'], { encoding: 'utf8' });
+  // （换普通账户跑的时候写不了机器级策略，由外面管理员身份的那一步先写好，端口用 SMOKE_CDP 传进来）
+  const policy = process.env.SMOKE_CDP ? { status: 0 } : spawnSync('reg', ['add', 'HKLM\\Software\\Policies\\Microsoft\\Edge\\WebView2\\AdditionalBrowserArguments', '/v', loopBrand.window, '/d', '--remote-debugging-port=' + CDP_PORT, '/f'], { encoding: 'utf8' });
   if (policy.status !== 0) throw Error('开不了窗口调试口：' + policy.stderr);
 
   const installed = () => { try { return fs.readFileSync(path.join(app, 'VERSION'), 'utf8').trim(); } catch { return ''; } };
@@ -102,6 +103,8 @@ async function main() {
     const u = await check(cdp);
     if (!u.available || u.latest?.version !== version) throw Error(`没看到新版 ${version}：` + JSON.stringify({ ...u, latest: u.latest?.version }));
     if (mode && u.latest.mode !== mode) throw Error(`更新方式是 ${u.latest.mode}，应该是 ${mode}`);
+    kept = 'kept-' + Date.now();
+    await run(cdp, (x) => { localStorage.setItem('upgrade-smoke', x); }, kept); // eslint-disable-line no-undef -- 点更新前刚存的也不许丢（没发出去的草稿也存在这里）
     await run(cdp, () => { doUpdate(); }); // eslint-disable-line no-undef
     await until(cdp, () => document.querySelector('#dlg')?.open && document.querySelector('#dlg-ok').textContent === '下载并更新', '更新确认框', 20000); // eslint-disable-line no-undef
     await run(cdp, () => { document.querySelector('#dlg-ok').click(); }); // eslint-disable-line no-undef
@@ -109,7 +112,7 @@ async function main() {
     return u.latest.mode;
   }
   // 升级前建练手文件夹、一张单子和一项窗口设置，每次升完都核对，执行机也要重新上线
-  let ticket, folder;
+  let ticket, folder, kept;
   const seed = async (cdp) => {
     folder = (await run(cdp, async () => api('/api/practice-folder', { method: 'POST', body: {} }))).path; // eslint-disable-line no-undef
     let why = '';
@@ -119,7 +122,6 @@ async function main() {
       } catch (e) { why = e.message; }
     }
     if (!ticket?.id) throw Error('建单子失败：' + (why || JSON.stringify(ticket)));
-    await run(cdp, () => { localStorage.setItem('upgrade-smoke', 'kept'); }); // eslint-disable-line no-undef
   };
   const intact = async (cdp, what) => {
     // 刚重新打开时控制面还在启动，读不到就再等；读到了但东西不在，直接算没过
@@ -129,7 +131,7 @@ async function main() {
       catch (e) { if (Date.now() > end) throw Error(what + '：90 秒还读不到看板：' + e.message); }
     }
     if (!got.list?.some((t) => t.id === ticket.id && t.title === '升级前建的单子')) throw Error(what + '：升级前建的单子不见了');
-    if (got.kept !== 'kept') throw Error(what + '：窗口里存的设置不见了');
+    if (got.kept !== kept) throw Error(`${what}：点更新前存的窗口设置不见了（应该是 ${kept}，读到 ${got.kept}）`);
     let list;
     for (const end = Date.now() + 90000; ; await wait(2000)) {
       list = (await run(cdp, async () => vps('/flow/nodes')).catch(() => ({}))).list || []; // eslint-disable-line no-undef
@@ -138,8 +140,15 @@ async function main() {
     }
   };
   const done = (text) => console.log('✓ ' + text);
-
-  try {
+  // 没过时把现场打出来
+  const dump = () => {
+    const tail = (f, n = 60) => { try { console.error(`--- ${f}\n` + fs.readFileSync(f, 'utf8').split('\n').slice(-n).join('\n')); } catch { /* 没有 */ } };
+    const ps = spawnSync('powershell', ['-NoProfile', '-Command', "Get-CimInstance Win32_Process | Where-Object { $_.Name -match '^(loop-|vps-console|msedge)' } | ForEach-Object { '{0} {1} s{2} {3}' -f $_.ProcessId, $_.Name, $_.SessionId, $_.CommandLine }"], { encoding: 'utf8' });
+    console.error('--- 进程（调试口 ' + CDP_PORT + '）\n' + String(ps.stdout).split('\n').map((l) => l.slice(0, 900)).join('\n'));
+    tail(path.join(inst, 'update.log')); tail(path.join(data, 'state', 'app.log'));
+  };
+  // 装上老版本 → 点更新升到这一版。between：升级前、点更新前要做的事
+  async function fromOld(oldSetup, between = async () => {}) {
     setup(oldSetup);
     const from = installed();
     if (!from || verCmp(from, m.version) >= 0) throw Error(`上一版应该比 ${m.version} 低，装上的是 ${from || '空的'}`);
@@ -148,11 +157,21 @@ async function main() {
     let cdp = await ready(from);
     await seed(cdp);
     done(`${from} 打开了，建了一张单子`);
-
+    await between(cdp);
     const mode = await upgrade(cdp, m.version);
-    cdp = await ready(m.version);
+    cdp = await ready(m.version, 240000);
     await intact(cdp, from + ' → ' + m.version);
     done(`${from} → ${m.version}（${mode === 'app' ? '只换程序文件' : '完整安装包'}），窗口自己重新打开，数据还在`);
+    return { cdp, from, mode };
+  }
+  return { m, inst, app, data, put, run, until, installed, setup, stop, open, ready, check, upgrade, intact, folder: () => folder, fromOld, done, dump, close: () => { stop(); feed.close(); } };
+}
+
+async function main() {
+  const dir = path.resolve(process.argv[2]), oldSetup = path.resolve(process.argv[3]);
+  const b = await bench(dir), { m, inst, app, put, installed, setup, open, ready, check, upgrade, intact, done } = b;
+  try {
+    let { cdp, from, mode } = await b.fromOld(oldSetup); // eslint-disable-line prefer-const
 
     if (mode === 'app') {
       cdp.close();
@@ -197,15 +216,9 @@ async function main() {
     if (installed() !== v1 || after.available || after.failed?.version !== v2) throw Error('换回旧版后的状态不对：' + JSON.stringify(after));
     done(`起不来的 ${v2} 自动换回 ${v1}，不再推同一个坏包，数据还在`);
     cdp.close();
-  } catch (e) {
-    const tail = (f, n = 60) => { try { console.error(`--- ${f}\n` + fs.readFileSync(f, 'utf8').split('\n').slice(-n).join('\n')); } catch { /* 没有 */ } };
-    const ps = spawnSync('powershell', ['-NoProfile', '-Command', "Get-CimInstance Win32_Process | Where-Object { $_.Name -match '^(loop-|vps-console|msedge)' } | ForEach-Object { '{0} {1} s{2} {3}' -f $_.ProcessId, $_.Name, $_.SessionId, $_.CommandLine }"], { encoding: 'utf8' });
-    console.error('--- 进程（调试口 ' + CDP_PORT + '）\n' + String(ps.stdout).split('\n').map((l) => l.slice(0, 900)).join('\n'));
-    tail(path.join(inst, 'update.log')); tail(path.join(data, 'state', 'app.log'));
-    throw e;
-  } finally { stop(); feed.close(); }
+  } catch (e) { b.dump(); throw e; } finally { b.close(); }
 }
 
-module.exports = { previous, nextManifest, bump };
+module.exports = { previous, nextManifest, bump, bench, wait };
 if (require.main === module && process.argv[2] === '--previous') console.log(previous(process.argv.slice(4), process.argv[3])); // 流程里挑上一版用
 else if (require.main === module) main().then(() => process.exit(0), (e) => { console.error('✗ ' + e.message); process.exit(1); });

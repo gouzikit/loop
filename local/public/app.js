@@ -2114,7 +2114,7 @@ const ACTS = {
     if (v.p1 !== v.p2) return toast('两次输入的口令不一样', 'err');
     try { const r = await api('/api/setup/key/export', { method: 'POST', body: { passphrase: v.p1 } }); toast('已备份到 ' + r.dir + '（已打开文件夹）。建议再拷一份到 U 盘。', 'ok'); loadKeyInfo(); } catch (e) { toast(e.message, 'err'); }
   },
-  'pv-key': () => api('/api/setup/key/show', { method: 'POST', body: {} }).then(() => toast('已在资源管理器里选中密钥文件（id_ed25519 和 .pub 两个都要备份）', 'ok'), (e) => toast(e.message, 'err')),
+  'pv-key': () => api('/api/setup/key/show', { method: 'POST', body: {} }).then(() => toast('已在资源管理器里选中公钥。私钥是加密的，拷走也用不了；要备份请点「备份密钥」', 'ok'), (e) => toast(e.message, 'err')),
   quit: async () => { if (await ask('退出程序', { html: (S.features && !S.features.vpsOps ? '关闭本机节点和控制面，并退出窗口。' : '关闭隧道并退出。VPS 上的终端会话、Claude 和桌面都会继续运行。') + await quitNote('quit'), ok: '退出' })) { await api('/api/quit', { method: 'POST' }).catch(() => {}); window.close(); } },
   'save-general': async () => {
     try { await api('/api/config', { method: 'POST', body: { workDir: $('#set-workdir').value } }); toast('已保存', 'ok'); refreshState(); } catch (e) { toast(e.message, 'err'); }

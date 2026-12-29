@@ -369,7 +369,7 @@ function controller(dir, getPort, signedPost, direct, { schedule = platform.wind
             effectiveCfg = settings.update(dir, current => {
               const ex = current.executors[b.executor] || { bin: '' };
               const nextEx = { ...ex, slotProxies: plan.nextSlotProxies };
-              if (plan.nextSlotProxies.default) nextEx.proxy = proxyFront.bare(plan.nextSlotProxies.default); // 默认出口不带前置
+              if (plan.nextSlotProxies.default && !proxyFront.isLane(plan.nextSlotProxies.default)) nextEx.proxy = proxyFront.bare(plan.nextSlotProxies.default); // 默认出口不带前置；专线只归绑它的那个号
               return { executors: { ...current.executors, [b.executor]: nextEx } };
             }, direct?.loop);
             ensure();
@@ -395,7 +395,10 @@ function controller(dir, getPort, signedPost, direct, { schedule = platform.wind
           results[slot] = { ok: false, unconfigured: true, explicit: false, label: '', error: effectiveCfg.requireSlotProxy ? '缺少专属代理，已拦截' : '未绑定专属出口（当前走系统默认网络）' };
           return;
         }
+        if (proxyFront.isLane(addr)) require('./ssh-lane.js').shared().retry(proxyFront.laneOf(addr).id); // 人点了核验：不等退避，马上重连
         const r = await slotProxy.probeExitIp(addr, { dataDir: dir });
+        // 出口已确认是 IPv4；再看服务器自己有没有公网 IPv6，有就提醒关掉
+        if (r.ok && !r.isIPv6 && proxyFront.isLane(addr) && await require('./ssh-lane.js').shared().hasV6(addr).catch(() => false)) Object.assign(r, { hasIPv6: true, ipv6Warn: '这台服务器还开着公网 IPv6。专线只用它的 IPv4，不会走 IPv6；建议在服务器上把 IPv6 关掉' });
         const loginWarn = r.ok ? await slotProxy.loginBlocked(addr, b.executor) : '';
         const via = explicit ? proxyFront.frontOf(explicit) : 0;
         results[slot] = { ...r, explicit: Boolean(explicit), ...(loginWarn && { loginWarn }), ...(via && { via }) };
@@ -416,12 +419,12 @@ function controller(dir, getPort, signedPost, direct, { schedule = platform.wind
       return { executor: b.executor, results, duplicates, audit: securityAuditStats(dir), ...(tierSync && { tierSync }), checkedAt: Date.now() };
     }
     // 「多号独立 IP」向导的本机这条路，都在 exit-wizard.js
-    if (/^exit-(?:status|plan|install|remove|bind)$/.test(b.action)) {
+    if (/^exit-(?:status|plan|install|remove|bind|ssh-(?:list|probe|key|bind|remove))$/.test(b.action)) {
       if (!direct?.loop) throw Error('这个向导只在本机版可用');
       const wizard = require('./exit-wizard.js').wizard({ dir, loop: direct.loop, ...(direct.clashScript && { file: direct.clashScript }) });
       const op = b.action.slice(5), r = await wizard[op](b);
-      if (op === 'status' || op === 'plan') return r;
-      const hardened = op === 'bind' ? hardenSlots(b.executor, r.bound) : {};
+      if (['status', 'plan', 'ssh-list', 'ssh-probe', 'ssh-key', 'ssh-remove'].includes(op)) return r;
+      const hardened = op === 'bind' || op === 'ssh-bind' ? hardenSlots(b.executor, r.bound) : {};
       ensure();
       return { ...r, ...hardened, config: settings.publicConfig(settings.read(dir)) };
     }
@@ -518,7 +521,7 @@ function controller(dir, getPort, signedPost, direct, { schedule = platform.wind
         // keep：地址不动，只改走不走前置（页面拿不到账密，没法原样填回来）
         let proxy = b.keep === true ? proxyFront.bare(settings.hasSlotProxy(cfg, b.executor, slot)) : pasted ? await slotProxy.resolvePastedProxy(pasted, { via }) : '';
         if (b.keep === true && !proxy) throw Error('这个号没绑专属代理');
-        if (proxy && !settings.validProxyUrl(proxy)) throw Error('代理地址格式无效'); // 自己带中转设置的不收
+        if (proxy && !(b.keep === true && proxyFront.isLane(proxy)) && !settings.validProxyUrl(proxy)) throw Error('代理地址格式无效'); // 自己带中转设置的不收
         if (proxy && via && !proxyFront.isLocal(new URL(proxy).hostname)) proxy = proxyFront.withFront(proxy, via);
         settings.update(dir, current => {
           const curEx = current.executors[b.executor] || { bin: '' };
@@ -596,7 +599,7 @@ function controller(dir, getPort, signedPost, direct, { schedule = platform.wind
           settings.update(dir, current => {
             const ex = current.executors[b.executor] || { bin: '' };
             const nextEx = { ...ex, whitelistProxy, slotProxies: plan.nextSlotProxies };
-            if (plan.nextSlotProxies.default) nextEx.proxy = proxyFront.bare(plan.nextSlotProxies.default); // 默认出口不带前置
+            if (plan.nextSlotProxies.default && !proxyFront.isLane(plan.nextSlotProxies.default)) nextEx.proxy = proxyFront.bare(plan.nextSlotProxies.default); // 默认出口不带前置；专线只归绑它的那个号
             return { executors: { ...current.executors, [b.executor]: nextEx } };
           }, direct?.loop);
           Object.assign(hardened, hardenSlots(b.executor, Object.keys(plan.nextSlotProxies)));

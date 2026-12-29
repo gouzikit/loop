@@ -1,12 +1,8 @@
 'use strict';
 // 回环「添加执行机」发到执行机（Ubuntu）上跑的脚本，以及本机 ssh 程序的位置。流程在 local/vps-hosts.js。
-const path = require('path');
 const q = (s) => "'" + String(s).replace(/'/g, "'\\''") + "'";
 
-function sshBin(name, plat = process.platform) {
-  if (plat !== 'win32') return '/usr/bin/' + name;
-  return path.join(process.env.SystemRoot || 'C:\\Windows', 'System32', 'OpenSSH', name + '.exe');
-}
+const { sshBin } = require('./ssh-env.js');
 
 // 装管理钥匙：登录账户是 root 直接装；否则经 sudo（密码从标准输入第一行给 sudo -S）。
 // 顺手让 root 只许钥匙登录（PermitRootLogin prohibit-password），后面全部以 root 钥匙管理。

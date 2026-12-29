@@ -1,5 +1,5 @@
 # Windows 安装包：从公开仓库的源码打包，GitHub 自己的机器上跑。
-# - 推 v1.2.3 标签：打包 → 附来源证明 → 从上一版真升一次（upgrade.yml）→ 建 GitHub Release → 把校验信息写进 RELEASES.md
+# - 推 v1.2.3 标签：打包 → 附来源证明 → 从上一版真升一次（upgrade.yml；动过安装、更新相关的文件时再加 deep.yml）→ 建 GitHub Release → 把校验信息写进 RELEASES.md
 # - 手动 Run workflow：只打包，产物在任务页下载，不发布
 # 更新清单的私钥不在这里：在线更新要等维护者在本机核对来源、签好清单才会推给用户（tools/sign-release.js）。
 # 代码签名（SignPath Foundation）批下来后，在仓库变量里填 SIGNPATH_ORG、机密里填 SIGNPATH_API_TOKEN 就会启用，每次要人工批准。
@@ -30,6 +30,8 @@ jobs:
       actions: read
       id-token: write
       attestations: write
+    outputs:
+      deep: ${{ steps.deep.outputs.why }}
     steps:
       - name: 换行和开发机保持一致
         run: git config --global core.autocrlf true
@@ -43,6 +45,23 @@ jobs:
         run: |
           $v = (Get-Content VERSION -Raw).Trim()
           if ("v$v" -ne $env:GITHUB_REF_NAME) { throw "标签 $env:GITHUB_REF_NAME 和 VERSION $v 不一样" }
+      # 和上一个发出去的版本比：动过安装、更新相关的文件才跑深测（判断在 tools/smoke-deep.js need）。算不出来就跑
+      - name: 这一版要不要跑安装升级深测
+        id: deep
+        if: github.ref_type == 'tag'
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $v = (Get-Content VERSION -Raw).Trim()
+          $tags = gh release list -R $env:GITHUB_REPOSITORY -L 50 --exclude-drafts --exclude-pre-releases --json tagName --jq '.[].tagName'
+          $prev = node tools/smoke-upgrade.js --previous $v $tags
+          if ($prev) { git fetch --depth=1 origin "refs/tags/v${prev}:refs/tags/v${prev}" }
+          if ($prev -and -not $LASTEXITCODE) { $why = node tools/smoke-deep.js --need "v$prev" "v$v" }
+          if (-not $prev -or $LASTEXITCODE) { $why = '没算出来，按要跑处理' }
+          if ($why) { "要跑：$why" } else { '不用跑：没动安装、更新相关的文件' }
+          "why=$why" | Out-File $env:GITHUB_OUTPUT -Append -Encoding utf8
+          exit 0
       - name: 准备 Rust 和 NSIS
         shell: pwsh
         run: |
@@ -133,9 +152,18 @@ jobs:
       actions: read
     uses: ./.github/workflows/upgrade.yml
 
+  # 新电脑、隔很多版、任务跑着、普通账户：只在动过相关文件时跑，跑了就要过
+  deep:
+    needs: build
+    if: needs.build.outputs.deep != ''
+    permissions:
+      contents: read
+      actions: read
+    uses: ./.github/workflows/deep.yml
+
   release:
-    if: github.ref_type == 'tag'
-    needs: [build, upgrade]
+    if: ${{ !cancelled() && github.ref_type == 'tag' && needs.build.result == 'success' && needs.upgrade.result == 'success' && (needs.deep.result == 'success' || needs.deep.result == 'skipped') }}
+    needs: [build, upgrade, deep]
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:

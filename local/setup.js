@@ -14,12 +14,12 @@ const fs = require('fs');
 const path = require('path');
 const os = require('os');
 const crypto = require('crypto');
-const { spawn, execFile } = require('child_process');
+const { spawn } = require('child_process');
+const keys = require('./ssh-keys.js');
 const { sshEnv: cleanSshEnv } = require('../remote/platform/ssh-env.js');
 const net = require('net');
 const { privateTempDir } = require('./caller-auth.js');
 const { endpoint } = require('./host-keys.js');
-const { writeText } = require('../remote/jsonfile.js');
 
 // 只测 TCP 能不能连上 SSH 端口（不登录），给服务器列表显示在线 / 延迟
 function tcpPing(host, port, timeout = 3500) {
@@ -48,7 +48,6 @@ const STEPS = [
 
 module.exports = function setup(ctx) {
   const { ED, hostKeys, getCfg, saveConfig, SSH_BIN, log, json, readBody, setTunnelEnabled } = ctx;
-  const KEYGEN = SSH_BIN.replace(/ssh(\.exe)?$/i, (m) => 'ssh-keygen' + (m.toLowerCase().endsWith('.exe') ? '.exe' : ''));
   const ASKPASS = path.join(__dirname, 'askpass.cmd');
   const REMOTE_DIR = path.join(ED.ROOT, 'remote');
   const KEY = ED.KEY_FILE;
@@ -110,30 +109,16 @@ module.exports = function setup(ctx) {
   const workConn = () => ({ host: sess.host, port: sess.port, user: sess.workUser, auth: 'key', keyPath: KEY });
 
   // ------------------------------------------------------------------ 密钥
-  function ensureKey() {
-    return new Promise((resolve, reject) => {
-      if (fs.existsSync(KEY) && fs.existsSync(KEY + '.pub')) return resolve();
-      fs.mkdirSync(path.dirname(KEY), { recursive: true });
-      execFile(KEYGEN, ['-q', '-t', 'ed25519', '-N', '', '-C', `vps-console@${os.hostname()}`, '-f', KEY], { windowsHide: true },
-        (err, _o, se) => (err ? reject(new Error('生成密钥失败：' + (se || err.message))) : resolve()));
-    });
-  }
+  // 钥匙存成密文（own-key.js）；给人的备份才是能单独用的私钥文件
+  const own = ctx.ownKey || require('./own-key.js').ownKey(KEY, ED.STATE_DIR), keyNote = () => `vps-console@${os.hostname()}`;
+  async function ensureKey() { fs.mkdirSync(path.dirname(KEY), { recursive: true }); own.ensure(keyNote()); }
   const pubLine = () => { try { return fs.readFileSync(KEY + '.pub', 'utf8').trim(); } catch { return ''; } };
   const pubBody = () => pubLine().split(/\s+/)[1] || '';
   const keyFp = () => (pubBody() ? crypto.createHash('sha256').update(pubBody()).digest('hex').slice(0, 16) : '');
-  const keygen = (args, secret) => new Promise((resolve) => {
-    execFile(KEYGEN, args, { windowsHide: true, env: secret ? { ...process.env, SSH_ASKPASS: ASKPASS, SSH_ASKPASS_REQUIRE: 'force', DISPLAY: process.env.DISPLAY || 'vpsc', VPSC_NODE: process.execPath, VPSC_ASKPASS_SECRET: secret } : process.env },
-      (err, out, se) => resolve({ ok: !err, out: String(out || ''), err: String(se || (err && err.message) || '').trim() }));
-  });
   const stamp = () => { const d = new Date(); const p = (x) => String(x).padStart(2, '0'); return `${d.getFullYear()}${p(d.getMonth() + 1)}${p(d.getDate())}-${p(d.getHours())}${p(d.getMinutes())}${p(d.getSeconds())}`; };
   // 当前密钥有没有备份过（换过密钥就要重新备份）
   const backupOk = () => { const b = getCfg().keyBackup; return Boolean(b && b.fp && b.fp === keyFp()); };
 
-  function copyPrivateKey(src, dst) {
-    fs.writeFileSync(dst, fs.readFileSync(src), { flag: 'wx', mode: 0o600 }); // guard:ok 单次导出的私钥副本，专用私有目录内用 wx 防覆盖，失败连同本次目录一起清理
-    // Windows 的访问控制由目录 ACL 决定；在支持 Unix 权限的系统上必须收紧成功。
-    try { fs.chmodSync(dst, 0o600); } catch (e) { if (process.platform !== 'win32') throw e; }
-  }
   // 备份：私钥 + 公钥 + 服务器列表 + 说明，放到「文档」下的独立目录。
   async function exportKey(passphrase) {
     await ensureKey();
@@ -143,21 +128,9 @@ module.exports = function setup(ctx) {
     const dir = privateTempDir(path.join(root, stamp() + '-'));
     const dst = path.join(dir, 'id_ed25519');
     try {
-      if (passphrase) {
-        fs.mkdirSync(ED.STATE_DIR, { recursive: true, mode: 0o700 });
-        const work = privateTempDir(path.join(ED.STATE_DIR, 'key-export-'));
-        try {
-          // 文档目录可能被同步。只在程序私有目录给副本加密，成功后才跨盘复制出去。
-          const staged = path.join(work, 'id_ed25519');
-          copyPrivateKey(KEY, staged);
-          const r = await keygen(['-q', '-p', '-f', staged, '-P', '', '-N', passphrase]);
-          if (!r.ok) throw new Error('给备份加口令失败：' + String(r.err || '').split(passphrase).join('***'));
-          copyPrivateKey(staged, dst);
-        } finally { fs.rmSync(work, { recursive: true, force: true }); }
-      } else {
-        copyPrivateKey(KEY, dst);
-      }
-      fs.copyFileSync(KEY + '.pub', dst + '.pub');
+      // 加密在内存里做完再写：文档目录可能被同步，中间不能出现明文
+      fs.writeFileSync(dst, keys.toOpenSSH(own.get(), keyNote(), passphrase), { flag: 'wx', mode: 0o600 }); // guard:ok 单次导出的私钥，写进新建的私有目录，失败连同目录一起清理
+      fs.writeFileSync(dst + '.pub', pubLine() + '\n', { flag: 'wx', mode: 0o600 }); // guard:ok 同上
       const list = profiles().map((x) => `  ${x.label || x.host}    ${x.user}@${x.host}:${x.port || 22}`).join('\r\n') || '  （还没有）';
       fs.writeFileSync(path.join(dir, '说明.txt'), [ // guard:ok 本次密钥备份随附的说明，写入新建的独立目录，失败整份备份清理
         'VPS 控制台 登录密钥备份', `备份时间：${new Date().toLocaleString('zh-CN')}`, `密钥指纹：${keyFp()}`, `口令保护：${passphrase ? '有（恢复时要输入备份口令）' : '没有（请把这个文件夹放在安全的地方）'}`, '',
@@ -176,25 +149,13 @@ module.exports = function setup(ctx) {
       throw e;
     }
   }
-  // 恢复：把登录用的那把私钥设为本机密钥（去掉口令，日常隧道要免交互）；原来的本机密钥改名留底
+  // 恢复：把登录用的那把私钥设为本机密钥（加密存，用时不问口令）；原来的本机密钥改名留底
   async function adoptKey(src, secret) {
-    const tmp = KEY + '.adopt';
-    fs.copyFileSync(src, tmp);
-    if (secret) {
-      const r = await keygen(['-q', '-p', '-f', tmp, '-P', secret, '-N', '']);
-      if (!r.ok) { fs.rmSync(tmp, { force: true }); throw new Error('解开私钥口令失败：' + r.err); }
-    }
-    const pub = await keygen(['-y', '-f', tmp]);
-    if (!pub.ok || !/^ssh-/.test(pub.out)) { fs.rmSync(tmp, { force: true }); throw new Error('读不出公钥：' + pub.err); }
-    if (fs.existsSync(KEY)) {
-      const same = pubBody() && pub.out.split(/\s+/)[1] === pubBody();
-      if (same) { fs.rmSync(tmp, { force: true }); return false; }
-      const bak = `${KEY}.old-${stamp()}`;
-      fs.renameSync(KEY, bak); try { fs.renameSync(KEY + '.pub', bak + '.pub'); } catch { /* 没有 */ }
-      log('密钥：原本机密钥改名为', bak);
-    }
-    fs.renameSync(tmp, KEY);
-    if (!writeText(KEY + '.pub', pub.out.trim() + '\n', { preserveMode: true })) throw new Error('本机公钥保存失败');
+    const jwk = keys.parse(fs.readFileSync(src, 'utf8'), secret);
+    if (own.is(jwk)) return false;
+    const bak = `${KEY}.old-${stamp()}`, had = own.has();
+    own.replace(jwk, keyNote(), bak);
+    if (had) log('密钥：原本机密钥改名为', bak);
     // 从备份恢复的，就算已经备份过
     saveConfig({ keyBackup: { at: Date.now(), fp: keyFp(), dir: path.dirname(src), protected: Boolean(secret), restored: true } });
     log('密钥：已从', src, '恢复为本机密钥');
@@ -322,7 +283,7 @@ module.exports = function setup(ctx) {
     const t = await ssh(workConn(), 'echo vpsc-key-ok; id', { timeout: 60e3 });
     if (!/vpsc-key-ok/.test(t.out)) throw new Error('密钥登录不成功：' + sshError(t).msg);
     addLine(t.out.trim().split('\n').pop());
-    addLine(`密钥保存在本机 ${KEY}（设置页可以打开所在文件夹备份）`);
+    addLine('密钥已加密保存在这台电脑上，只有当前 Windows 账户能用。换电脑或重装前，请到设置页点「备份密钥」');
     saveProfile({ deployed: false });
   }
   async function runAdminScript(args) {
@@ -439,7 +400,7 @@ module.exports = function setup(ctx) {
     const p = sess && sess.probe;
     return {
       edition: ED.EDITION, appVersion: ED.APP_VERSION, remoteBuild: ED.REMOTE_BUILD,
-      keyExists: fs.existsSync(KEY), keyFile: KEY, dataDir: ED.DATA_DIR, keyFp: keyFp(),
+      keyExists: own.has(), keyFile: KEY, dataDir: ED.DATA_DIR, keyFp: keyFp(),
       keyBackup: getCfg().keyBackup || null, keyBackupOk: backupOk(),
       profiles: profiles().map((x) => x.label || x.host), current: getCfg().current || null,
       session: sess ? {
@@ -539,7 +500,7 @@ module.exports = function setup(ctx) {
         const { host, port } = endpoint(pr.host, pr.port);
         const fingerprint = hostKeys.lookup(host, port)?.fp;
         if (!fingerprint) return send(409, { code: 'hostkey', error: '请先到登录页核对这台服务器的指纹。' });
-        if (!fs.existsSync(KEY)) return send(400, { error: '本机密钥不见了，请用密码重新登录', code: 'key' });
+        if (!own.has()) return send(400, { error: '本机密钥不见了，请用密码重新登录', code: 'key' });
         // 先探一下端口，连不上就几秒内说清楚（不用等 ssh 25 秒超时，也不动当前连接）
         if (await tcpPing(host, port, 6000) == null) return send(502, { error: `连不上 ${pr.label || pr.host}（${pr.host}:${pr.port || 22}）：服务器关机、IP 变了、防火墙挡了，或本机网络不通。`, code: 'timeout' });
         const c = { host, port, user: pr.user, auth: 'key', keyPath: KEY };
@@ -637,7 +598,7 @@ module.exports = function setup(ctx) {
       }
       if (p === '/api/setup/key/show' && M === 'POST') {
         await ensureKey();
-        spawn('explorer.exe', [`/select,${KEY}`], { detached: true, stdio: 'ignore' }).unref(); // guard:ok 图形程序：资源管理器
+        spawn('explorer.exe', [`/select,${KEY}.pub`], { detached: true, stdio: 'ignore' }).unref(); // guard:ok 图形程序：资源管理器
         return send(200, { ok: true, pub: pubLine() });
       }
       return false;

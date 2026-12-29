@@ -75,7 +75,8 @@ else fs.mkdirSync(STATE_DIR, { recursive: true, mode: 0o700 });
 // 发行版启动器和更新器用安装级调用令牌确认实例。个人版的临时控制面独立使用自己的令牌。
 const callerDir = ED.product ? ED.STATE_DIR : STATE_DIR;
 if (callerDir !== STATE_DIR) fs.mkdirSync(callerDir, { recursive: true, mode: 0o700 });
-const hostKeys = ED.product && !localControl ? require('./host-keys.js').productHostKeys(STATE_DIR, SSH_BIN) : null;
+const ownKey = ED.product && !localControl ? require('./own-key.js').ownKey(ED.KEY_FILE, STATE_DIR) : null;
+const hostKeys = ownKey ? require('./host-keys.js').productHostKeys(STATE_DIR, SSH_BIN, ownKey.option()) : null;
 if (localControl) tunnelEnabled = true;
 let connectionRevision = 0;
 let localLedgerRead;
@@ -106,6 +107,7 @@ function saveConfig(patch) {
 }
 const expandHome = (p) => String(p).replace(/^~(?=[\\/]|$)/, os.homedir());
 const log = (...a) => console.log(new Date().toLocaleTimeString('zh-CN', { hour12: false }), ...a);
+if (ownKey) try { ownKey.recover(); if (ownKey.has()) ownKey.load(); } catch (e) { log('密钥：', e.message); }
 
 // ---------------------------------------------------------------- SSH 隧道
 const REMOTE = { agent: 7690 };
@@ -586,7 +588,7 @@ async function diagnose() {
   const add = (group, name, ok, detail, hint = '') => items.push({ group, name, ok, detail: String(detail ?? ''), hint });
   const key = expandHome(cfg.identityFile);
   add('本机', '配置', Boolean(cfg.host), cfg.host ? `${cfg.user}@${cfg.host}:${cfg.port}` : '没填服务器地址', '在 config.json 里填 host');
-  add('本机', '私钥文件', fs.existsSync(key), key, '检查 config.json 的 identityFile');
+  add('本机', '私钥文件', fs.existsSync(key) || Boolean(ownKey?.has()), key, '检查 config.json 的 identityFile');
   add('本机', '线路', null, route.iface == null ? '检测中' : route.direct ? `直连（${route.iface}）` : `经 VPN（${route.def || '默认路由'}）`);
 
   add('连接', '主隧道', tun.state === 'up', tun.state === 'up' ? `已连接，往返 ${tun.rtt} ms，重连过 ${tun.restarts} 次` : `${tun.state}${tun.err ? '：' + tun.err : ''}`, '设置页点「重建隧道」；还不行就看本机能不能 ssh 上去');
@@ -756,8 +758,14 @@ const syncMod = !localControl && require('./sync.js')({ getCfg: () => cfg, saveC
 
 // 发行版才有的登录 / 搭建向导接口
 const setupHandle = ED.product && !localControl ? require('./setup.js')({
-  ED, hostKeys, getCfg: () => cfg, saveConfig, SSH_BIN, log, json, readBody, setTunnelEnabled, tun, renewCaller: auth.renew, isEntered: () => tunnelEnabled,
+  ED, hostKeys, ownKey, getCfg: () => cfg, saveConfig, SSH_BIN, log, json, readBody, setTunnelEnabled, tun, renewCaller: auth.renew, isEntered: () => tunnelEnabled,
 }) : null;
+// 以前存的明文钥匙：连着并稳定跑了 10 分钟再改成加密保存（刚更新完可能自动退回旧版，旧版读不懂密文）。没登录成就用回原来的
+if (ownKey) setInterval(() => {
+  if (tun.state !== 'up' || !ownKey.isPlain()) return;
+  const prove = () => new Promise((ok) => require('child_process').execFile(SSH_BIN, sshArgs(['-T', cfg.user + '@' + cfg.host, 'true']), { timeout: 60e3, windowsHide: true, env: sshEnv() }, (e) => ok(!e)));
+  ownKey.seal(prove).then((ok) => log('密钥：', ok ? '已改成加密保存' : '加密保存的没登录成，先用回原来的'), (e) => log('密钥：', e.message));
+}, 10 * 60e3).unref();
 // 在线更新（发行版、回环版各走各的更新源）
 const updater = features.productUpdate && (ED.product || ED.loop) ? require('./update.js')({ ED, log, json, shutdown, closeWindow, getPort: () => cfg.uiPort, tokenDir: callerDir }) : null;
 const media = ED.loop && require('./project-media.js').projectMedia({ dir: STATE_DIR, json, readBody,

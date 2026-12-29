@@ -8,6 +8,7 @@ const path = require('node:path');
 const { EventEmitter } = require('node:events');
 const { PassThrough } = require('node:stream');
 const { hosts, validate, fingerprintOf } = require('../../local/vps-hosts.js');
+const keys = require('../../local/ssh-keys.js');
 
 const HOSTKEY = 'ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIH3HWzCtTKvYg5iMxZNsTmzoMObmBxxxxxxxxxxxxxxxx';
 const FP = fingerprintOf(HOSTKEY);
@@ -25,11 +26,6 @@ function fakeSsh(script = {}) {
     p.kill = () => { call.killed = true; setImmediate(() => p.emit('close', null)); };
     const finish = (out = '', code = 0, err = '') => setImmediate(() => { p.stdout.end(out); p.stderr.end(err); setImmediate(() => p.emit('close', code)); });
     p.stdin.on('finish', () => {
-      if (call.cmd === 'ssh-keygen') {
-        const f = args[args.indexOf('-f') + 1];
-        fs.writeFileSync(f, 'PRIVATE'); fs.writeFileSync(f + '.pub', 'ssh-ed25519 AAAA' + path.basename(f).replace(/\W/g, '') + ' c');
-        return finish();
-      }
       const joined = args.join(' ');
       if (args.includes('PreferredAuthentications=none')) {
         const kh = /UserKnownHostsFile="([^"]+)"/.exec(joined)[1];
@@ -65,7 +61,8 @@ function setup(t, script, extra = {}) {
     online.delete(body.name); return { ok: true };
   };
   const installScript = path.join(dir, 'install.sh'); fs.writeFileSync(installScript, '#!/bin/sh\n');
-  const h = hosts(dir, { getPort: () => 37690, signedPost, spawn: ssh.spawn, plat: 'linux', installScript, wait: async () => {},
+  const secret = (create) => { const f = path.join(dir, keys.MASTER); if (create && !fs.existsSync(f)) fs.writeFileSync(f, 'sealed'); return 'ab'.repeat(32); }; // 假的 DPAPI
+  const h = hosts(dir, { getPort: () => 37690, signedPost, secret, spawn: ssh.spawn, plat: 'linux', installScript, wait: async () => {},
     archive: () => ({ version: 'v', bytes: Buffer.from('gz'), sha256: 'b'.repeat(64) }), nodeInfo: (n) => ({ online: online.has(n) }), ...extra });
   return { dir, h, ssh, posts, online };
 }
@@ -183,7 +180,9 @@ test('root + 密码：一路走完；密码只给登录那一步的环境，不�
   assert.equal(withSecret[0].input(), '', 'root 不用 sudo，标准输入不给密码');
   for (const f of allFiles(dir)) assert.ok(!fs.readFileSync(f, 'utf8').includes(SECRET), '密码不能出现在 ' + f);
   const install = ssh.calls.find((c) => /bash \/root\/vpsc-install.sh/.test(c.args.at(-1))).args.at(-1);
-  assert.match(install, /TUNNEL_PUBKEY='ssh-ed25519 AAAAexecatunnel c'/);
+  assert.match(install, /TUNNEL_PUBKEY='ssh-ed25519 AAAA\S+ vpsc-exec-a-tunnel'/);
+  for (const f of allFiles(dir)) assert.doesNotMatch(fs.readFileSync(f, 'utf8'), /PRIVATE KEY/, '私钥只存密文：' + f);
+  assert.match(fs.readFileSync(h.sshConfig(), 'utf8'), /IdentityAgent "[^"\\]*vpsc-agent-[^"\\]+"/);
   assert.match(install, /TIMEZONE='America\/New_York'/);
   assert.match(install, /DISABLE_PASSWORD=1/);
   // 先确认管理钥匙能登 root，再装机（装机会关密码）
@@ -192,7 +191,7 @@ test('root + 密码：一路走完；密码只给登录那一步的环境，不�
   assert.deepEqual(posts.map((p) => [p.action, p.remote]), [['add', true]]);
   const join = ssh.calls.find((c) => /node-cli.js join/.test(c.args.at(-1)));
   assert.equal(JSON.parse(join.input()).token, 'a'.repeat(64));
-  const tunnel = ssh.calls.find((c) => c.cmd.startsWith('ssh') && c.cmd !== 'ssh-keygen' && c.cmd !== 'ssh-keygen.exe' && c.args.includes('-N'));
+  const tunnel = ssh.calls.find((c) => c.args.includes('-N'));
   assert.ok(tunnel.args.includes('127.0.0.1:17690:127.0.0.1:37690'));
   assert.equal(tunnel.args.at(-1), 'vpsc-exec-a-tunnel');
   const cfg = fs.readFileSync(h.sshConfig(), 'utf8');
@@ -240,7 +239,7 @@ test('登录被拒：不留记录；装机失败（管理钥匙已能登）：�
   assert.equal(v.pending, true); assert.match(v.error, /装机没成功/);
   const { hostId } = JSON.parse(fs.readFileSync(path.join(dir, 'vps', 'hosts.json'), 'utf8')).hosts[0];
   assert.match(hostId, /^host-/);
-  assert.ok(fs.existsSync(path.join(dir, 'vps', hostId + '.admin')), '管理钥匙必须留着，不然关了密码人就进不去');
+  assert.ok(fs.existsSync(path.join(dir, 'vps', hostId + '.admin.sealed')), '管理钥匙必须留着，不然关了密码人就进不去');
   assert.deepEqual(posts, [], '没到登记那步');
   fail = false;
   const { id } = h.startAdd({ resume: 'exec-a' });
@@ -263,7 +262,8 @@ test('节点导入失败：撤销控制面登记；非 root 账户的 sudo 密�
 test('开关断隧道；移除撤登记、清执行机（可连账号数据）、撤自己的管理钥匙、删本机钥匙', async (t) => {
   const { dir, h, ssh, posts } = setup(t);
   await h.add({ ...base }, () => {});
-  const tunnel = ssh.calls.find((c) => c.cmd.startsWith('ssh') && c.cmd !== 'ssh-keygen' && c.cmd !== 'ssh-keygen.exe' && c.args.includes('-N'));
+  const adminPub = fs.readFileSync(h._t.key(h._t.load()[0], 'admin') + '.pub', 'utf8').split(' ')[1];
+  const tunnel = ssh.calls.find((c) => c.args.includes('-N'));
   h.toggle('exec-a', false);
   assert.equal(tunnel.killed, true);
   assert.equal(h.view()[0].tunnel.state, 'off');
@@ -273,7 +273,7 @@ test('开关断隧道；移除撤登记、清执行机（可连账号数据）�
   const script = ssh.calls.at(-1).args.at(-1);
   assert.match(script, /disable --now flow-node/);
   assert.match(script, /rm -rf \/home\/worker\/\.vpsc-node /);
-  assert.match(script, /grep -vF 'AAAAexecaadmin'/);
+  assert.ok(script.includes("grep -vF '" + adminPub + "'"));
   assert.deepEqual(h.view(), []);
   assert.ok(!fs.readdirSync(path.join(dir, 'vps')).some((f) => /exec-a\./.test(f)));
   assert.doesNotMatch(fs.readFileSync(h.sshConfig(), 'utf8'), /exec-a/);
@@ -297,10 +297,11 @@ test('移除不把人锁在外面：只能靠密码就先恢复密码登录；�
 
   const c = setup(t, { door: '' });
   await c.h.add({ ...base }, () => {});
+  const pub = fs.readFileSync(c.h._t.key(c.h._t.load()[0], 'admin') + '.pub', 'utf8').split(' ')[1];
   const r = await c.h.remove('exec-a');
   assert.equal(r.remoteCleaned, false);
   const kept = /管理钥匙留在 (.+\.left)，/.exec(r.warning)[1];
-  assert.equal(fs.readFileSync(kept, 'utf8'), 'PRIVATE');
+  assert.equal(keys.blobOf(keys.parse(fs.readFileSync(kept, 'utf8'))).toString('base64'), pub, '留下的是能直接用的那把管理钥匙');
   assert.doesNotMatch(c.ssh.calls.at(-1).args.at(-1), /grep -vF/, '没问出来就不撤钥匙');
   assert.deepEqual(c.h.view(), []);
 });
@@ -426,4 +427,57 @@ test('所有 SSH 入口显式禁止 Agent 和 X11，完整回收包含反重力�
   const note = fs.readFileSync(path.join(__dirname, '../../tools/direct-route.ps1'), 'utf8').split('\n')[3];
   assert.ok(note.includes('203.0.113.10'));
   assert.ok(!/(?:\d{1,3}\.){3}\d{1,3}/.test(note.replace('203.0.113.10', '')));
+});
+
+// 装过旧版的：两把明文钥匙，隧道开着
+function legacy(t, { rootLogin = '0\n' } = {}) {
+  let clock = 1e12, up = rootLogin;
+  const s = setup(t, {}, { now: () => clock });
+  const root = path.join(s.dir, 'vps'); require('../../remote/platform/index.js').privateDir(root);
+  const pair = {};
+  for (const kind of ['admin', 'tunnel']) {
+    const k = pair[kind] = keys.generate();
+    fs.writeFileSync(path.join(root, 'exec-a.' + kind), keys.toOpenSSH(k)); fs.writeFileSync(path.join(root, 'exec-a.' + kind + '.pub'), keys.pubLine(k, 'c') + '\n');
+  }
+  require('../../remote/platform/index.js').privateWrite(path.join(root, 'hosts.json'), JSON.stringify({ v: 1, hosts: [{ name: 'exec-a', host: base.host, port: 22, hostKey: HOSTKEY, enabled: true }] }));
+  const has = (f) => fs.existsSync(path.join(root, f));
+  return { ...s, root, pair, has, tick: (ms) => { clock += ms; }, tunnel: () => s.h._t.tunnels.get('exec-a') };
+}
+
+test('旧明文钥匙：升级后照常用，隧道稳定 10 分钟才迁；真登录成功后明文才删，迁完隧道照样能起', async (t) => {
+  const w = legacy(t);
+  w.h.start();
+  assert.ok(w.tunnel().proc, '升级当时隧道就能起');
+  assert.deepEqual([w.has('exec-a.admin'), w.has('exec-a.admin.sealed')], [true, false]);
+  w.tunnel().upAt = 1e12; w.tick(9 * 60000); w.h.sync();
+  assert.equal(w.ssh.calls.some((c) => c.args.at(-1) === 'id -u'), false, '不到 10 分钟不动');
+  assert.equal(await w.h._t.sealKeys(w.h._t.load()[0]), true);
+  for (const kind of ['admin', 'tunnel']) assert.deepEqual([w.has('exec-a.' + kind), w.has('exec-a.' + kind + '.moving'), w.has('exec-a.' + kind + '.sealed'), w.has('exec-a.' + kind + '.pub')], [false, false, true, true]);
+  for (const f of allFiles(w.dir)) assert.doesNotMatch(fs.readFileSync(f, 'utf8'), /PRIVATE KEY/, f);
+  assert.equal(await w.h._t.sealKeys(w.h._t.load()[0]), false, '迁完不再试');
+  const again = hosts(w.dir, { getPort: () => 1, spawn: w.ssh.spawn, plat: 'linux', secret: () => 'ab'.repeat(32) }); t.after(() => again.stop());
+  again.start(); assert.ok(again._t.tunnels.get('exec-a').proc);
+});
+
+test('旧明文钥匙：试登录没成功就放回原处，6 小时内不再试', async (t) => {
+  const w = legacy(t), spawn = w.ssh.spawn;
+  const h = hosts(w.dir, { getPort: () => 1, plat: 'linux', now: () => 1e12, secret: (c) => { if (c) fs.writeFileSync(path.join(w.dir, keys.MASTER), 'x'); return 'ab'.repeat(32); },
+    spawn: (cmd, args, o) => { const p = spawn(cmd, args[args.length - 1] === 'id -u' ? [...args.slice(0, -1), 'nope'] : args, o); return p; } }); t.after(() => h.stop());
+  h.start();
+  assert.equal(await h._t.sealKeys(h._t.load()[0]), false);
+  assert.ok(keys.same(keys.parse(fs.readFileSync(path.join(w.root, 'exec-a.admin'), 'utf8')), w.pair.admin));
+  const n = w.ssh.calls.length; assert.equal(await h._t.sealKeys(h._t.load()[0]), false); assert.equal(w.ssh.calls.length, n);
+});
+
+test('钥匙解不开（换了 Windows 账户）：说清原因，不去连服务器，也不叫人重新添加；密文原样留着', async (t) => {
+  const { dir, h, ssh } = setup(t);
+  await h.add({ ...base }, () => {}); h.stop();
+  const before = ssh.calls.length, sealed = allFiles(dir).filter((f) => f.endsWith('.sealed')).map((f) => fs.readFileSync(f, 'utf8'));
+  const other = hosts(dir, { getPort: () => 1, spawn: ssh.spawn, plat: 'linux', signedPost: async () => ({}), secret: () => 'cd'.repeat(32) }); t.after(() => other.stop());
+  other.start();
+  assert.match(other.view()[0].tunnel.err, /解不开.*Windows 账户/); assert.doesNotMatch(other.view()[0].tunnel.err, /重新添加/);
+  const r = await other.remove('exec-a');
+  assert.match(r.warning, /解不开/); assert.doesNotMatch(r.warning, /管理钥匙留在/); assert.deepEqual(other.view(), []);
+  assert.equal(ssh.calls.length, before);
+  assert.deepEqual(allFiles(dir).filter((f) => f.endsWith('.sealed')).map((f) => fs.readFileSync(f, 'utf8')), sealed);
 });

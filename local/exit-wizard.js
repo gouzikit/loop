@@ -109,7 +109,69 @@ function wizard({ dir, loop, file: scriptFile = clashFront.scriptFile } = {}) {
     }, loop);
     return { bound: rows.map((x) => x.slot) };
   }
+  // ---- SSH 专线（ssh-lane.js）：不用 Clash，回环自己连一台 VPS 当这个号的出口
+  const lanes = () => require('./ssh-lane.js').shared().manager(dir);
+  const laneUsers = (cfg) => {
+    const out = {};
+    for (const [id, ex] of Object.entries(cfg.executors || {})) for (const [slot, url] of Object.entries(ex?.slotProxies || {})) {
+      const lane = proxyFront.laneOf(url);
+      if (lane) (out[lane.id] ||= []).push({ executor: id, slot });
+    }
+    return out;
+  };
+  // 经不经前置由人选，不自己换。只认回环装的那一个端口
+  const viaOf = (cfg, on) => {
+    if (on !== true) return 0;
+    if (!cfg.frontPort) throw Error('还没装 AI 专用前置');
+    return cfg.frontPort;
+  };
+  const sshList = () => { const cfg = settings.read(dir), used = laneUsers(cfg); return { frontPort: cfg.frontPort || 0, lanes: lanes().rows().map((l) => ({ ...l, users: used[l.id] || [] })) }; };
+  async function sshProbe({ host, port, user, via }) {
+    const r = await lanes().look({ host, port, user }, viaOf(settings.read(dir), via));
+    return { host: r.host, port: r.port, user: r.user, fingerprint: r.fingerprint, keyType: r.keyType };
+  }
+  const sshKey = () => lanes().draft();
+  async function sshBind(b) {
+    const { executor } = b, slot = String(b.slot || '');
+    if (!settings.ids.includes(executor)) throw Error('执行者无效');
+    if (!proto.safeSlot(slot)) throw Error('还没选要绑到哪个号');
+    const m = lanes(), via = viaOf(settings.read(dir), b.via);
+    const check = (cfg, key) => {
+      const ex = cfg.executors[executor] || {}, cur = ex.slotProxies || {}, line = slotProxy.proxyKey(ex.whitelistProxy || '');
+      if (line && slotProxy.proxyKey(cur[slot] || '') === line) throw Error(`${slot} 正用着白名单专线，没有改它。请换个号`);
+      const other = Object.keys(cur).find((s) => s !== slot && slotProxy.proxyKey(cur[s]) === key);
+      if (other) throw Error(`这台服务器已经绑给了 ${other}。一个号要用一条自己的`);
+      if (via && cfg.frontPort !== via) throw Error('前置端口刚刚变过，请重试');
+    };
+    const known = b.lane ? m.reuse(String(b.lane), via) : null;
+    check(settings.read(dir), known ? slotProxy.proxyKey(known.url) : JSON.stringify(['ssh', String(b.host || '').trim().toLowerCase()]));
+    // 真从那台服务器出去查一次 IP，通了才写进账号
+    const trial = async (url) => {
+      const r = await slotProxy.probeExitIp(url, { dataDir: dir, timeoutMs: 20000 });
+      if (!r.ok) throw Error(r.error || '专线连上了，但从那台服务器出不去');
+      if (r.isIPv6) throw Error('专线出口返回了 IPv6，已拦截');
+    };
+    const lane = known || await m.add(b, { via, trial });
+    try {
+      if (known) await trial(known.url);
+      settings.update(dir, (current) => {
+        check(current, slotProxy.proxyKey(lane.url));
+        const ex = current.executors[executor] || { bin: '' };
+        return { executors: { ...current.executors, [executor]: { ...ex, slotProxies: { ...ex.slotProxies, [slot]: lane.url } } } };
+      }, loop);
+    } catch (e) { if (!known) m.remove(lane.id); throw e; }
+    // 同一台服务器重新填过：没人用的旧登记和旧钥匙一起清掉
+    const used = laneUsers(settings.read(dir)), now = m.rows().find((l) => l.id === lane.id);
+    for (const l of m.rows()) if (l.id !== lane.id && !used[l.id] && l.host === now.host && l.port === now.port && l.user === now.user) m.remove(l.id);
+    return { bound: [slot] };
+  }
+  function sshRemove({ lane }) {
+    const using = laneUsers(settings.read(dir))[lane];
+    if (using) throw Error(`还有号在用这条专线（${using.map((u) => u.executor + ' / ' + u.slot).join('、')}）。先给它们换掉或取消绑定`);
+    lanes().remove(String(lane || ''));
+    return sshList();
+  }
   const plan = ({ text }) => ({ lines: parse(text).map(({ line, label, type, secure }) => ({ line, label, type, secure })) });
-  return { status, install, remove, bind, plan };
+  return { status, install, remove, bind, plan, 'ssh-list': sshList, 'ssh-probe': sshProbe, 'ssh-key': sshKey, 'ssh-bind': sshBind, 'ssh-remove': sshRemove };
 }
 module.exports = { wizard, parse, users };
